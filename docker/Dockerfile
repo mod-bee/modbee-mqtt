@@ -152,13 +152,16 @@ COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/modbee-entrypoint
 RUN ldconfig && modbee-mqtt check -C /etc/modbee/modbee.yaml -q
 USER modbee
 EXPOSE 1883 8883 9464 7660
-# A TCP check of the MQTT ports: healthy once EITHER listener accepts a
-# connection - the plain one or the TLS one - so a broker with plain MQTT
-# turned off (broker: plain: false) is not reported unhealthy. Ports moved
-# with MODBEE_BROKER_PORT / MODBEE_BROKER_TLS_PORT are followed; ports moved
-# only in modbee.yaml are not. bash's /dev/tcp, so the image needs nothing
-# extra installed.
+# GET /health on the metrics port: unhealthy while a Kafka pipe is stalled -
+# a kafka-to-mqtt consumer not reading what is waiting, partitions not held,
+# Kafka unreachable for longer than down-after (docs/kafka.md, "Health"). With
+# metrics turned off, a TCP check of the MQTT ports instead: healthy once
+# EITHER listener accepts a connection - the plain one or the TLS one - so a
+# broker with plain MQTT turned off (broker: plain: false) is not reported
+# unhealthy. Ports moved with MODBEE_METRICS_PORT / MODBEE_BROKER_PORT /
+# MODBEE_BROKER_TLS_PORT are followed; ports moved only in modbee.yaml are
+# not. bash's /dev/tcp, so the image needs nothing extra installed.
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s \
-    CMD bash -c 'for port in ${MODBEE_BROKER_PORT:-1883} ${MODBEE_BROKER_TLS_PORT:-8883}; do (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null && exit 0; done; exit 1'
+    CMD bash -c 'if (exec 3<>/dev/tcp/127.0.0.1/${MODBEE_METRICS_PORT:-9464}) 2>/dev/null; then exec 3<>/dev/tcp/127.0.0.1/${MODBEE_METRICS_PORT:-9464}; printf "GET /health HTTP/1.0\r\n\r\n" >&3; read -t 2 -r line <&3; case "$line" in *" 200 "*) exit 0;; esac; exit 1; fi; for port in ${MODBEE_BROKER_PORT:-1883} ${MODBEE_BROKER_TLS_PORT:-8883}; do (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null && exit 0; done; exit 1'
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["modbee-entrypoint"]

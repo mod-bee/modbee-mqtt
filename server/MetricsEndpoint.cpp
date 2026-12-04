@@ -178,6 +178,13 @@ void MetricsEndpoint::serve() {
                 // LIVENESS: the process answers. Restart it only if this fails.
                 body = "ok\n";
                 type = "text/plain";
+            } else if (is("GET", "/health")) {
+                // HEALTH: both directions of the pipes, as JSON; 503 while
+                // any of them is stalled (docs/kafka.md, "Health").
+                const bool healthy = _health == nullptr || _health(_healthContext, body);
+                if (_health == nullptr) body = "{\"verdict\":\"healthy\",\"reasons\":[],\"fromKafka\":[],\"toKafka\":[]}\n";
+                if (!healthy) status = "503 Service Unavailable";
+                type = "application/json";
             } else if (is("GET", "/readyz")) {
                 // READINESS: give it clients. Not ready while Kafka, which
                 // holds publishers' acknowledgements, cannot be reached.
@@ -188,7 +195,7 @@ void MetricsEndpoint::serve() {
                 type = "text/plain";
             } else {
                 status = "404 Not Found";
-                body = "only /metrics, /healthz and /readyz here\n";
+                body = "only /metrics, /healthz, /readyz and /health here\n";
                 type = "text/plain";
             }
         }

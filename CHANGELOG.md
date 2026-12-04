@@ -11,6 +11,46 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+A Kafka → MQTT mapping that stops reading is found, moved on and reported, and stale commands are no longer
+delivered. Nothing to configure on upgrade; a command older than 60 seconds is now dropped by default (`max-age`).
+
+### Fixed
+
+- **A Kafka → MQTT consumer could stop reading for good and nobody was told.** After Kafka had been away - a full
+  disk, a restart - a `kafka-to-mqtt` mapping could stop with records waiting for it: no error, `polled` frozen, the
+  container still `healthy`, and no command reaching a device until the broker was restarted by hand. The broker now
+  checks every consumer once a second against what Kafka itself says (its own connection asks where each partition
+  starts and ends). A mapping with records waiting and none read for `stall-after` seconds (30), a partition not
+  fetched, partitions not assigned, or Kafka away for `down-after` seconds (30) is **stalled**: the broker moves it on
+  by itself - fetching again from where it was, or from the start of the log when Kafka deleted records it had not
+  read - then makes the consumer anew, backing off, with no restart. Each step is an ERROR in the log naming the
+  partitions and the records skipped. After Kafka comes back it checks that every partition is read again rather
+  than trusting the client library to recover. A producer whose every record has failed for a minute while Kafka
+  answers is made anew too. A partition whose position Kafka has deleted is moved on after 10 seconds. A
+  `kafka-to-mqtt` consumer's `session.timeout.ms` is now 10 seconds (librdkafka's is 45), so after a restart Kafka
+  hands its partitions back sooner; `properties:` can change it. docs/kafka.md, "When it stops reading".
+- **A command queued during an outage was delivered when the outage ended.** A `kafka-to-mqtt` record older than
+  `max-age` (60 seconds by default, by its Kafka timestamp) is dropped, committed and counted, never published, and
+  logged as a WARN. `max-age: 0` keeps the old behaviour; a Kafka link's store and forward never drops.
+- **The container said `healthy` whatever the Kafka pipes were doing.** The image's health check now reads
+  `GET /health` on the metrics port, when metrics are on, and fails while a mapping is stalled.
+- **`/readyz` read ready on a server whose only mappings read from Kafka**, whatever Kafka was doing. The broker's
+  own questions to Kafka now count too.
+
+### Added
+
+- **`GET /health`** on the metrics port: JSON, `200` or `503`, with each mapping's verdict (`healthy`, `starting`,
+  `lagging`, `stalled`), reasons, per-partition lag and offsets, when a record was last read and published, and
+  the recoveries made. The same document as a **`$modbee/events/health`** event every 10 seconds and on every change
+  (with events on), and as `Kafka.Status`'s `verdict` and `health_json` over the Application API. docs/kafka.md,
+  "Health".
+- **Metrics:** `modbee_kafka_stalled`, `modbee_kafka_reachable`, and per mapping `..._stalled`,
+  `..._assigned_partitions`, `..._partitions`, `..._lag{topic,partition}`, `..._last_polled_timestamp_seconds`,
+  `..._last_published_timestamp_seconds`, `..._recoveries_total`, `..._skipped_total` and `..._stale_total`.
+- **Settings:** `kafka-to-mqtt` `max-age`, `stall-after` and `shared-group` (several servers sharing one consumer
+  group: none expects to hold every partition); a cluster's `down-after`. The status line ends with the pipes'
+  verdict.
+
 ## [0.1.14]
 
 A Sparkplug text metric keeps its own copy of the value it is given. Nothing to configure on upgrade.

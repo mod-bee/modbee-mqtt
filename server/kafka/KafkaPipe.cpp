@@ -7,6 +7,7 @@
 #include "DiagnosticsLog.h"
 #include "KafkaCommon.h"
 #include "KafkaEnvelope.h"
+#include "Json.h"
 
 #include "MqttTopic.h"
 
@@ -14,11 +15,14 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <set>
+#include <thread>
 
 #include "WakeSignal.h"
 
@@ -52,6 +56,45 @@ const int kConsumeBudget = 512;
 // How often librdkafka's queues are served even with no wake-up: its own
 // timers (retries, metadata refresh) post events that must not wait long.
 const mq_time_t kServiceIntervalMs = 100;
+
+// The watchdog: how often a shard looks at its consumers, and how often the
+// pipe's own thread asks each cluster where its partitions start and end.
+const mq_time_t kWatchIntervalMs = 1000;
+const int kAskEverySeconds = 10;
+const int kAskAgainSeconds = 1;     // while a cluster cannot be reached
+// A consumer's session: how long Kafka holds a member's partitions after it
+// has gone - after a restart of Kafka or of the broker, every partition the
+// old member had waits this long. librdkafka's 45 s is the newer Java
+// default; 10 s was Java's until Kafka 3.0. A downlink that carries commands
+// takes its partitions back in 10 s. The file can change it.
+const char* const kSessionTimeoutMs = "10000";
+// A partition whose position Kafka has deleted (out of range) is moved on
+// this soon, not after stall-after: it cannot read where it is.
+const mq_time_t kOutOfRangeMs = 10000;
+const int kAskTimeoutMs = 5000;
+// A seek that has not got a partition moving is followed by a new consumer
+// after this; a new consumer that has not, by another after stall-after,
+// doubling, to kMaxBackoffMs.
+const mq_time_t kSeekGraceMs = 10000;
+// A partition just given to a consumer has this long to start reading before
+// records that waited for it make it stuck.
+const mq_time_t kAssignGraceMs = 5000;
+const mq_time_t kMaxBackoffMs = 10 * 60 * 1000;
+// A consumer being closed that has not closed by then is let go without it.
+const mq_time_t kCloseGiveUpMs = 15000;
+// mqtt-to-kafka: every record failing this long, while the cluster answers the
+// pipe's own questions, makes the shard's producer anew.
+const int64_t kProducerFailingMs = 60000;
+// Records dropped for their age are said at most this often, per mapping.
+const mq_time_t kStaleNoteMs = 10000;
+// The health event ($modbee/events/health), at least this often.
+const mq_time_t kHealthEveryMs = 10000;
+
+int64_t unixMillis() {
+    return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
 
 // Where a message published from Kafka came from: carried through the broker
 // as MqttBrokerRouted::origin, so an mqtt-to-kafka mapping never writes it
@@ -225,6 +268,7 @@ rd_kafka_conf_t* consumerConf(const KafkaClusterConfig& cluster, const KafkaToMq
         kafkaSet(conf, "enable.auto.commit", "true", error) &&
         kafkaSet(conf, "enable.auto.offset.store", "false", error) &&
         kafkaSet(conf, "auto.offset.reset", "latest", error) &&
+        kafkaSet(conf, "session.timeout.ms", kSessionTimeoutMs, error) &&
         // Consumer lag, for status (onConsumerStatistics). The file can change it.
         kafkaSet(conf, "statistics.interval.ms", "5000", error) &&
         kafkaPassThrough(conf, cluster, error);
@@ -261,6 +305,196 @@ rd_kafka_topic_conf_t* topicConf(rd_kafka_t* producer, const MqttToKafkaConfig& 
 }
 
 } // namespace
+
+// --- The pipe's own look at Kafka --------------------------------------------
+//
+// One thread, a client per cluster of its own (a producer handle that never
+// produces), asking every kAskEverySeconds (every kAskAgainSeconds while a
+// cluster cannot be reached, so its return is seen at once): is the cluster there, how many
+// partitions has each topic a kafka-to-mqtt mapping reads, and where does each
+// start and end. The shards compare that with their consumers. Nothing a
+// consumer knows is taken on trust here: a client that fails a question is
+// let go, and a new one asks next time.
+
+struct KafkaPipe::Watch {
+    struct Ends {
+        int64_t logStart = -1, logEnd = -1;
+    };
+    struct Cluster {
+        bool known = false;            // asked at least once
+        bool reachable = true;
+        int64_t downSince = 0;         // Unix ms, while not reachable
+        std::map<std::string, int> partitions;                     // by topic, the ones that exist
+        std::map<std::pair<std::string, int32_t>, Ends> ends;
+    };
+
+    KafkaPipe* pipe = nullptr;
+    std::mutex lock;
+    std::condition_variable wake;
+    bool stopping = false;                                       // under lock
+    std::map<std::string, Cluster> clusters;                     // under lock, by cluster id
+    std::map<std::string, std::set<std::string>> patternTopics;  // under lock: a pattern mapping's topics, as its consumer saw them
+    std::thread thread;
+
+    // The thread's own.
+    struct Client {
+        std::string signature;
+        rd_kafka_t* handle = nullptr;
+        std::map<std::string, rd_kafka_topic_t*> topics;
+    };
+    std::map<std::string, Client> clients;
+
+    Cluster view(const std::string& id) {
+        std::lock_guard<std::mutex> hold(lock);
+        auto at = clusters.find(id);
+        return at == clusters.end() ? Cluster() : at->second;
+    }
+
+    void start() {
+        thread = std::thread([this] { run(); });
+    }
+    void stop() {
+        {
+            std::lock_guard<std::mutex> hold(lock);
+            stopping = true;
+        }
+        wake.notify_all();
+        if (thread.joinable()) thread.join();
+    }
+
+    void run() {
+        for (;;) {
+            round();
+            std::unique_lock<std::mutex> hold(lock);
+            bool down = false;
+            for (const auto& c : clusters) down = down || !c.second.reachable;
+            const int seconds = down ? kAskAgainSeconds : kAskEverySeconds;
+            if (wake.wait_for(hold, std::chrono::seconds(seconds), [this] { return stopping; })) break;
+        }
+        for (auto& c : clients) drop(c.second);
+        clients.clear();
+    }
+
+    static void drop(Client& client) {
+        for (auto& t : client.topics) rd_kafka_topic_destroy(t.second);
+        client.topics.clear();
+        if (client.handle) rd_kafka_destroy(client.handle);
+        client.handle = nullptr;
+    }
+
+    bool connect(Client& client, const KafkaClusterConfig& cluster) {
+        const std::string signature = clusterSignature(cluster);
+        if (client.handle && client.signature == signature) return true;
+        drop(client);
+        std::string error;
+        rd_kafka_conf_t* conf = rd_kafka_conf_new();
+        // Quiet: the pipe's own clients already say when Kafka is gone. And it
+        // must never create a topic by asking about it.
+        const bool ok = kafkaClusterSettings(conf, cluster, "modbee-watch-" + cluster.id, error) &&
+                        kafkaPassThrough(conf, cluster, error) &&
+                        kafkaSet(conf, "log_level", "0", error) &&
+                        kafkaSet(conf, "allow.auto.create.topics", "false", error);
+        char reason[512];
+        rd_kafka_t* handle = ok ? rd_kafka_new(RD_KAFKA_PRODUCER, conf, reason, sizeof reason) : nullptr;
+        if (handle == nullptr) {
+            rd_kafka_conf_destroy(conf);
+            return false;
+        }
+        client.handle = handle;
+        client.signature = signature;
+        return true;
+    }
+
+    void round() {
+        uint64_t ignored = 0;
+        const std::shared_ptr<const Plan> plan = pipe->currentPlan(ignored);
+        std::set<std::string> used;
+        for (const KafkaClusterConfig& cluster : plan->clusters) {
+            std::set<std::string> topics;
+            bool wanted = false;
+            for (const std::shared_ptr<ToKafka>& to : plan->toKafka) wanted = wanted || to->config.cluster == cluster.id;
+            for (const std::shared_ptr<FromKafka>& from : plan->fromKafka) {
+                if (from->config.cluster != cluster.id) continue;
+                wanted = true;
+                topics.insert(from->config.kafkaTopics.begin(), from->config.kafkaTopics.end());
+                if (!from->config.kafkaTopicPattern.empty()) {
+                    std::lock_guard<std::mutex> hold(lock);
+                    const std::set<std::string>& seen = patternTopics[from->config.id];
+                    topics.insert(seen.begin(), seen.end());
+                }
+            }
+            if (!wanted) continue;
+            used.insert(cluster.id);
+            {
+                std::lock_guard<std::mutex> hold(lock);
+                if (stopping) return;
+            }
+            Client& client = clients[cluster.id];
+            Cluster fresh;
+            bool ok = connect(client, cluster);
+            if (ok && topics.empty()) {
+                const rd_kafka_metadata_t* metadata = nullptr;
+                ok = rd_kafka_metadata(client.handle, 0, nullptr, &metadata, kAskTimeoutMs) == RD_KAFKA_RESP_ERR_NO_ERROR &&
+                     metadata->broker_cnt > 0;
+                if (metadata) rd_kafka_metadata_destroy(metadata);
+            }
+            for (const std::string& name : topics) {
+                if (!ok) break;
+                rd_kafka_topic_t*& topic = client.topics[name];
+                if (topic == nullptr) topic = rd_kafka_topic_new(client.handle, name.c_str(), nullptr);
+                if (topic == nullptr) continue;
+                const rd_kafka_metadata_t* metadata = nullptr;
+                if (rd_kafka_metadata(client.handle, 0, topic, &metadata, kAskTimeoutMs) != RD_KAFKA_RESP_ERR_NO_ERROR) {
+                    ok = false;
+                    break;
+                }
+                std::vector<int32_t> ids;
+                if (metadata->topic_cnt == 1 && metadata->topics[0].err == RD_KAFKA_RESP_ERR_NO_ERROR) {
+                    for (int p = 0; p < metadata->topics[0].partition_cnt; p++) ids.push_back(metadata->topics[0].partitions[p].id);
+                    fresh.partitions[name] = (int)ids.size();
+                }
+                rd_kafka_metadata_destroy(metadata);
+                for (int32_t id : ids) {
+                    int64_t low = -1, high = -1;
+                    const rd_kafka_resp_err_t asked =
+                        rd_kafka_query_watermark_offsets(client.handle, name.c_str(), id, &low, &high, kAskTimeoutMs);
+                    if (asked == RD_KAFKA_RESP_ERR_NO_ERROR) {
+                        fresh.ends[std::make_pair(name, id)] = Ends{low, high};
+                    } else if (asked == RD_KAFKA_RESP_ERR__TIMED_OUT || asked == RD_KAFKA_RESP_ERR__TRANSPORT ||
+                               asked == RD_KAFKA_RESP_ERR__ALL_BROKERS_DOWN) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> hold(lock);
+                Cluster& c = clusters[cluster.id];
+                if (ok) {
+                    c.reachable = true;
+                    c.downSince = 0;
+                    c.partitions.swap(fresh.partitions);
+                    c.ends.swap(fresh.ends);
+                } else {
+                    if (c.reachable || !c.known) c.downSince = unixMillis();
+                    c.reachable = false;
+                }
+                c.known = true;
+            }
+            // Nothing a client that failed held is trusted: a new one asks next time.
+            if (!ok) drop(client);
+        }
+        for (auto at = clients.begin(); at != clients.end();) {
+            if (used.count(at->first)) { ++at; continue; }
+            drop(at->second);
+            at = clients.erase(at);
+        }
+        std::lock_guard<std::mutex> hold(lock);
+        for (auto at = clusters.begin(); at != clusters.end();) {
+            at = used.count(at->first) ? std::next(at) : clusters.erase(at);
+        }
+    }
+};
 
 // --- One shard's clients -----------------------------------------------------
 
@@ -302,7 +536,66 @@ struct KafkaPipe::Shard {
         std::shared_ptr<FromKafka> from;
         rd_kafka_t* handle = nullptr;
         rd_kafka_queue_t* closing = nullptr;   // being closed, without blocking the shard
+        mq_time_t createdAt = 0;
+        mq_time_t closingSince = 0;
+
+        // Its last statistics (onConsumerStatistics): every partition of
+        // the topics it reads, assigned here (desired) or not.
+        struct Part {
+            std::string topic;
+            int32_t partition = 0;
+            bool desired = false;
+            std::string fetchState;
+            int64_t next = -1, app = -1, committed = -1, low = -1, high = -1, stable = -1;
+        };
+        std::vector<Part> parts;
+        bool statsKnown = false;
+        bool brokerUp = false;
+        std::string groupState, joinState;
+        bool everAssigned = false;
+        bool wedged = false, saidWedged = false;   // MODBEE_TEST_KAFKA_WEDGE
+
+        // The watchdog's view of each assigned partition: where it was and
+        // since when, and since when it has not been fetching.
+        // Kept while a partition is not assigned: records that waited
+        // through a rebalance have waited all along.
+        struct Progress {
+            mq_time_t movedAt = 0, idleSince = 0, assignedAt = 0;
+        };
+        std::map<std::pair<std::string, int32_t>, Progress> progress;
+        // When a record of each partition last reached the shard (consume()):
+        // progress is records read - not an offset stored, or a seek.
+        std::map<std::pair<std::string, int32_t>, mq_time_t> readAt;
     };
+
+    // A kafka-to-mqtt mapping's watchdog: by id, so it outlives a consumer
+    // made anew.
+    struct Watchdog {
+        bool down = false;                 // Kafka unreachable, as it last saw
+        mq_time_t downSince = 0;
+        mq_time_t unassignedSince = 0;     // fewer partitions than the topics have
+        int level = 0;                     // recoveries tried in this stall
+        mq_time_t actedAt = 0, backoff = 0;
+        bool checkingAfterOutage = false;
+        std::string verdict;
+        int64_t verdictSince = 0;
+        // Records dropped for their age, not yet said.
+        uint64_t staleUnsaid = 0;
+        std::string staleTopic;
+        int32_t stalePartition = 0;
+        int64_t staleFirst = -1, staleLast = -1, staleOldestMs = 0;
+        mq_time_t staleSaidAt = 0;
+        bool wedged = false;               // MODBEE_TEST_KAFKA_WEDGE, done
+    };
+    std::map<std::string, Watchdog> watchdogs;
+    mq_time_t watchedAt = 0;
+    // Shard 0: the health event's last publication, and what it said.
+    mq_time_t healthAt = 0;
+    std::string healthSaid;
+    // Made anew at the next reconcile: consumers by mapping id, producers by
+    // cluster id.
+    std::set<std::string> renewConsumers, renewProducers;
+    std::map<std::string, std::pair<mq_time_t, mq_time_t>> producerRenewal;   // cluster: when, backoff
 
     // The plan this shard runs, and what it made for it. route[i] is the
     // topic plan->toKafka[i] produces to (null: its cluster has no client).
@@ -342,6 +635,12 @@ struct KafkaPipe::Shard {
     void retire();
     void consume(Consumer& consumer);
     void publishRecord(FromKafka& mapping, const rd_kafka_message_t* record);
+    void watch(Consumer& consumer, mq_time_t now);
+    void watchProducers(mq_time_t now);
+    void noteStale(Watchdog& dog, const FromKafka& from, const rd_kafka_message_t* record, int64_t ageMs);
+    void sayStale(Watchdog& dog, const FromKafka& from, mq_time_t now, bool force);
+    void reposition(Consumer& consumer, const std::vector<KafkaPartitionHealth>& stuck, bool seek,
+                    KafkaRecovery& recovery);
 };
 
 // librdkafka's own errors. Only "every broker is unreachable" changes what the
@@ -350,6 +649,7 @@ void KafkaPipe::Shard::onError(rd_kafka_t*, int error, const char* reason, void*
     Shard& shard = *static_cast<Shard*>(opaque);
     if (error == RD_KAFKA_RESP_ERR__ALL_BROKERS_DOWN) {
         if (!shard.pipe->_brokersDown.exchange(true)) {
+            shard.pipe->_brokersDownSince.store(unixMillis(), std::memory_order_relaxed);
             diagnostics::warning("kafka", "kafka: every broker is unreachable (%s) - publishers' acknowledgements wait\n",
                          reason ? reason : "");
         }
@@ -364,30 +664,59 @@ int KafkaPipe::Shard::onStatistics(rd_kafka_t*, char* json, size_t length, void*
     Shard& shard = *static_cast<Shard*>(opaque);
     const std::string stats(json, length);
     const bool up = stats.find("\"state\":\"UP\"") != std::string::npos;
-    shard.pipe->_brokersDown.store(!up, std::memory_order_relaxed);
+    if (shard.pipe->_brokersDown.exchange(!up, std::memory_order_relaxed) != !up) {
+        shard.pipe->_brokersDownSince.store(up ? 0 : unixMillis(), std::memory_order_relaxed);
+        if (up) shard.pipe->_brokersUpAt.store(unixMillis(), std::memory_order_relaxed);
+    }
     return 0;   // librdkafka frees the document
 }
 
 // A consumer's statistics, inside rd_kafka_consumer_poll() on the shard's own
-// thread: its lag is the sum of every assigned partition's consumer_lag (-1,
-// not known, for one it has no position in yet). A scan, not a parse, as above.
+// thread: where each partition is, read by the watchdog (watch()). Its lag is
+// the sum of every assigned partition's consumer_lag (-1, not known, for one
+// it has no position in yet).
 int KafkaPipe::Shard::onConsumerStatistics(rd_kafka_t*, char* json, size_t length, void* opaque) {
-    const Consumer& consumer = *static_cast<const Consumer*>(opaque);
-    const std::string stats(json, length);
-    static const char kLag[] = "\"consumer_lag\":";
+    Consumer& consumer = *static_cast<Consumer*>(opaque);
+    json::Value doc;
+    if (!json::parse(std::string(json, length), doc)) return 0;
+    consumer.statsKnown = true;
+    consumer.parts.clear();
     int64_t lag = 0;
-    bool known = false;
-    for (size_t at = stats.find(kLag); at != std::string::npos; at = stats.find(kLag, at + 1)) {
-        const long long one = std::strtoll(stats.c_str() + at + sizeof kLag - 1, nullptr, 10);
-        if (one < 0) continue;
-        lag += one;
-        known = true;
+    bool known = false, fetching = false;
+    for (const auto& topic : doc["topics"].fields) {
+        for (const auto& partition : topic.second["partitions"].fields) {
+            const json::Value& p = partition.second;
+            const long long id = p.integer("partition", -1);
+            if (id < 0) continue;   // librdkafka's own unassigned queue
+            Consumer::Part part;
+            part.topic = topic.first;
+            part.partition = (int32_t)id;
+            part.desired = p.flag("desired");
+            part.fetchState = p.str("fetch_state");
+            // librdkafka says -1001 for "no offset": every negative is not known.
+            const auto offset = [&](const char* name) { const long long v = p.integer(name, -1); return v < 0 ? -1 : (int64_t)v; };
+            part.next = offset("next_offset");
+            part.app = offset("app_offset");
+            part.committed = offset("committed_offset");
+            part.low = offset("lo_offset");
+            part.high = offset("hi_offset");
+            part.stable = offset("ls_offset");
+            const long long one = p.integer("consumer_lag", -1);
+            if (part.desired && one >= 0) { lag += one; known = true; }
+            if (part.desired && part.fetchState == "active") fetching = true;
+            consumer.parts.push_back(part);
+        }
     }
+    consumer.brokerUp = false;
+    for (const auto& broker : doc["brokers"].fields) {
+        if (broker.second.integer("nodeid", -1) >= 0 && broker.second.str("state") == "UP") consumer.brokerUp = true;
+    }
+    consumer.groupState = doc["cgrp"].str("state");
+    consumer.joinState = doc["cgrp"].str("join_state");
     consumer.from->counters->lag.store(known ? lag : -1, std::memory_order_relaxed);
     // Fetching at a position: what it reads from now on reaches it (a lag stays -1 on a quiet topic until a record
     // is read, so it cannot say this).
-    consumer.from->counters->fetching.store(stats.find("\"fetch_state\":\"active\"") != std::string::npos,
-                                            std::memory_order_relaxed);
+    consumer.from->counters->fetching.store(fetching, std::memory_order_relaxed);
     return 0;
 }
 
@@ -398,12 +727,19 @@ void KafkaPipe::Shard::onDelivery(rd_kafka_t*, const rd_kafka_message_t* message
     KafkaMappingCounters& counters = *topic.owner->counters;
     const uint64_t deferral = (uint64_t)(uintptr_t)message->_private;
     if (message->err == RD_KAFKA_RESP_ERR_NO_ERROR) {
-        shard.pipe->_brokersDown.store(false, std::memory_order_relaxed);
+        if (shard.pipe->_brokersDown.exchange(false, std::memory_order_relaxed)) {
+            shard.pipe->_brokersDownSince.store(0, std::memory_order_relaxed);
+            shard.pipe->_brokersUpAt.store(unixMillis(), std::memory_order_relaxed);
+        }
         counters.success.fetch_add(1, std::memory_order_relaxed);
+        counters.lastSuccessAt.store(unixMillis(), std::memory_order_relaxed);
+        counters.failingSince.store(0, std::memory_order_relaxed);
         const int64_t latency = rd_kafka_message_latency(message);
         if (latency > 0) counters.latencyMicros.fetch_add((uint64_t)latency, std::memory_order_relaxed);
     } else {
         counters.failed.fetch_add(1, std::memory_order_relaxed);
+        int64_t none = 0;
+        counters.failingSince.compare_exchange_strong(none, unixMillis(), std::memory_order_relaxed);
     }
     if (deferral == 0) return;
     shard.held.fetch_sub(1, std::memory_order_relaxed);
@@ -437,6 +773,7 @@ KafkaPipe::KafkaPipe(const ServerConfig& config) {
 }
 
 KafkaPipe::~KafkaPipe() {
+    if (_watch) _watch->stop();
     // Each shard's clients go with it (~Shard).
     for (std::unique_ptr<Shard>& shard : _shards) shard->broker = nullptr;
 }
@@ -504,6 +841,9 @@ bool KafkaPipe::begin(size_t shards, std::string& error) {
         if (!shard->reconcile(&error)) return false;
         _shards.push_back(std::move(shard));
     }
+    _watch.reset(new Watch());
+    _watch->pipe = this;
+    _watch->start();
     return true;
 }
 
@@ -604,6 +944,7 @@ bool KafkaPipe::Shard::makeConsumer(Consumer& consumer, const KafkaClusterConfig
         return false;
     }
     rd_kafka_poll_set_consumer(handle);
+    consumer.createdAt = mq_millis();
     rd_kafka_queue_t* queue = rd_kafka_queue_get_consumer(handle);
     wakeOnEvents(queue, wake);
     rd_kafka_queue_destroy(queue);
@@ -634,6 +975,7 @@ bool KafkaPipe::Shard::makeConsumer(Consumer& consumer, const KafkaClusterConfig
 void KafkaPipe::Shard::beginClose(Consumer& consumer) {
     if (consumer.handle == nullptr || consumer.closing != nullptr) return;
     consumer.closing = rd_kafka_queue_new(consumer.handle);
+    consumer.closingSince = mq_millis();
     rd_kafka_error_t* failed = rd_kafka_consumer_close_queue(consumer.handle, consumer.closing);
     if (failed != nullptr) rd_kafka_error_destroy(failed);
 }
@@ -671,7 +1013,14 @@ void KafkaPipe::Shard::retire() {
             }
             rd_kafka_event_destroy(event);
         }
-        if (!rd_kafka_consumer_closed(c.handle)) { ++at; continue; }
+        if (!rd_kafka_consumer_closed(c.handle)) {
+            if (mq_elapsed(c.closingSince, mq_millis()) < kCloseGiveUpMs) { ++at; continue; }
+            // A consumer that cannot even close - the one a recovery replaces,
+            // say - is let go without it: Kafka drops it from the group when
+            // its session times out, and its partitions go to the new one.
+            diagnostics::warning("kafka", "kafka-to-mqtt %s: a consumer did not close within %u s - let go without closing\n",
+                                 c.from->config.id.c_str(), (unsigned)(kCloseGiveUpMs / 1000));
+        }
         rd_kafka_queue_destroy(c.closing);
         rd_kafka_destroy_flags(c.handle, RD_KAFKA_DESTROY_F_NO_CONSUMER_CLOSE);
         at = consumers.erase(at);
@@ -708,7 +1057,7 @@ bool KafkaPipe::Shard::reconcile(std::string* error) {
         // Kept, unless a topic it already writes to is asked for with other
         // acks or partitioning: librdkafka keeps one topic object per name, so
         // that takes a producer of its own.
-        bool reusable = keep != nullptr && keep->signature == signature;
+        bool reusable = keep != nullptr && keep->signature == signature && !renewProducers.count(cluster.id);
         for (const std::shared_ptr<ToKafka>& to : next->toKafka) {
             if (!reusable || to->config.cluster != cluster.id) continue;
             const Topic* t = keep->topic(to->config.kafkaTopic);
@@ -774,7 +1123,7 @@ bool KafkaPipe::Shard::reconcile(std::string* error) {
         for (std::unique_ptr<Consumer>& c : consumers) {
             if (c->closing == nullptr && c->from->config.id == from->config.id) match = c.get();
         }
-        if (match != nullptr && match->signature == signature) {
+        if (match != nullptr && match->signature == signature && !renewConsumers.count(from->config.id)) {
             match->from = from;
             kept.insert(match);
             continue;
@@ -794,6 +1143,8 @@ bool KafkaPipe::Shard::reconcile(std::string* error) {
         if (!kept.count(c.get())) beginClose(*c);
     }
 
+    renewConsumers.clear();
+    renewProducers.clear();
     plan = next;
     generation = now;
     return ok;
@@ -897,6 +1248,8 @@ uint32_t KafkaPipe::offer(uint32_t shardIndex, MqttBroker& broker, const MqttBro
             rd_kafka_error_destroy(failure);
             if (headers) rd_kafka_headers_destroy(headers);   // still ours when the produce failed
             to.counters->failed.fetch_add(1, std::memory_order_relaxed);
+            int64_t none = 0;
+            to.counters->failingSince.compare_exchange_strong(none, unixMillis(), std::memory_order_relaxed);
             if (deferral != 0) {
                 broker.concludeDeferred(deferral, 1, 1, kQuotaExceeded);
                 parties++;
@@ -1025,18 +1378,42 @@ void KafkaPipe::Shard::publishRecord(FromKafka& from, const rd_kafka_message_t* 
             continue;
         }
         from.counters->published.fetch_add(1, std::memory_order_relaxed);
+        from.counters->lastPublishedAt.store(unixMillis(), std::memory_order_relaxed);
     }
 }
 
 void KafkaPipe::Shard::consume(Consumer& consumer) {
     const std::shared_ptr<FromKafka> held = consumer.from;    // alive for the whole batch
     FromKafka& from = *held;
+    const int64_t maxAgeMs = (int64_t)from.config.maxAgeSeconds * 1000;
+    const mq_time_t read = mq_millis();
+    rd_kafka_topic_t* lastTopic = nullptr;
+    int32_t lastPartition = -1;
     for (int n = 0; n < kConsumeBudget; n++) {
         rd_kafka_message_t* record = rd_kafka_consumer_poll(consumer.handle, 0);
         if (record == nullptr) return;
         if (record->err == RD_KAFKA_RESP_ERR_NO_ERROR) {
+            if (record->rkt != lastTopic || record->partition != lastPartition) {
+                lastTopic = record->rkt;
+                lastPartition = record->partition;
+                consumer.readAt[std::make_pair(std::string(rd_kafka_topic_name(record->rkt)), record->partition)] = read;
+            }
+            const int64_t now = unixMillis();
             from.counters->polled.fetch_add(1, std::memory_order_relaxed);
-            publishRecord(from, record);
+            from.counters->lastPolledAt.store(now, std::memory_order_relaxed);
+            // TOO OLD: a command that waited in Kafka through an outage is not
+            // carried out hours later. Dropped - and committed, so it is never
+            // read again - and said (sayStale). Its Kafka timestamp: the
+            // producer's clock, or the broker's for a LogAppendTime topic.
+            rd_kafka_timestamp_type_t kind = RD_KAFKA_TIMESTAMP_NOT_AVAILABLE;
+            const int64_t at = rd_kafka_message_timestamp(record, &kind);
+            if (maxAgeMs > 0 && kind != RD_KAFKA_TIMESTAMP_NOT_AVAILABLE && at > 0 && now - at > maxAgeMs) {
+                from.counters->stale.fetch_add(1, std::memory_order_relaxed);
+                from.counters->staleAt.store(now, std::memory_order_relaxed);
+                noteStale(watchdogs[from.config.id], from, record, now - at);
+            } else {
+                publishRecord(from, record);
+            }
             // TAKEN: now, and only now, may this offset be committed. A crash
             // before here re-reads the record - at-least-once - rather than
             // committing one the broker never saw.
@@ -1049,6 +1426,439 @@ void KafkaPipe::Shard::consume(Consumer& consumer) {
         rd_kafka_message_destroy(record);
     }
     backlog = true;
+}
+
+// --- The watchdog -------------------------------------------------------------
+
+namespace {
+
+std::string ageText(int64_t ms) {
+    char text[64];
+    if (ms < 120000) std::snprintf(text, sizeof text, "%lld s", (long long)(ms / 1000));
+    else if (ms < 7200000) std::snprintf(text, sizeof text, "%lld min", (long long)(ms / 60000));
+    else if (ms < 172800000) std::snprintf(text, sizeof text, "%lld h", (long long)(ms / 3600000));
+    else std::snprintf(text, sizeof text, "%lld days", (long long)(ms / 86400000));
+    return text;
+}
+
+std::string skippedText(const std::vector<KafkaSkippedRange>& skipped) {
+    std::string out;
+    for (const KafkaSkippedRange& r : skipped) {
+        char one[256];
+        std::snprintf(one, sizeof one, "%s%s [%d] %lld..%lld (%lld)", out.empty() ? "" : ", ", r.topic.c_str(),
+                      (int)r.partition, (long long)r.from, (long long)(r.to - 1), (long long)(r.to - r.from));
+        out += one;
+    }
+    return out;
+}
+
+} // namespace
+
+void KafkaPipe::Shard::noteStale(Watchdog& dog, const FromKafka& from, const rd_kafka_message_t* record,
+                                 int64_t ageMs) {
+    const char* topic = rd_kafka_topic_name(record->rkt);
+    if (dog.staleUnsaid > 0 && (dog.staleTopic != topic || dog.stalePartition != record->partition)) {
+        sayStale(dog, from, mq_millis(), true);
+    }
+    if (dog.staleUnsaid == 0) {
+        dog.staleTopic = topic;
+        dog.stalePartition = record->partition;
+        dog.staleFirst = record->offset;
+        dog.staleOldestMs = 0;
+    }
+    dog.staleUnsaid++;
+    dog.staleLast = record->offset;
+    dog.staleOldestMs = std::max(dog.staleOldestMs, ageMs);
+}
+
+void KafkaPipe::Shard::sayStale(Watchdog& dog, const FromKafka& from, mq_time_t now, bool force) {
+    if (dog.staleUnsaid == 0 || (!force && mq_elapsed(dog.staleSaidAt, now) < kStaleNoteMs)) return;
+    diagnostics::warning("kafka",
+                         "kafka-to-mqtt %s: dropped %llu record(s) older than max-age %u s, never published: "
+                         "%s [%d] %lld..%lld, the oldest %s old\n",
+                         from.config.id.c_str(), (unsigned long long)dog.staleUnsaid, from.config.maxAgeSeconds,
+                         dog.staleTopic.c_str(), (int)dog.stalePartition, (long long)dog.staleFirst,
+                         (long long)dog.staleLast, ageText(dog.staleOldestMs).c_str());
+    dog.staleUnsaid = 0;
+    dog.staleSaidAt = now;
+}
+
+// Moves each stuck partition back to where it should read from, and stores
+// that as its offset, so the group's commit moves past what Kafka deleted:
+//   its own position, while Kafka still has it - a seek starts the fetch
+//   again, and max-age drops what has waited too long;
+//   the log start, when Kafka deleted records it had not read (they are
+//   gone; that is what is skipped);
+//   the end, when it has no position at all (as auto.offset.reset: latest).
+void KafkaPipe::Shard::reposition(Consumer& consumer, const std::vector<KafkaPartitionHealth>& stuck, bool seek,
+                                  KafkaRecovery& recovery) {
+    rd_kafka_topic_partition_list_t* where = rd_kafka_topic_partition_list_new((int)stuck.size());
+    rd_kafka_topic_partition_list_t* store = rd_kafka_topic_partition_list_new((int)stuck.size());
+    for (const KafkaPartitionHealth& h : stuck) {
+        if (!h.assigned) continue;
+        int64_t target = h.position;
+        if (h.position < 0) {
+            target = h.logEnd >= 0 ? h.logEnd : RD_KAFKA_OFFSET_END;
+        } else if (h.logStart >= 0 && h.position < h.logStart) {
+            KafkaSkippedRange gone;
+            gone.topic = h.topic;
+            gone.partition = h.partition;
+            gone.from = h.position;
+            gone.to = h.logStart;
+            recovery.skipped.push_back(gone);
+            target = h.logStart;
+        }
+        rd_kafka_topic_partition_list_add(where, h.topic.c_str(), h.partition)->offset = target;
+        if (target >= 0 && target != h.committed) {
+            rd_kafka_topic_partition_list_add(store, h.topic.c_str(), h.partition)->offset = target;
+        }
+    }
+    if (store->cnt > 0) rd_kafka_offsets_store(consumer.handle, store);
+    if (seek && where->cnt > 0) {
+        // Asynchronous (no wait): the shard never blocks on Kafka.
+        rd_kafka_error_t* failed = rd_kafka_seek_partitions(consumer.handle, where, 0);
+        if (failed) rd_kafka_error_destroy(failed);
+    }
+    rd_kafka_topic_partition_list_destroy(where);
+    rd_kafka_topic_partition_list_destroy(store);
+}
+
+// Once a second, for each consumer this shard runs: is it reading what is
+// there to read? See KafkaPipe.h and docs/kafka.md, "When it stops reading".
+void KafkaPipe::Shard::watch(Consumer& consumer, mq_time_t now) {
+    FromKafka& from = *consumer.from;
+    const KafkaToMqttConfig& config = from.config;
+    const std::string& id = config.id;
+    Watchdog& dog = watchdogs[id];
+    // FAULT INJECTION, for the tests only (docker/testing/kafka/stall): with
+    // MODBEE_TEST_KAFKA_WEDGE=<mapping id>, the mapping's first consumer has
+    // every partition it holds paused, each time it is given them - a
+    // consumer that has silently stopped fetching, as on 1-4 Dec 2026. A
+    // consumer made anew is not.
+    static const char* const wedge = std::getenv("MODBEE_TEST_KAFKA_WEDGE");
+    if (wedge != nullptr && id == wedge && !dog.wedged) {
+        dog.wedged = true;
+        consumer.wedged = true;
+    }
+    if (consumer.wedged) {
+        rd_kafka_topic_partition_list_t* held = nullptr;
+        if (rd_kafka_assignment(consumer.handle, &held) == RD_KAFKA_RESP_ERR_NO_ERROR && held != nullptr) {
+            if (held->cnt > 0) {
+                rd_kafka_pause_partitions(consumer.handle, held);
+                if (!consumer.saidWedged) {
+                    diagnostics::warning("kafka", "kafka-to-mqtt %s: TEST - %d partition(s) paused (MODBEE_TEST_KAFKA_WEDGE)\n",
+                                         id.c_str(), held->cnt);
+                }
+                consumer.saidWedged = true;
+            }
+            rd_kafka_topic_partition_list_destroy(held);
+        }
+    }
+    sayStale(dog, from, now, false);
+    const mq_time_t stallMs = (mq_time_t)config.stallAfterSeconds * 1000;
+    const KafkaClusterConfig* cluster = plan->cluster(config.cluster);
+    const mq_time_t downMs = (mq_time_t)(cluster ? cluster->downAfterSeconds : 30) * 1000;
+    // A consumer that joins - at start, after Kafka comes back - may wait for
+    // Kafka to drop the member it replaces, a session timeout: no partition
+    // missing for that long is a stall.
+    mq_time_t sessionMs = (mq_time_t)std::strtoul(kSessionTimeoutMs, nullptr, 10);
+    if (cluster) {
+        for (const auto& p : cluster->properties) {
+            if (p.first == "session.timeout.ms") sessionMs = (mq_time_t)std::strtoul(p.second.c_str(), nullptr, 10);
+        }
+    }
+    // A consumer that has never held a partition may be waiting on a member
+    // of another process - the broker before a restart - whose session this
+    // one cannot know: librdkafka's default (45 s) at the least.
+    const mq_time_t heldMs = std::max<mq_time_t>(sessionMs, consumer.everAssigned ? 0 : 45000);
+    const mq_time_t joinMs = std::max<mq_time_t>(stallMs, heldMs + 15000);
+    const int64_t nowUnix = unixMillis();
+    const Watch::Cluster view = pipe->_watch ? pipe->_watch->view(config.cluster) : Watch::Cluster();
+
+    // KAFKA THERE? The pipe's own client says; before its first answer, the consumer's.
+    const bool reachable = view.known ? view.reachable : (!consumer.statsKnown || consumer.brokerUp);
+    if (!reachable) {
+        if (!dog.down) { dog.down = true; dog.downSince = now; }
+    } else if (dog.down) {
+        // KAFKA IS BACK, and the client library is not trusted to have found
+        // its way back: every partition has stall-after from now to be read
+        // again, or it is recovered like any other stall.
+        dog.down = false;
+        for (auto& p : consumer.progress) {
+            p.second.movedAt = now;
+            if (p.second.idleSince) p.second.idleSince = now;
+        }
+        if (dog.unassignedSince) dog.unassignedSince = now;
+        dog.checkingAfterOutage = true;
+        dog.level = 0;
+        diagnostics::warning("kafka", "kafka-to-mqtt %s: Kafka answers again - checking that every partition is read within %u s\n",
+                             id.c_str(), config.stallAfterSeconds);
+    }
+
+    // EVERY PARTITION of its topics: the pipe's own count and ends, the consumer's position.
+    std::set<std::string> topics(config.kafkaTopics.begin(), config.kafkaTopics.end());
+    const bool pattern = !config.kafkaTopicPattern.empty();
+    if (pattern) {
+        std::set<std::string> seen;
+        for (const Consumer::Part& part : consumer.parts) seen.insert(part.topic);
+        topics.insert(seen.begin(), seen.end());
+        if (pipe->_watch) {
+            std::lock_guard<std::mutex> hold(pipe->_watch->lock);
+            pipe->_watch->patternTopics[id] = seen;
+        }
+    }
+    std::map<std::pair<std::string, int32_t>, KafkaPartitionHealth> rows;
+    for (const std::string& topic : topics) {
+        auto count = view.partitions.find(topic);
+        if (count == view.partitions.end()) continue;
+        for (int p = 0; p < count->second; p++) {
+            KafkaPartitionHealth& h = rows[std::make_pair(topic, (int32_t)p)];
+            h.topic = topic;
+            h.partition = p;
+        }
+    }
+    std::map<std::pair<std::string, int32_t>, const Consumer::Part*> stats;
+    for (const Consumer::Part& part : consumer.parts) {
+        if (!topics.count(part.topic)) continue;
+        const auto key = std::make_pair(part.topic, part.partition);
+        stats[key] = &part;
+        KafkaPartitionHealth& h = rows[key];
+        h.topic = part.topic;
+        h.partition = part.partition;
+    }
+
+    uint32_t assigned = 0;
+    int64_t lag = 0;
+    bool lagKnown = false, waitingAny = false;
+    std::vector<std::string> reasons;
+    std::vector<KafkaPartitionHealth> stuck;
+    for (auto& row : rows) {
+        KafkaPartitionHealth& h = row.second;
+        auto s = stats.find(row.first);
+        const Consumer::Part* part = s == stats.end() ? nullptr : s->second;
+        auto ends = view.ends.find(row.first);
+        const int64_t askedLow = ends == view.ends.end() ? -1 : ends->second.logStart;
+        const int64_t askedHigh = ends == view.ends.end() ? -1 : ends->second.logEnd;
+        if (part) {
+            h.assigned = part->desired;
+            h.fetchState = part->fetchState;
+            h.committed = part->committed;
+            h.position = part->app >= 0 ? part->app : part->committed >= 0 ? part->committed : part->next;
+        }
+        h.logStart = askedLow >= 0 ? askedLow : part ? part->low : -1;
+        h.logEnd = askedHigh >= 0 ? askedHigh : part ? part->high : -1;
+        h.outOfRange = h.logStart >= 0 && ((h.committed >= 0 && h.committed < h.logStart) ||
+                                           (h.assigned && h.position >= 0 && h.position < h.logStart));
+        if (!h.assigned) {
+            auto kept = consumer.progress.find(row.first);
+            if (kept != consumer.progress.end()) {
+                kept->second.assignedAt = 0;
+                kept->second.idleSince = 0;
+            }
+            continue;
+        }
+        assigned++;
+        if (h.position >= 0 && h.logEnd >= 0) {
+            h.lag = std::max<int64_t>(0, h.logEnd - h.position);
+            lag += h.lag;
+            lagKnown = true;
+        }
+        Consumer::Progress& progress = consumer.progress[row.first];
+        if (progress.movedAt == 0) progress.movedAt = now;
+        if (progress.assignedAt == 0) progress.assignedAt = now;
+        const bool settled = mq_elapsed(progress.assignedAt, now) >= kAssignGraceMs;
+        auto read = consumer.readAt.find(row.first);
+        if (read != consumer.readAt.end()) {
+            if (mq_elapsed(progress.movedAt, read->second) < 0x80000000u) progress.movedAt = read->second;
+            consumer.readAt.erase(read);
+        }
+        // WAITING: records past where it is. Not when it stands at the last
+        // stable offset and its own fetches see the end Kafka told the pipe -
+        // an open transaction, which read_committed rightly waits for.
+        bool waiting = h.lag > 0 || (h.position < 0 && h.outOfRange);
+        if (waiting && part->stable >= 0 && h.position >= part->stable && (askedHigh < 0 || askedHigh <= part->high)) {
+            waiting = false;
+        }
+        if (!waiting) progress.movedAt = now;
+        waitingAny = waitingAny || waiting;
+        if (h.fetchState == "active") progress.idleSince = 0;
+        else if (progress.idleSince == 0) progress.idleSince = now;
+        if (!reachable) continue;
+        char why[384] = "";
+        const mq_time_t waited = mq_elapsed(progress.movedAt, now);
+        if (settled && waiting && (waited >= stallMs || (h.outOfRange && waited >= std::min(stallMs, kOutOfRangeMs)))) {
+            std::snprintf(why, sizeof why, "%s [%d]: %lld record(s) waiting at offset %lld (log %lld..%lld), not moved for %u s",
+                          h.topic.c_str(), (int)h.partition, (long long)h.lag, (long long)h.position,
+                          (long long)h.logStart, (long long)h.logEnd, (unsigned)(mq_elapsed(progress.movedAt, now) / 1000));
+        } else if (progress.idleSince != 0 && mq_elapsed(progress.idleSince, now) >= stallMs) {
+            std::snprintf(why, sizeof why, "%s [%d]: not fetching (%s) for %u s", h.topic.c_str(), (int)h.partition,
+                          h.fetchState.c_str(), (unsigned)(mq_elapsed(progress.idleSince, now) / 1000));
+        }
+        if (why[0]) {
+            reasons.push_back(why);
+            stuck.push_back(h);
+        }
+    }
+    if (assigned > 0) consumer.everAssigned = true;
+    const uint32_t total = (uint32_t)rows.size();
+
+    // EVERY PARTITION ASSIGNED - unless several servers share the group.
+    const bool short_ = !config.sharedGroup && reachable && (total > 0 ? assigned < total : !pattern && view.known);
+    if (!short_) dog.unassignedSince = 0;
+    else if (dog.unassignedSince == 0) dog.unassignedSince = now;
+    const bool unassignedStall = dog.unassignedSince != 0 && mq_elapsed(dog.unassignedSince, now) >= joinMs;
+    if (unassignedStall) {
+        char why[256];
+        if (total > 0) {
+            std::snprintf(why, sizeof why, "%u of %u partition(s) assigned for %u s", assigned, total,
+                          (unsigned)(mq_elapsed(dog.unassignedSince, now) / 1000));
+        } else {
+            std::snprintf(why, sizeof why, "no partition to read for %u s - does the topic exist?",
+                          (unsigned)(mq_elapsed(dog.unassignedSince, now) / 1000));
+        }
+        reasons.push_back(why);
+    }
+    const bool downStall = !reachable && mq_elapsed(dog.downSince, now) >= downMs;
+    if (!reachable) {
+        char why[256];
+        std::snprintf(why, sizeof why, "Kafka cluster %s unreachable for %u s", config.cluster.c_str(),
+                      (unsigned)(mq_elapsed(dog.downSince, now) / 1000));
+        reasons.insert(reasons.begin(), why);
+    }
+
+    // THE VERDICT
+    std::string verdict;
+    if (downStall || !stuck.empty() || unassignedStall) {
+        verdict = "stalled";
+    } else if (!consumer.everAssigned && dog.level == 0 && mq_elapsed(consumer.createdAt, now) < joinMs) {
+        verdict = "starting";
+        reasons.clear();
+    } else if (waitingAny || dog.unassignedSince != 0 || !reachable) {
+        verdict = "lagging";
+        if (waitingAny) {
+            char why[128];
+            std::snprintf(why, sizeof why, "%lld record(s) waiting to be read", (long long)lag);
+            reasons.push_back(why);
+        }
+        if (dog.unassignedSince != 0) {
+            char why[128];
+            std::snprintf(why, sizeof why, "%u of %u partition(s) assigned", assigned, total);
+            reasons.push_back(why);
+        }
+    } else {
+        verdict = "healthy";
+    }
+
+    // ACT: seek first; then make the consumer anew, backing off.
+    KafkaRecovery recovery;
+    bool acted = false;
+    // A topic that does not exist is said, not acted on: no consumer reads it.
+    if (reachable && (!stuck.empty() || (unassignedStall && total > 0)) &&
+        (dog.level == 0 || mq_elapsed(dog.actedAt, now) >= dog.backoff)) {
+        std::string why;
+        for (const std::string& r : reasons) why += (why.empty() ? "" : "; ") + r;
+        bool outOfRange = false;
+        for (const KafkaPartitionHealth& h : stuck) outOfRange = outOfRange || h.outOfRange;
+        recovery.at = nowUnix;
+        recovery.reason = outOfRange ? "offset out of range" : !stuck.empty() ? "no progress"
+                        : dog.checkingAfterOutage ? "not assigned after Kafka came back" : "not assigned";
+        if (dog.level == 0 && !stuck.empty()) {
+            recovery.action = "seek";
+            reposition(consumer, stuck, true, recovery);
+            diagnostics::error("kafka", "kafka-to-mqtt %s: STALLED (%s) - seeking %zu partition(s) to read again%s%s\n",
+                               id.c_str(), why.c_str(), stuck.size(),
+                               recovery.skipped.empty() ? "" : "; Kafka deleted records before they were read, skipped: ",
+                               skippedText(recovery.skipped).c_str());
+            dog.backoff = std::min(stallMs, kSeekGraceMs);
+        } else {
+            recovery.action = "new consumer";
+            reposition(consumer, stuck, false, recovery);
+            renewConsumers.insert(id);
+            generation = 0;    // reconcile at the next pass makes it
+            dog.backoff = dog.level <= 1 ? stallMs : std::min<mq_time_t>(dog.backoff * 2, kMaxBackoffMs);
+            diagnostics::error("kafka", "kafka-to-mqtt %s: STALLED (%s) - making its consumer anew (recovery %d, the next "
+                               "in %u s if this does not work)%s%s\n",
+                               id.c_str(), why.c_str(), dog.level + 1, (unsigned)(dog.backoff / 1000),
+                               recovery.skipped.empty() ? "" : "; Kafka deleted records before they were read, skipped: ",
+                               skippedText(recovery.skipped).c_str());
+        }
+        dog.level++;
+        dog.actedAt = now;
+        acted = true;
+    }
+    if (verdict == "healthy" && (dog.level > 0 || dog.checkingAfterOutage)) {
+        diagnostics::warning("kafka", "kafka-to-mqtt %s: reading again - %u partition(s) assigned, nothing waiting%s\n",
+                             id.c_str(), assigned, dog.level > 0 ? " (recovered)" : " after Kafka came back");
+        dog.level = 0;
+        dog.checkingAfterOutage = false;
+    }
+    if (verdict != dog.verdict) {
+        if (verdict == "stalled" && !acted) {
+            std::string why;
+            for (const std::string& r : reasons) why += (why.empty() ? "" : "; ") + r;
+            diagnostics::error("kafka", "kafka-to-mqtt %s: STALLED - %s\n", id.c_str(), why.c_str());
+        } else if (dog.verdict == "stalled") {
+            diagnostics::warning("kafka", "kafka-to-mqtt %s: no longer stalled (%s)\n", id.c_str(), verdict.c_str());
+        }
+        dog.verdict = verdict;
+        dog.verdictSince = nowUnix;
+    }
+
+    // WHAT /health AND /metrics READ
+    KafkaMappingCounters& counters = *from.counters;
+    std::lock_guard<std::mutex> hold(counters.healthLock);
+    KafkaConsumerHealth& health = counters.health;
+    health.verdict = verdict;
+    health.since = dog.verdictSince;
+    health.reasons = reasons;
+    health.assigned = assigned;
+    health.partitions = total;
+    health.lag = lagKnown ? lag : -1;
+    health.detail.clear();
+    for (auto& row : rows) health.detail.push_back(row.second);
+    if (!consumer.statsKnown) health.state = "starting";
+    else if (dog.level > 0 && mq_elapsed(dog.actedAt, now) < stallMs) health.state = "recovering";
+    else if (consumer.groupState != "up" || consumer.joinState != "steady") health.state = "joining";
+    else health.state = assigned > 0 ? "assigned" : "unassigned";
+    if (acted) {
+        health.recoveries++;
+        for (const KafkaSkippedRange& r : recovery.skipped) health.skipped += (uint64_t)(r.to - r.from);
+        health.hasRecovery = true;
+        health.lastRecovery = recovery;
+    }
+}
+
+// mqtt-to-kafka: a producer whose every record has failed for a minute, while
+// the cluster answers the pipe's own questions, is made anew - the same
+// distrust of a long-lived client after trouble as for consumers.
+void KafkaPipe::Shard::watchProducers(mq_time_t now) {
+    if (!plan || !pipe->_watch) return;
+    const int64_t nowUnix = unixMillis();
+    std::set<std::string> failing;
+    for (size_t m = 0; m < plan->toKafka.size() && m < routeProducer.size(); m++) {
+        if (routeProducer[m] == nullptr) continue;
+        const KafkaMappingCounters& counters = *plan->toKafka[m]->counters;
+        const int64_t since = counters.failingSince.load(std::memory_order_relaxed);
+        if (since != 0 && nowUnix - since >= kProducerFailingMs) failing.insert(plan->toKafka[m]->config.cluster);
+    }
+    for (auto at = producerRenewal.begin(); at != producerRenewal.end();) {
+        at = failing.count(at->first) ? std::next(at) : producerRenewal.erase(at);
+    }
+    for (const std::string& cluster : failing) {
+        const Watch::Cluster view = pipe->_watch->view(cluster);
+        if (!view.known || !view.reachable) continue;   // Kafka itself is gone: nothing a new client would change
+        auto renewal = producerRenewal.find(cluster);
+        if (renewal != producerRenewal.end() && mq_elapsed(renewal->second.first, now) < renewal->second.second) continue;
+        const mq_time_t backoff = renewal == producerRenewal.end()
+                                      ? (mq_time_t)kProducerFailingMs
+                                      : std::min<mq_time_t>(renewal->second.second * 2, kMaxBackoffMs);
+        producerRenewal[cluster] = std::make_pair(now, backoff);
+        renewProducers.insert(cluster);
+        generation = 0;
+        diagnostics::error("kafka", "mqtt-to-kafka: every record to cluster %s has failed for a minute or more while Kafka "
+                           "answers - making shard %u's producer anew (again in %u s if this does not work)\n",
+                           cluster.c_str(), index, (unsigned)(backoff / 1000));
+    }
 }
 
 void KafkaPipe::service(uint32_t shardIndex, MqttBroker& broker) {
@@ -1073,6 +1883,44 @@ void KafkaPipe::service(uint32_t shardIndex, MqttBroker& broker) {
     }
     shard.inService = false;
     shard.retire();
+    if (mq_elapsed(shard.watchedAt, now) >= kWatchIntervalMs) {
+        shard.watchedAt = now;
+        for (size_t i = 0; i < shard.consumers.size(); i++) {
+            Shard::Consumer& consumer = *shard.consumers[i];
+            if (consumer.closing == nullptr) shard.watch(consumer, now);
+        }
+        shard.watchProducers(now);
+        if (shardIndex == 0 && _healthEvents && _healthEvents()) publishHealth(shard, now);
+    }
+}
+
+// $modbee/events/health (docs/events.md): the health document, as an event,
+// from shard 0 - every 10 s, and at once when any verdict changes. It travels
+// as any event does: to $modbee/events/# subscribers, and to Kafka by a
+// mapping with that filter.
+void KafkaPipe::publishHealth(Shard& shard, mq_time_t now) {
+    const KafkaPipeStatus health = status();
+    std::string said = health.verdict;
+    for (const KafkaPipeStatus::Mapping& m : health.mappings) said += "," + m.id + "=" + m.health.verdict;
+    if (said == shard.healthSaid && shard.healthAt != 0 && mq_elapsed(shard.healthAt, now) < kHealthEveryMs) return;
+    shard.healthSaid = said;
+    shard.healthAt = now;
+    std::string document;
+    renderKafkaHealth(health, document);
+    while (!document.empty() && document.back() == '\n') document.pop_back();
+    const std::string payload = "{\"event\":\"health\",\"time\":" + std::to_string(unixMillis()) + "," + document.substr(1);
+    static const std::string kTopic = "$modbee/events/health";
+    MqttProperties properties;
+    MqttBrokerRouted message;
+    message.topic = spanOf(kTopic);
+    message.payload = spanOf(payload);
+    message.qos = 0;
+    message.retain = false;
+    message.properties = &properties;
+    // As a record's publication: what reaches offer() on this thread does not take a new plan mid-pass.
+    shard.inService = true;
+    shard.broker->publishMessage(message);
+    shard.inService = false;
 }
 
 bool KafkaPipe::hasPendingWork(uint32_t shardIndex) {
@@ -1096,35 +1944,126 @@ void KafkaPipe::stop(uint32_t shardIndex, MqttBroker& broker) {
     shard.broker = nullptr;
 }
 
+namespace {
+
+int rankOf(const std::string& verdict) {
+    return verdict == "stalled" ? 3 : verdict == "lagging" ? 2 : verdict == "starting" ? 1 : 0;
+}
+
+} // namespace
+
 KafkaPipeStatus KafkaPipe::status() const {
     KafkaPipeStatus out;
-    out.kafkaReachable = !_brokersDown.load(std::memory_order_relaxed);
+    const int64_t now = unixMillis();
     uint64_t ignored = 0;
     const std::shared_ptr<const Plan> plan = currentPlan(ignored);
+
+    // KAFKA THERE? Its producers say (librdkafka), and the pipe's own questions do.
+    std::map<std::string, int64_t> downSince;   // by cluster: Unix ms, 0 reachable
+    const bool producersDown = _brokersDown.load(std::memory_order_relaxed);
+    const int64_t producersDownSince = _brokersDownSince.load(std::memory_order_relaxed);
+    const int64_t producersUpAt = _brokersUpAt.load(std::memory_order_relaxed);
+    for (const KafkaClusterConfig& c : plan->clusters) {
+        int64_t since = 0;
+        if (_watch) {
+            const Watch::Cluster view = _watch->view(c.id);
+            if (view.known && !view.reachable) since = view.downSince ? view.downSince : now;
+            // The producers connected since the pipe's own question failed:
+            // Kafka is back, and the next question (within a second) agrees.
+            if (since != 0 && !producersDown && producersUpAt > since) since = 0;
+        }
+        downSince[c.id] = since;
+    }
+    out.kafkaReachable = !producersDown;
+    for (const auto& d : downSince) {
+        if (d.second == 0) continue;
+        out.kafkaReachable = false;
+        if (out.kafkaDownSince == 0 || d.second < out.kafkaDownSince) out.kafkaDownSince = d.second;
+    }
+    if (producersDown) {
+        const int64_t since = producersDownSince ? producersDownSince : now;
+        if (out.kafkaDownSince == 0 || since < out.kafkaDownSince) out.kafkaDownSince = since;
+    }
+
     for (const std::shared_ptr<ToKafka>& to : plan->toKafka) {
         KafkaPipeStatus::Mapping m;
         m.id = to->config.id;
         m.toKafka = true;
+        m.cluster = to->config.cluster;
         m.send = to->counters->send.load();
         m.success = to->counters->success.load();
         m.failed = to->counters->failed.load();
         m.tooLarge = to->counters->tooLarge.load();
         m.latencyMicros = to->counters->latencyMicros.load();
+        m.lastSuccessAt = to->counters->lastSuccessAt.load();
+        m.failingSince = to->counters->failingSince.load();
+        // ITS VERDICT: records failing, or its cluster gone, for long enough.
+        const KafkaClusterConfig* cluster = plan->cluster(m.cluster);
+        const int64_t downMs = (int64_t)(cluster ? cluster->downAfterSeconds : 30) * 1000;
+        int64_t down = downSince.count(m.cluster) ? downSince[m.cluster] : 0;
+        if (down == 0 && producersDown) down = producersDownSince ? producersDownSince : now;
+        KafkaConsumerHealth& h = m.health;
+        char why[192];
+        if (down != 0) {
+            std::snprintf(why, sizeof why, "Kafka cluster %s unreachable for %lld s", m.cluster.c_str(),
+                          (long long)((now - down) / 1000));
+            h.reasons.push_back(why);
+        }
+        if (m.failingSince != 0) {
+            std::snprintf(why, sizeof why, "every record has failed for %lld s", (long long)((now - m.failingSince) / 1000));
+            h.reasons.push_back(why);
+        }
+        h.verdict = (down != 0 && now - down >= downMs) || (m.failingSince != 0 && now - m.failingSince >= kProducerFailingMs)
+                        ? "stalled" : (down != 0 || m.failingSince != 0) ? "lagging" : "healthy";
+        h.since = h.verdict == "healthy" ? 0 : m.failingSince != 0 ? m.failingSince : down;
         out.mappings.push_back(m);
     }
     for (const std::shared_ptr<FromKafka>& from : plan->fromKafka) {
         KafkaPipeStatus::Mapping m;
         m.id = from->config.id;
         m.toKafka = false;
+        m.cluster = from->config.cluster;
+        m.group = from->config.group;
+        m.maxAgeSeconds = from->config.maxAgeSeconds;
         m.polled = from->counters->polled.load();
         m.published = from->counters->published.load();
         m.invalid = from->counters->invalid.load();
         m.refused = from->counters->refused.load();
+        m.stale = from->counters->stale.load();
+        m.staleAt = from->counters->staleAt.load();
+        m.lastPolledAt = from->counters->lastPolledAt.load();
+        m.lastPublishedAt = from->counters->lastPublishedAt.load();
         m.lag = from->counters->lag.load();
         m.fetching = from->counters->fetching.load();
+        {
+            std::lock_guard<std::mutex> hold(from->counters->healthLock);
+            m.health = from->counters->health;
+        }
+        if (m.health.since == 0) m.health.since = now;   // not looked at yet: starting
+        std::set<std::string> topics(from->config.kafkaTopics.begin(), from->config.kafkaTopics.end());
+        for (const KafkaPartitionHealth& p : m.health.detail) topics.insert(p.topic);
+        m.topics.assign(topics.begin(), topics.end());
         out.mappings.push_back(m);
     }
     for (const std::unique_ptr<Shard>& shard : _shards) out.heldAcknowledgements += shard->held.load();
+
+    // THE WORST OF THEM, and since when.
+    int worst = 0;
+    for (const KafkaPipeStatus::Mapping& m : out.mappings) {
+        worst = std::max(worst, rankOf(m.health.verdict));
+        for (const std::string& r : m.health.reasons) {
+            if (m.health.verdict == "healthy" || m.health.verdict == "starting") continue;
+            out.reasons.push_back((m.toKafka ? "mqtt-to-kafka " : "kafka-to-mqtt ") + m.id + ": " + r);
+        }
+    }
+    out.verdict = worst == 3 ? "stalled" : worst == 2 ? "lagging" : worst == 1 ? "starting" : "healthy";
+    std::lock_guard<std::mutex> hold(_verdictLock);
+    if (out.verdict != _verdict) {
+        _verdict = out.verdict;
+        _verdictSince = now;
+    }
+    out.since = _verdictSince;
+    out.server = _serverName;
     return out;
 }
 
@@ -1180,4 +2119,52 @@ void renderKafkaMetrics(const KafkaPipeStatus& status, std::string& out) {
     out += "# HELP modbee_kafka_held_acknowledgements PUBACK/PUBRECs waiting on Kafka now.\n"
            "# TYPE modbee_kafka_held_acknowledgements gauge\n"
            "modbee_kafka_held_acknowledgements " + std::to_string(status.heldAcknowledgements) + "\n";
+    series(out, "modbee_kafka_kafka_to_mqtt_stale_total", "counter",
+           "Records older than max-age, dropped and never published.", status, false, &M::stale);
+
+    // THE WATCHDOG'S (docs/kafka.md, "When it stops reading")
+    const auto gauge = [&](const char* name, const char* help) {
+        out += std::string("# HELP ") + name + " " + help + "\n# TYPE " + name + " gauge\n";
+    };
+    const auto one = [&](const char* name, const KafkaPipeStatus::Mapping& m, const std::string& value) {
+        out += std::string(name) + "{mapping=\"" + label(m.id) + "\"} " + value + "\n";
+    };
+    const auto seconds = [](int64_t ms) {
+        char text[32];
+        std::snprintf(text, sizeof text, "%.3f", (double)ms / 1000.0);
+        return std::string(text);
+    };
+    gauge("modbee_kafka_reachable", "1 while every Kafka cluster answers, 0 while one does not.");
+    out += std::string("modbee_kafka_reachable ") + (status.kafkaReachable ? "1" : "0") + "\n";
+    gauge("modbee_kafka_stalled", "1 while any mapping is stalled (GET /health answers 503).");
+    out += std::string("modbee_kafka_stalled ") + (status.verdict == "stalled" ? "1" : "0") + "\n";
+    gauge("modbee_kafka_kafka_to_mqtt_stalled", "1 while the mapping is stalled: it is not reading what is there to read.");
+    for (const auto& m : status.mappings) if (!m.toKafka) one("modbee_kafka_kafka_to_mqtt_stalled", m, m.health.verdict == "stalled" ? "1" : "0");
+    gauge("modbee_kafka_kafka_to_mqtt_assigned_partitions", "Partitions this server's consumer holds.");
+    for (const auto& m : status.mappings) if (!m.toKafka) one("modbee_kafka_kafka_to_mqtt_assigned_partitions", m, std::to_string(m.health.assigned));
+    gauge("modbee_kafka_kafka_to_mqtt_partitions", "Partitions its topics have.");
+    for (const auto& m : status.mappings) if (!m.toKafka) one("modbee_kafka_kafka_to_mqtt_partitions", m, std::to_string(m.health.partitions));
+    gauge("modbee_kafka_kafka_to_mqtt_last_polled_timestamp_seconds", "When the last record was read (Unix time; 0 never).");
+    for (const auto& m : status.mappings) if (!m.toKafka) one("modbee_kafka_kafka_to_mqtt_last_polled_timestamp_seconds", m, seconds(m.lastPolledAt));
+    gauge("modbee_kafka_kafka_to_mqtt_last_published_timestamp_seconds", "When the last message was published (Unix time; 0 never).");
+    for (const auto& m : status.mappings) if (!m.toKafka) one("modbee_kafka_kafka_to_mqtt_last_published_timestamp_seconds", m, seconds(m.lastPublishedAt));
+    out += "# HELP modbee_kafka_kafka_to_mqtt_recoveries_total Times the watchdog moved a stalled consumer on.\n"
+           "# TYPE modbee_kafka_kafka_to_mqtt_recoveries_total counter\n";
+    for (const auto& m : status.mappings) if (!m.toKafka) one("modbee_kafka_kafka_to_mqtt_recoveries_total", m, std::to_string(m.health.recoveries));
+    out += "# HELP modbee_kafka_kafka_to_mqtt_skipped_total Records a recovery moved past: Kafka deleted them before they were read.\n"
+           "# TYPE modbee_kafka_kafka_to_mqtt_skipped_total counter\n";
+    for (const auto& m : status.mappings) if (!m.toKafka) one("modbee_kafka_kafka_to_mqtt_skipped_total", m, std::to_string(m.health.skipped));
+    gauge("modbee_kafka_kafka_to_mqtt_lag", "Records past the consumer's position, per partition it holds.");
+    for (const auto& m : status.mappings) {
+        if (m.toKafka) continue;
+        for (const KafkaPartitionHealth& p : m.health.detail) {
+            if (!p.assigned || p.lag < 0) continue;
+            out += "modbee_kafka_kafka_to_mqtt_lag{mapping=\"" + label(m.id) + "\",topic=\"" + label(p.topic) +
+                   "\",partition=\"" + std::to_string(p.partition) + "\"} " + std::to_string(p.lag) + "\n";
+        }
+    }
+    gauge("modbee_kafka_mqtt_to_kafka_stalled", "1 while every record has failed for a minute, or its cluster is unreachable.");
+    for (const auto& m : status.mappings) if (m.toKafka) one("modbee_kafka_mqtt_to_kafka_stalled", m, m.health.verdict == "stalled" ? "1" : "0");
 }
+
+

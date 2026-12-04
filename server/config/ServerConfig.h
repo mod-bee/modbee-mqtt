@@ -117,6 +117,8 @@ struct KafkaClusterConfig {
     std::string passwordFile;          // where `password` was read from, when it was
     // Anything else, handed to librdkafka exactly as written ("linger.ms").
     std::vector<std::pair<std::string, std::string>> properties;
+    // Seconds Kafka may be unreachable before the pipe's health says stalled.
+    uint32_t downAfterSeconds = 30;
     size_t line = 0;
 };
 
@@ -181,6 +183,17 @@ struct KafkaToMqttConfig {
     bool hasMessageExpiry = false;
     uint32_t messageExpiry = 0;
     std::vector<std::pair<std::string, std::string>> userProperties;
+    // A record older than this (seconds, by its Kafka timestamp) is dropped,
+    // never published: a command queued during an outage must not reach a
+    // device hours later. 0 publishes records of any age.
+    uint32_t maxAgeSeconds = 60;
+    // Seconds a partition may wait with records it has not read - or the
+    // mapping go without every partition - before it is stalled, recovered
+    // and reported (docs/kafka.md, "When it stops reading").
+    uint32_t stallAfterSeconds = 30;
+    // Several servers read with this group, so this one holding only some of
+    // the partitions is normal.
+    bool sharedGroup = false;
     // Not in the file: a record whose mqtt-link header is this is one the
     // link wrote itself, and is not read back (Kafka's No Local).
     std::string skipLink;

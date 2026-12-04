@@ -496,11 +496,19 @@ named `kafka-password`.
   with `modbee-mqtt listeners set --connect-rate`.
 - **Open files:** one per connection. The compose files set `nofile` to a
   million; with `docker run`, add `--ulimit nofile=1048576:1048576`.
-- **Health:** the image checks its own MQTT ports, so `docker ps` shows
+- **Health:** with metrics on (`--metrics-port 9464`, or a `metrics:`
+  section, as the compose files have), the image's health check reads
+  `GET /health`, so `docker ps` shows `unhealthy` while a Kafka pipe is
+  stalled - a `kafka-to-mqtt` mapping not reading the records waiting for it,
+  its partitions not held, or Kafka unreachable for 30 seconds - and not only
+  when the process is gone ([kafka.md](kafka.md#health)). The broker moves a
+  stalled consumer on by itself; the health check is what tells you it had
+  to. With metrics off, the image checks its own MQTT ports instead:
   `healthy` once the plain port or the TLS port accepts a connection - either
-  will do, so a broker with plain MQTT turned off is healthy too.
-  `--metrics-port 9464` (or a `metrics:` section) adds Prometheus metrics at
-  `/metrics`, and two checks for an orchestrator or a load balancer:
+  will do, so a broker with plain MQTT turned off is healthy too. Ports moved
+  only in modbee.yaml are not followed; move them with `MODBEE_METRICS_PORT`,
+  `MODBEE_BROKER_PORT` and `MODBEE_BROKER_TLS_PORT` for the check to follow.
+  Metrics add two more checks for an orchestrator or a load balancer:
   `/healthz` answers while the process does (liveness), and `/readyz` answers
   `200 ready` only while the broker is running and Kafka can be reached -
   `503 not ready: Kafka cannot be reached` otherwise (readiness;

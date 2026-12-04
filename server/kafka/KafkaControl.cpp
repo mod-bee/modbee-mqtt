@@ -4,6 +4,7 @@
 // ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
 
 #include "KafkaControl.h"
+#include "Json.h"
 
 #include "ServerOs.h"
 
@@ -239,4 +240,90 @@ KafkaPipeStatus KafkaControl::status() const {
         return none;
     }
     return _live->status();
+}
+
+// --- GET /health ---------------------------------------------------------------
+
+namespace {
+
+void jsonTime(std::string& out, const char* name, int64_t ms) {
+    out += std::string(",\"") + name + "\":" + (ms > 0 ? std::to_string(ms) : std::string("null"));
+}
+
+void jsonReasons(std::string& out, const std::vector<std::string>& reasons) {
+    out += ",\"reasons\":[";
+    for (size_t i = 0; i < reasons.size(); i++) out += (i ? "," : "") + json::quote(reasons[i]);
+    out += "]";
+}
+
+} // namespace
+
+bool renderKafkaHealth(const KafkaPipeStatus& status, std::string& out) {
+    out = "{\"verdict\":" + json::quote(status.verdict) + ",\"since\":" + std::to_string(status.since) +
+          ",\"server\":" + json::quote(status.server);
+    jsonReasons(out, status.reasons);
+    out += std::string(",\"kafka\":{\"reachable\":") + (status.kafkaReachable ? "true" : "false");
+    jsonTime(out, "downSince", status.kafkaDownSince);
+    out += "},\"fromKafka\":[";
+    bool first = true;
+    for (const KafkaPipeStatus::Mapping& m : status.mappings) {
+        if (m.toKafka) continue;
+        const KafkaConsumerHealth& h = m.health;
+        out += std::string(first ? "" : ",") + "{\"id\":" + json::quote(m.id) + ",\"group\":" + json::quote(m.group) +
+               ",\"topics\":[";
+        first = false;
+        for (size_t i = 0; i < m.topics.size(); i++) out += (i ? "," : "") + json::quote(m.topics[i]);
+        out += "],\"verdict\":" + json::quote(h.verdict) + ",\"since\":" + std::to_string(h.since) +
+               ",\"state\":" + json::quote(h.state);
+        jsonReasons(out, h.reasons);
+        out += ",\"assigned\":" + std::to_string(h.assigned) + ",\"partitions\":" + std::to_string(h.partitions) +
+               ",\"lag\":" + std::to_string(h.lag);
+        jsonTime(out, "lastPolledAt", m.lastPolledAt);
+        jsonTime(out, "lastPublishedAt", m.lastPublishedAt);
+        out += ",\"polled\":" + std::to_string(m.polled) + ",\"published\":" + std::to_string(m.published) +
+               ",\"stale\":{\"dropped\":" + std::to_string(m.stale);
+        jsonTime(out, "lastAt", m.staleAt);
+        out += ",\"maxAgeMs\":" + std::to_string((uint64_t)m.maxAgeSeconds * 1000) + "}" +
+               ",\"recoveries\":" + std::to_string(h.recoveries) + ",\"skipped\":" + std::to_string(h.skipped) +
+               ",\"lastRecovery\":";
+        if (h.hasRecovery) {
+            const KafkaRecovery& r = h.lastRecovery;
+            out += "{\"at\":" + std::to_string(r.at) + ",\"reason\":" + json::quote(r.reason) +
+                   ",\"action\":" + json::quote(r.action) + ",\"skipped\":[";
+            for (size_t i = 0; i < r.skipped.size(); i++) {
+                const KafkaSkippedRange& k = r.skipped[i];
+                out += std::string(i ? "," : "") + "{\"topic\":" + json::quote(k.topic) + ",\"partition\":" +
+                       std::to_string(k.partition) + ",\"from\":" + std::to_string(k.from) + ",\"to\":" + std::to_string(k.to) + "}";
+            }
+            out += "]}";
+        } else {
+            out += "null";
+        }
+        out += ",\"partitionsDetail\":[";
+        for (size_t i = 0; i < h.detail.size(); i++) {
+            const KafkaPartitionHealth& p = h.detail[i];
+            out += std::string(i ? "," : "") + "{\"topic\":" + json::quote(p.topic) + ",\"partition\":" +
+                   std::to_string(p.partition) + ",\"assigned\":" + (p.assigned ? "true" : "false") +
+                   ",\"lag\":" + std::to_string(p.lag) + ",\"position\":" + std::to_string(p.position) +
+                   ",\"committed\":" + std::to_string(p.committed) + ",\"logStart\":" + std::to_string(p.logStart) +
+                   ",\"logEnd\":" + std::to_string(p.logEnd) + ",\"outOfRange\":" + (p.outOfRange ? "true" : "false") +
+                   ",\"fetchState\":" + json::quote(p.fetchState) + "}";
+        }
+        out += "]}";
+    }
+    out += "],\"toKafka\":[";
+    first = true;
+    for (const KafkaPipeStatus::Mapping& m : status.mappings) {
+        if (!m.toKafka) continue;
+        out += std::string(first ? "" : ",") + "{\"id\":" + json::quote(m.id) + ",\"verdict\":" +
+               json::quote(m.health.verdict) + ",\"since\":" + std::to_string(m.health.since);
+        first = false;
+        jsonReasons(out, m.health.reasons);
+        out += ",\"send\":" + std::to_string(m.send) + ",\"success\":" + std::to_string(m.success) +
+               ",\"failed\":" + std::to_string(m.failed);
+        jsonTime(out, "lastSuccessAt", m.lastSuccessAt);
+        out += "}";
+    }
+    out += "]}\n";
+    return status.verdict != "stalled";
 }

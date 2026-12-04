@@ -2110,6 +2110,10 @@ grpc::Status status(KafkaControl& kafka, v1::KafkaStatus& reply) {
     const KafkaPipeStatus status = kafka.status();
     reply.set_reachable(status.kafkaReachable);
     reply.set_held_acknowledgements(status.heldAcknowledgements);
+    reply.set_verdict(status.verdict);
+    std::string health;
+    renderKafkaHealth(status, health);
+    reply.set_health_json(health);
     for (const KafkaPipeStatus::Mapping& m : status.mappings) {
         v1::KafkaMappingStatus* out = reply.add_mappings();
         out->set_id(m.id);

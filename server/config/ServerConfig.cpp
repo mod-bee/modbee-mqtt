@@ -605,6 +605,8 @@ void readCluster(Loader& loader, Section c, KafkaClusterConfig& out) {
             }
         }
     }
+    long long seconds = 0;
+    if (c.integer("down-after", seconds, 1, 86400)) out.downAfterSeconds = (uint32_t)seconds;
     c.finish();
 }
 
@@ -771,6 +773,9 @@ void readFromKafka(Loader& loader, Section m, const ServerConfig& config, KafkaT
     if (m.integer("qos", n, 0, 2)) out.qos = (uint8_t)n;
     m.flag("retain", out.retain);
     if (!m.text("consumer-group", out.group) || out.group.empty()) out.group = "modbee-" + out.id + "-group";
+    if (m.integer("max-age", n, 0, 31536000)) out.maxAgeSeconds = (uint32_t)n;
+    if (m.integer("stall-after", n, 10, 86400)) out.stallAfterSeconds = (uint32_t)n;
+    m.flag("shared-group", out.sharedGroup);
 
     Section properties = m.child("properties");
     if (properties.present()) {
@@ -1386,6 +1391,7 @@ std::string renderKafkaSection(const std::vector<KafkaClusterConfig>& clusters,
             for (const auto& p : c.properties) properties.str(p.first.c_str(), p.second);
             o.raw("properties", properties.done());
         }
+        o.raw("down-after", std::to_string(c.downAfterSeconds));
         clusterText += (i ? "," : "") + o.done();
     }
     clusterText += "]";
@@ -1443,6 +1449,9 @@ std::string renderKafkaSection(const std::vector<KafkaClusterConfig>& clusters,
         o.raw("qos", std::to_string(m.qos));
         o.raw("retain", m.retain ? "true" : "false");
         o.str("consumer-group", m.group);
+        o.raw("max-age", std::to_string(m.maxAgeSeconds));
+        o.raw("stall-after", std::to_string(m.stallAfterSeconds));
+        o.raw("shared-group", m.sharedGroup ? "true" : "false");
         JsonObject properties;
         if (!m.contentType.empty()) properties.str("content-type", m.contentType);
         if (!m.responseTopic.empty()) properties.str("response-topic", m.responseTopic);

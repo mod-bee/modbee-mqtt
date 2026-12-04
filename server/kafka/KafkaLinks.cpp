@@ -176,6 +176,8 @@ bool KafkaLinks::sectionFor(const std::string& id, const AppKafkaLinkSpec& link,
         m.qos = 1;
         m.group = group;
         m.skipLink = group;
+        // Store and forward: what waited in Kafka is delivered, however old.
+        m.maxAgeSeconds = 0;
         out.fromKafka.push_back(m);
     }
     return true;

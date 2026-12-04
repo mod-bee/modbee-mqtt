@@ -52,6 +52,7 @@ dealt in order with each client's messages, rather than subscribing to them.
 | `$modbee/events/publish-refused` | A PUBLISH its rules do not allow was refused | `event`, `clientid`, `username`, `topic`, `reason` (what it was told, e.g. 135 Not authorized), `time` |
 | `$modbee/events/subscribe-refused` | A SUBSCRIBE its rules do not allow was refused | the same, with `filter` instead of `topic` |
 | `$modbee/events/connect-refused` | The server turned a CONNECT away itself: it is full (`reason` 137 Server busy), the login already holds all its sessions (151 Quota exceeded), the client id belongs to a session of another login (133 Client Identifier not valid), or its Will is on a topic its login may not publish to (135 Not authorized) | `event`, `clientid`, `username`, `reason`, `address`, `time` |
+| `$modbee/events/health` | Every 10 seconds, and whenever a verdict changes, on a server with a Kafka pipe | `event`, `time`, and the pipes' health ([below](#the-pipes-health)) |
 | `$modbee/events/handshake-failed` | A TLS handshake failed before any CONNECT: a client certificate missing or not trusted, a protocol or cipher neither end shares, something that is not TLS on the TLS port. A connection that closes without sending anything - a port check - is not one | `event`, `clientid` (always `""`: it never said), `username` (`""`), `address`, `detail` (the TLS engine's words: `"TLS handshake failed: error:0A0000C7:SSL routines::peer did not return a certificate"`), `time` |
 
 ```json
@@ -97,7 +98,28 @@ dealt in order with each client's messages, rather than subscribing to them.
 
 Each event is published at **QoS 1**, not retained, with the client's own id
 as its publisher. A client's events are published in the order they
-happened.
+happened. `health` is the exception: QoS 0, with no client.
+
+### The pipe's health
+
+On a server with a [Kafka pipe](kafka.md), `$modbee/events/health` carries
+the pipe's health - the document `GET /health` serves
+([kafka.md](kafka.md#health)), with `event` and `time` in front:
+
+```json
+{"event":"health","time":1796346092185,"verdict":"healthy","since":0,"server":"modbee-1","reasons":[],
+ "kafka":{"reachable":true,"downSince":null},"fromKafka":[...],"toKafka":[...]}
+```
+
+- **Every 10 seconds, and at once** when the server's verdict or any
+  mapping's changes - `healthy`, `starting`, `lagging`, `stalled`.
+- **`server`** is the host name, so a reader of several brokers keeps one
+  health per server. Through a Kafka mapping keyed by `clientid` the record
+  has no key, as `started` has none.
+- **While Kafka is away the event cannot reach Kafka.** A reader there sees
+  nothing until Kafka is back, so no `health` event for a minute is itself
+  the sign that something is wrong.
+- Published only while events are on, as every other event.
 
 ---
 

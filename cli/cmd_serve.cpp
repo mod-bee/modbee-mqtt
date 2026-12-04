@@ -119,6 +119,20 @@ bool serverReady(void* context, std::string& why) {
     return true;
 }
 
+// GET /health: the pipes' health (docs/kafka.md, "Health"); 503 while stalled.
+bool serverHealth(void* context, std::string& body) {
+    MetricsSources& sources = *static_cast<MetricsSources*>(context);
+#if defined(MODBEE_HAVE_KAFKA)
+    if (sources.pipe) return renderKafkaHealth(sources.pipe->status(), body);
+#endif
+    if (sources.server->shardCount() == 0) {
+        body = "{\"verdict\":\"stalled\",\"reasons\":[\"the broker is not running\"],\"fromKafka\":[],\"toKafka\":[]}\n";
+        return false;
+    }
+    body = "{\"verdict\":\"healthy\",\"reasons\":[],\"fromKafka\":[],\"toKafka\":[]}\n";
+    return true;
+}
+
 #if defined(MODBEE_HAVE_APP_API)
 // /v1/... on the metrics listener: the Application API's REST surface.
 int restCall(void* context, const std::string& method, const std::string& target,
@@ -488,6 +502,16 @@ int cmdServe(int argc, char** argv) {
     std::unique_ptr<BrokerEvents> events(new BrokerEvents());
     events->enable(file.events.enabled);
     extensions.add(events.get());
+#if defined(MODBEE_HAVE_KAFKA)
+    // The pipes' health is an event too ($modbee/events/health), on while events are.
+    {
+        char host[256] = {0};
+        mq_socket::ensureWinsock();
+        pipe->setServerName(::gethostname(host, sizeof host - 1) == 0 ? host : "modbee");
+        BrokerEvents* publisher = events.get();
+        pipe->publishHealthWhile([publisher] { return publisher->enabled(); });
+    }
+#endif
     // THE DIAGNOSTICS LOG: what happened to whom, kept on disk for a week (docs/diagnostics.md). In the data
     // folder, beside the login database, or in /var/lib/modbee when it is there (the Docker image); anywhere else
     // only where diagnostics.file names a file. A file that will not open is said, and the broker runs without.
@@ -813,6 +837,7 @@ int cmdServe(int argc, char** argv) {
 #endif
     MetricsEndpoint metrics;
     metrics.setReadiness(&serverReady, &sources);
+    metrics.setHealth(&serverHealth, &sources);
 #if defined(MODBEE_HAVE_APP_API)
     if (file.api.rest && !file.api.grpc.empty()) metrics.setRest(&restCall, &api);
 #endif
@@ -860,17 +885,18 @@ int cmdServe(int argc, char** argv) {
 #if defined(MODBEE_HAVE_KAFKA)
             if (pipe) {
                 const KafkaPipeStatus k = pipe->status();
-                uint64_t sent = 0, ok = 0, failed = 0, large = 0, polled = 0, published = 0;
+                uint64_t sent = 0, ok = 0, failed = 0, large = 0, polled = 0, published = 0, stale = 0;
                 for (const KafkaPipeStatus::Mapping& m : k.mappings) {
                     sent += m.send; ok += m.success; failed += m.failed; large += m.tooLarge;
-                    polled += m.polled; published += m.published;
+                    polled += m.polled; published += m.published; stale += m.stale;
                 }
                 std::printf(" | kafka sent %llu ok %llu failed %llu too-large %llu held %llu "
-                            "polled %llu published %llu",
+                            "polled %llu published %llu stale %llu | %s",
                             (unsigned long long)sent, (unsigned long long)ok,
                             (unsigned long long)failed, (unsigned long long)large,
                             (unsigned long long)k.heldAcknowledgements,
-                            (unsigned long long)polled, (unsigned long long)published);
+                            (unsigned long long)polled, (unsigned long long)published,
+                            (unsigned long long)stale, k.verdict.c_str());
             }
 #endif
             if (accounts.count() > 0 && accounts.refused() > 0) {

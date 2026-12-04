@@ -24,6 +24,7 @@ services:
   modbee:
     image: ghcr.io/mod-bee/modbee-mqtt:${MODBEE_VERSION:-latest}
     restart: unless-stopped
+    hostname: modbee          # "server" in its health event (docs/kafka.md, Health)
     depends_on:
       kafka-topics: {condition: service_completed_successfully}
     environment:

@@ -971,6 +971,10 @@ message KafkaStatus {
   bool reachable = 1;                      // false from "every broker is down" until one is up again
   uint64 held_acknowledgements = 2;        // PUBACKs and PUBRECs waiting on Kafka now
   repeated KafkaMappingStatus mappings = 3;
+  // The pipes' health, both directions (docs/kafka.md, "Health"): healthy, lagging, stalled or starting - the worst
+  // of every mapping's - and the whole document GET /health answers, as JSON.
+  string verdict = 4;
+  string health_json = 5;
 }
 // Running totals since the mapping was made (a change to it keeps them).
 message KafkaMappingStatus {

@@ -246,7 +246,10 @@ in `array_value` (`ints`, `uints`, `floats`, `doubles`, `booleans`, `strings`).
 fields of modbee.yaml's `kafka:` section ([kafka.md](kafka.md)) and its rules - changed live and all or nothing, kept in
 the state directory (`kafka.json`), and a publisher's acknowledgement already waiting on Kafka kept through any change
 ([kafka.md](kafka.md#changing-it-while-it-runs)). `Kafka.Status`: each mapping's counters (a kafka-to-mqtt one's
-`lag` too), the acknowledgements waiting on Kafka now, and whether Kafka can be reached. A server built without librdkafka answers `FAILED_PRECONDITION`, and
+`lag` too), the acknowledgements waiting on Kafka now, and whether Kafka can be reached; `verdict` (`healthy`,
+`starting`, `lagging` or `stalled`) and `health_json`, the document `GET /health` serves
+([kafka.md](kafka.md#health)): each mapping's verdict and reasons, per-partition lag and offsets, when a record was last
+read and published, and the watchdog's recoveries. A server built without librdkafka answers `FAILED_PRECONDITION`, and
 Hello lists `kafka` only where it has it. REST: `/v1/kafka-clusters/{id}`, `/v1/kafka-mappings/{id}`,
 `GET /v1/kafka-status`.
 

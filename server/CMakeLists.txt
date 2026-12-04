@@ -119,7 +119,7 @@ endif()
 find_package(RdKafka CONFIG QUIET)
 # --- the kafka: section, changed live (no librdkafka: every build has it) ---
 add_library(modbee-kafka-control STATIC kafka/KafkaControl.cpp)
-target_link_libraries(modbee-kafka-control PUBLIC modbee-server modbee-config)
+target_link_libraries(modbee-kafka-control PUBLIC modbee-server modbee-config modbee-auth)
 target_include_directories(modbee-kafka-control PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/kafka)
 target_compile_features(modbee-kafka-control PUBLIC cxx_std_17)
 
@@ -138,7 +138,7 @@ if(RDKAFKA_FOUND)
     add_library(modbee-kafka STATIC kafka/KafkaPipe.cpp kafka/KafkaCommon.cpp kafka/KafkaEnvelope.cpp
         kafka/KafkaRetained.cpp)
     target_link_libraries(modbee-kafka PUBLIC modbee-server modbee-config modbee-retained modbee-kafka-control
-                          ${_modbee_rdkafka})
+                          modbee-auth ${_modbee_rdkafka})
     target_include_directories(modbee-kafka PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/kafka)
     target_compile_definitions(modbee-kafka PUBLIC MODBEE_HAVE_KAFKA=1)
     target_compile_features(modbee-kafka PUBLIC cxx_std_17)

@@ -28,12 +28,27 @@
 // every one it holds - so a PUBACK already waiting on Kafka is still sent, by
 // the delivery report it was waiting for. A consumer is closed without
 // blocking the shard, committing what it stored.
+//
+// IT WATCHES ITSELF (docs/kafka.md, "When it stops reading"). A thread of the
+// pipe's own asks each cluster, every 10 s and on a connection of its own,
+// for every partition's start and end - so what the pipe knows about Kafka
+// does not rest on the consumers it is checking. The shard that runs a
+// consumer compares that with where the consumer is, once a second: records
+// waiting that it has not moved towards for stall-after seconds, a partition
+// not fetching, a partition not assigned, Kafka unreachable for down-after.
+// Then it acts - seeks the partition, then makes the consumer anew, backing
+// off - and says so as an error naming the offsets it moved past. After Kafka
+// comes back, every consumer has stall-after to read again, or it is
+// recovered. A producer that has failed for a minute while its cluster
+// answers is made anew too. status() carries all of it (/health, /metrics).
 
 #include "KafkaControl.h"
 #include "ShardedBroker.h"
 #include "ServerConfig.h"
 
 #include <atomic>
+#include <functional>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -55,6 +70,12 @@ public:
 
     // How long stop() waits for Kafka to acknowledge what is in flight.
     void setShutdownFlushMillis(int millis) { _flushMillis = millis; }
+    // The server's name, in its health. Before begin().
+    void setServerName(const std::string& name) { _serverName = name; }
+    // The health is published on $modbee/events/health - every 10 s, and at
+    // once when a verdict changes - while this says so (events: enabled).
+    // Before begin().
+    void publishHealthWhile(std::function<bool()> on) { _healthEvents = std::move(on); }
 
     bool begin(size_t shards, std::string& error) override;
     int waitHandle(uint32_t shard) override;
@@ -81,12 +102,16 @@ public:
     struct ToKafka;
     struct FromKafka;
     struct Plan;
+    struct Watch;
 
 private:
     std::shared_ptr<const Plan> makePlan(const ServerConfig& section);
     std::shared_ptr<const Plan> currentPlan(uint64_t& generation) const;
+    void publishHealth(Shard& shard, mq_time_t now);
 
     int _flushMillis = 5000;
+    std::string _serverName;
+    std::function<bool()> _healthEvents;
     size_t _shardCount = 0;
     mutable std::mutex _planLock;
     std::shared_ptr<const Plan> _plan;                 // under _planLock
@@ -95,4 +120,11 @@ private:
     std::map<std::string, std::shared_ptr<KafkaMappingCounters>> _counters;   // under _planLock
     std::vector<std::unique_ptr<Shard>> _shards;
     std::atomic<bool> _brokersDown{false};
+    std::atomic<int64_t> _brokersDownSince{0};         // Unix ms, while _brokersDown
+    std::atomic<int64_t> _brokersUpAt{0};              // Unix ms: when the producers last saw Kafka come back
+    std::unique_ptr<Watch> _watch;
+    // The overall verdict's start, kept between status() calls.
+    mutable std::mutex _verdictLock;
+    mutable std::string _verdict;
+    mutable int64_t _verdictSince = 0;
 };

@@ -209,6 +209,8 @@ reads and writes exactly this, from one piece of code (`server/kafka/KafkaEnvelo
       mqtt-topic: "plant/${KAFKA_KEY}/cmd"   # or a list: one message per topic
       qos: 1                                 # default 1
       retain: false
+      max-age: 60                            # seconds; an older record is dropped (0: never)
+      stall-after: 30                        # seconds without reading what waits: stalled
       properties:
         content-type: application/json
         user-properties: [{origin: kafka}]
@@ -243,7 +245,16 @@ reads and writes exactly this, from one piece of code (`server/kafka/KafkaEnvelo
   was full - is counted as `refused`.
 - **A new group starts at the latest offset**, not the beginning of the topic.
   To replay, set `auto.offset.reset: earliest` under the cluster's
-  `properties:`.
+  `properties:` - and `max-age: 0`, or the old records are dropped as stale.
+- **A record older than `max-age` is dropped, never published** - 60 seconds
+  by default, by the record's own Kafka timestamp. A command written while
+  the broker, Kafka or the network was down must not reach a plant hours
+  later. A dropped record is committed, counted (`stale`), and logged as a
+  WARN naming the offsets and the oldest one's age. `max-age: 0` turns it
+  off; a [Kafka link](#kafka-as-a-connections-link) never drops, because its
+  store and forward is the point.
+- **A consumer that stops reading is found and moved on**: see
+  [When it stops reading](#when-it-stops-reading).
 - **Create a topic before writing to it.** If Kafka creates the topic on its
   first record, modbee joins it after that record, which is then never read.
   The `docker/examples` create their topics before modbee starts.
@@ -252,6 +263,112 @@ reads and writes exactly this, from one piece of code (`server/kafka/KafkaEnvelo
 an mqtt-to-kafka mapping, even when its filters match. It is still written to
 any other topic a mapping sends it to. `modbee-mqtt check` warns when a file has
 such an overlap, because it is rarely intended.
+
+---
+
+## When it stops reading
+
+A consumer can stop with records waiting and say nothing: a partition whose
+committed offset Kafka has since deleted (after a full disk, say), a group that
+never rejoins after Kafka has been away, a fetch that never starts again. The
+broker does not trust the Kafka client to recover by itself. It checks each
+`kafka-to-mqtt` mapping once a second against what Kafka itself says - its
+own connection asks Kafka every 10 seconds (every second while Kafka cannot
+be reached) where each partition starts and ends.
+
+A mapping is **stalled** when:
+
+| | |
+| --- | --- |
+| **Records wait and none are read** | A partition has records after the consumer's position, and it has read none for `stall-after` seconds (30 by default) - or for 10 seconds when Kafka has deleted the record at its position (out of range): it cannot read where it is |
+| **A partition is not fetched** | An assigned partition has not been fetching for `stall-after` seconds |
+| **Partitions are not assigned** | The group holds fewer than all of the topics' partitions for `stall-after` seconds, or 15 seconds past the consumer's `session.timeout.ms` when that is longer - Kafka holds a partition that long for a consumer that has gone, after a restart. A consumer that has not yet held a partition is given 60 seconds: the one it replaces, in the process before a restart, may have had librdkafka's 45-second session. Not checked with `shared-group: true` |
+| **Kafka cannot be reached** | For the cluster's `down-after` seconds (30 by default) |
+
+**What it does.** First it moves the stuck partitions on and fetches them
+again: from where the consumer was, while Kafka still has that record; from
+the start of the log, when Kafka deleted records before they were read.
+After 10 seconds without progress, it makes the consumer anew, and again
+after `stall-after`, then twice as long each time, up to 10 minutes. While
+Kafka cannot be reached it only waits: nothing a new consumer would change.
+When Kafka answers again, it checks that every partition is read again
+within `stall-after` seconds rather than assuming so.
+
+**What it says**, in the log and the [diagnostics log](diagnostics.md):
+
+```
+kafka-to-mqtt commands: STALLED (mqtt-commands [1]: 65 record(s) waiting at offset 289745 (log 289759..289824), not moved for 30 s) - seeking 1 partition(s) to read again; Kafka deleted records before they were read, skipped: mqtt-commands [1] 289745..289758 (14)
+kafka-to-mqtt commands: dropped 65 record(s) older than max-age 60 s, never published: mqtt-commands [1] 289759..289823, the oldest 2 days old
+kafka-to-mqtt commands: reading again - 3 partition(s) assigned, nothing waiting (recovered)
+```
+
+The skipped records are named because they are gone: Kafka deleted them,
+and no consumer can read them any more. Every recovery is counted, and the
+last one is kept with what it skipped (`/health`, below).
+
+A **producer** is checked too: when every record to a cluster has failed for
+a minute while that cluster answers the broker's own questions, the shard's
+producer is made anew.
+
+---
+
+## Health
+
+**`GET /health`** on the metrics port answers what the pipes are doing, as
+JSON: **`200`** while they work, **`503`** while any mapping is stalled. The
+Docker image's health check reads it ([docker.md](docker.md#running-it-well)). The
+same document is the `health` event (`$modbee/events/health`,
+[events.md](events.md#the-pipes-health)), published every 10 seconds and
+whenever a verdict changes, and `Kafka.Status`'s `health_json` over the
+[Application API](app-api.md#kafka).
+
+| Verdict | Means |
+| --- | --- |
+| `healthy` | Every partition assigned and read, Kafka answering |
+| `starting` | A consumer is joining its group, for up to the join time above |
+| `lagging` | Records are waiting, a partition is not yet assigned, or Kafka has been away for less than `down-after` - not stalled yet |
+| `stalled` | One of the rules above. `/health` answers 503 |
+
+The server's verdict is its worst mapping's. A server with no Kafka is
+`healthy` while the broker runs.
+
+```json
+{"verdict":"stalled","since":1796346067812,"server":"modbee-1",
+ "reasons":["kafka-to-mqtt commands: Kafka cluster main unreachable for 41 s"],
+ "kafka":{"reachable":false,"downSince":1796346026000},
+ "fromKafka":[{"id":"commands","group":"modbee-commands-group","topics":["mqtt-commands"],
+   "verdict":"stalled","since":1796346067812,"state":"assigned","reasons":["Kafka cluster main unreachable for 41 s"],
+   "assigned":3,"partitions":3,"lag":4,"lastPolledAt":1796345990120,"lastPublishedAt":1796345990121,
+   "polled":1763,"published":1763,"stale":{"dropped":0,"lastAt":null,"maxAgeMs":60000},
+   "recoveries":0,"skipped":0,"lastRecovery":null,
+   "partitionsDetail":[{"topic":"mqtt-commands","partition":1,"assigned":true,"lag":4,"position":53,
+     "committed":53,"logStart":50,"logEnd":57,"outOfRange":false,"fetchState":"active"}]}],
+ "toKafka":[{"id":"messages","verdict":"stalled","since":1796346026000,
+   "reasons":["Kafka cluster main unreachable for 41 s"],"send":1335,"success":1332,"failed":3,
+   "lastSuccessAt":1796346025000}]}
+```
+
+- **Times** are milliseconds since 1970 (UTC), `null` when never. `since` is
+  when the verdict began.
+- **`server`** is the machine's host name - in Docker, the container's
+  (`hostname:` in compose).
+- **`state`**: `starting`, `joining` (no partition yet), `assigned`,
+  `unassigned` (it had partitions and lost them), `recovering` (a consumer
+  being made anew).
+- **`lag`**: records waiting, over every assigned partition; `-1` when not
+  known. Each partition's own is in `partitionsDetail`, with the consumer's
+  `position`, the group's `committed` offset, and Kafka's `logStart` and
+  `logEnd`. `outOfRange` is true when the position is before the log start:
+  Kafka deleted what it was about to read.
+- **`lastRecovery`**: `{at, reason, action, skipped:[{topic, partition, from, to}]}`,
+  `action` `seek` or `new consumer`; `from` is the first record skipped, `to`
+  the one after the last.
+- **An mqtt-to-kafka mapping** is `stalled` when its cluster has been away for
+  `down-after` seconds, or every record has failed for a minute.
+
+**A health event that stops arriving is itself the alarm.** While Kafka is
+away the event cannot reach Kafka; it is published again when Kafka is back.
+Whatever reads it should treat no event for, say, 60 seconds as unhealthy.
 
 ---
 
@@ -470,7 +587,11 @@ host, request/response or store and forward over Kafka.
 ```
 
 The pipe sets `linger.ms: 5`, `compression.type: lz4` and
-`message.timeout.ms: 30000`; `properties:` overrides any of them. Topic-level
+`message.timeout.ms: 30000`, and for `kafka-to-mqtt` consumers
+`session.timeout.ms: 10000` - after a restart of Kafka or of the broker,
+Kafka holds the partitions of a consumer that has gone for this long, so a
+downlink reads again within seconds rather than librdkafka's 45;
+`properties:` overrides any of them. Topic-level
 librdkafka settings work here too. Over the API (`Kafka.PutCluster`) two
 kinds are different: a setting whose value is a secret (a password, a key,
 JAAS or OAUTHBEARER configuration) is never given back - an answer has it
@@ -552,9 +673,9 @@ modbee-mqtt kafka status
 | `events:` | `enabled`: publish what clients do on `$modbee/events/...` ([events.md](events.md)) |
 | `diagnostics:` | The diagnostics log: `enabled` (`true`), `keep-days` (`7`), `max-size-mb` (`100`), `max-rows` (`1000000`), `file` (`""`: in the data folder) ([diagnostics.md](diagnostics.md)) |
 | `sparkplug:` | `aware`: keep every Sparkplug birth on `$sparkplug/certificates/...` ([app-api.md](app-api.md#sparkplug-b)) |
-| `kafka.clusters[]` | `id`, `bootstrap-servers`, `tls`, `authentication`, `properties` |
+| `kafka.clusters[]` | `id`, `bootstrap-servers`, `tls`, `authentication`, `properties`, `down-after` (30 s: unreachable that long is stalled) |
 | `kafka.mqtt-to-kafka[]` | `id`, `cluster`, `mqtt-topic-filters`, `kafka-topic`, `kafka-acks` (`zero`, `one`, `all`), `max-record-bytes` (1 MB), `key`, `headers`, `partition-strategy` (`key-based`, `uniform`), `acknowledge` (`kafka`, `routed`) |
-| `kafka.kafka-to-mqtt[]` | `id`, `cluster`, `kafka-topics` or `kafka-topic-pattern`, `mqtt-topic`, `from-headers`, `qos`, `retain`, `consumer-group`, `properties: {content-type, response-topic, payload-format-indicator, message-expiry-interval, user-properties}` |
+| `kafka.kafka-to-mqtt[]` | `id`, `cluster`, `kafka-topics` or `kafka-topic-pattern`, `mqtt-topic`, `from-headers`, `qos`, `retain`, `consumer-group`, `max-age` (60 s; 0 never drops), `stall-after` (30 s, at least 10), `shared-group` (`false`; `true` when several servers share the consumer group, so none expects every partition), `properties: {content-type, response-topic, payload-format-indicator, message-expiry-interval, user-properties}` |
 
 - **`broker: max-session-expiry`** is the longest a disconnected session, and
   the messages queued for it, is kept: in seconds, whatever an MQTT 5 client
@@ -620,20 +741,22 @@ restart: new handshakes see it, connections already up carry on
 ## Metrics
 
 `metrics:` (or `--metrics-port`) serves `GET /metrics` in the Prometheus text
-format, `GET /healthz` and `GET /readyz`:
+format, `GET /healthz`, `GET /readyz` and `GET /health` ([above](#health)):
 
 | | Answers | Means |
 | --- | --- | --- |
 | `/healthz` | `200 ok` | **Liveness**: the process answers. Restart it only if this fails |
 | `/readyz` | `200 ready`, or `503 not ready: <why>` | **Readiness**: give it clients. Not ready while the broker is not running, or while Kafka cannot be reached |
+| `/health` | JSON, `200` or `503` | **The pipes**: 503 while a mapping is stalled - not reading what waits, partitions not held, Kafka away for `down-after` ([Health](#health)) |
 
 Kafka holds publishers' acknowledgements, so a server that cannot reach it
 cannot finish a QoS 1 or 2 publish - it is alive, and not ready.
 `/readyz` turns `503 not ready: Kafka cannot be reached` the moment
 librdkafka reports that every broker is down, and back to ready when its
 statistics (every 5 seconds, `statistics.interval.ms`) show a broker up again (or Kafka acknowledges a
-record). Only producers report this, so a server whose only mappings are
-`kafka-to-mqtt` always reads ready; so does one with no Kafka at all.
+record). The broker's own questions to Kafka (every 10 seconds) count too,
+so a server whose only mappings are `kafka-to-mqtt` turns not ready as well.
+One with no Kafka at all always reads ready.
 
 Besides the broker's own counters
 (`modbee_connections`, `modbee_messages_published_total`, …), each mapping has:
@@ -649,7 +772,23 @@ Besides the broker's own counters
 | `modbee_kafka_kafka_to_mqtt_published_total{mapping}` | MQTT messages published |
 | `modbee_kafka_kafka_to_mqtt_invalid_total{mapping}` | Records that made no valid MQTT message |
 | `modbee_kafka_kafka_to_mqtt_refused_total{mapping}` | Records the broker could not take: a subscriber's queue was full, or the retained store was full |
+| `modbee_kafka_kafka_to_mqtt_stale_total{mapping}` | Records dropped as older than `max-age` |
+| `modbee_kafka_kafka_to_mqtt_stalled{mapping}` | 1 while the mapping is stalled |
+| `modbee_kafka_kafka_to_mqtt_assigned_partitions{mapping}` | Partitions its consumer holds |
+| `modbee_kafka_kafka_to_mqtt_partitions{mapping}` | Partitions its topics have |
+| `modbee_kafka_kafka_to_mqtt_lag{mapping,topic,partition}` | Records waiting in each assigned partition |
+| `modbee_kafka_kafka_to_mqtt_last_polled_timestamp_seconds{mapping}` | When it last read a record (Unix seconds; 0 never) |
+| `modbee_kafka_kafka_to_mqtt_last_published_timestamp_seconds{mapping}` | When it last published one |
+| `modbee_kafka_kafka_to_mqtt_recoveries_total{mapping}` | Times the watchdog moved it on or made it anew |
+| `modbee_kafka_kafka_to_mqtt_skipped_total{mapping}` | Records Kafka deleted before they were read |
+| `modbee_kafka_mqtt_to_kafka_stalled{mapping}` | 1 while the mapping is stalled |
+| `modbee_kafka_reachable` | 1 while Kafka answers |
+| `modbee_kafka_stalled` | 1 while any mapping is stalled |
 | `modbee_kafka_held_acknowledgements` | PUBACK/PUBRECs waiting on Kafka now |
+
+An alert on `modbee_kafka_stalled == 1` for a minute, or on
+`time() - modbee_kafka_kafka_to_mqtt_last_polled_timestamp_seconds` while
+`lag` is above 0, finds a downlink that has stopped.
 
 ---
 
