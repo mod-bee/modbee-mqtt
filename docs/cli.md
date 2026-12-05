@@ -65,7 +65,7 @@ flash. A board can still be a broker - that is `MqttBroker`, in the library
 | `modbee-mqtt backup` | A copy of a broker's login database, and the settings kept in it |
 | `modbee-mqtt restore` | Put a backup of the login database back, with the broker stopped |
 | `modbee-mqtt log` | The [diagnostics log](diagnostics.md): who connected and how they went, who was refused and why, sign-ups and their answers, what admins changed, the server's warnings - `--client`, `--login`, `--kind`, `--since 2h`, `--until`, `--limit`, `--follow`, `--json`. Over MQTT with an admin login, or the file itself with `--data` (the broker may be stopped) - [below](#the-diagnostics-log) |
-| `modbee-mqtt --version` | The version, the TLS engine this build was compiled with - `modbee-mqtt 0.1.16 (TLS: wolfSSL)` - and what else is inside: the Kafka pipe with its librdkafka's features, and the Application API with its gRPC, or `not built` |
+| `modbee-mqtt --version` | The version, the TLS engine this build was compiled with - `modbee-mqtt 0.1.17 (TLS: wolfSSL)` - and what else is inside: the Kafka pipe with its librdkafka's features, and the Application API with its gRPC, or `not built` |
 
 **Exit codes, for scripts:**
 
@@ -242,7 +242,11 @@ modbee-mqtt serve --data /var/lib/app/broker --api unix:/run/app/broker.sock --a
   own thread with its own listener (`SO_REUSEPORT`), and a session lives on the
   shard that owns its Client Identifier. A connection that lands elsewhere is
   handed over at its CONNECT. Clients cannot tell. `server/ShardedBroker.h`
-  has the design.
+  has the design. The default is one per CPU **the process may use**: its
+  CPU affinity and a container's CPU limit count (`docker run --cpus 4` gives
+  four), not every core the machine has - more shards than CPUs cost a third
+  more CPU for the same messages, and made the slowest deliveries four times
+  slower.
 - **`-c` and `--max-sessions` are for the whole server.** Each shard is sized
   for its share, plus a quarter, because the hash spreads evenly on average.
   An application can raise `-c` while the server runs (`Admin.PutListeners`,

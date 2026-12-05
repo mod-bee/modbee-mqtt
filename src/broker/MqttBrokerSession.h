@@ -546,6 +546,9 @@ public:
         _pooledCount = pooled;
     }
     // Made through such a listener: counted against its room, not maxSessions.
+    // Its queue is a deep one (MqttBrokerConfig::deepQueueLogins): kept when
+    // the broker's limits change for every other session.
+    bool deepQueue = false;
     void setPooled(bool pooled) {
         if (pooled == _pooled) return;
         _pooled = pooled;

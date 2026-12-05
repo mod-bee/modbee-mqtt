@@ -87,7 +87,9 @@ struct KafkaMappingCounters {
     std::atomic<uint64_t> polled{0};      // kafka-to-mqtt: records read
     std::atomic<uint64_t> published{0};   //   published into the broker
     std::atomic<uint64_t> invalid{0};     //   could not be published (bad topic, ...)
-    std::atomic<uint64_t> refused{0};     //   the broker could not take it (a queue or the retained store full)
+    std::atomic<uint64_t> refused{0};     //   the broker could not take it (a queue or the retained store full): dropped
+    std::atomic<uint64_t> waits{0};       //   when-full: wait - times a partition stopped for room
+    std::atomic<uint32_t> waiting{0};     //   partitions stopped for room now
     std::atomic<uint64_t> stale{0};       //   older than max-age: dropped, never published
     std::atomic<int64_t> staleAt{0};      //   the last of them
     std::atomic<int64_t> lastPolledAt{0};
@@ -106,6 +108,9 @@ struct KafkaPipeStatus {
         uint64_t send = 0, success = 0, failed = 0, tooLarge = 0, latencyMicros = 0;
         int64_t lastSuccessAt = 0, failingSince = 0;
         uint64_t polled = 0, published = 0, invalid = 0, refused = 0, stale = 0;
+        uint64_t waits = 0;
+        uint64_t waiting = 0;
+        bool waitWhenFull = false;
         int64_t staleAt = 0, lastPolledAt = 0, lastPublishedAt = 0;
         int64_t lag = -1;
         bool fetching = false;

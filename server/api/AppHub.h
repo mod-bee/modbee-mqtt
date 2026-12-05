@@ -66,7 +66,11 @@ struct AppSparkplugName {
     uint64_t alias = 0;
     std::string name;
     uint32_t datatype = 0;
+    bool operator==(const AppSparkplugName& o) const {
+        return alias == o.alias && datatype == o.datatype && name == o.name;
+    }
 };
+typedef std::vector<AppSparkplugName> AppSparkplugNames;
 
 // One message as the application is given it (app.proto Delivery).
 struct AppMessage {
@@ -83,7 +87,14 @@ struct AppMessage {
     // A Sparkplug message a host saw: what its aliases meant, and what the host
     // made of it (kSparkplugStale: a death of a session already replaced;
     // kSparkplugGap: seq skipped).
-    std::vector<AppSparkplugName> sparkplugNames;
+    // SHARED, never changed once made: every DDATA of a device names the same
+    // metrics until its next birth, and each kept its own copy - a hundred
+    // names, kilobytes, on every message a group held (see Host::inbound).
+    std::shared_ptr<const AppSparkplugNames> sparkplugNames;
+    const AppSparkplugNames& names() const {
+        static const AppSparkplugNames none;
+        return sparkplugNames ? *sparkplugNames : none;
+    }
     uint8_t sparkplugFlags = 0;
     static const uint8_t kSparkplugStale = 1, kSparkplugGap = 2;
 };
@@ -105,6 +116,15 @@ struct AppConsumeOptions {
     uint32_t expirySeconds = 86400;
     AppOnFull onFull = AppOnFull::Refuse;
     std::vector<std::string> excludeOrigins;
+    // Topics it does not take though a filter matches: "spBv1.0/#" in a "#"
+    // group leaves Sparkplug to the group that wants it.
+    std::vector<std::string> excludeFilters;
+    bool excludes(const MqttSpan& topic) const {
+        for (const std::string& f : excludeFilters) {
+            if (mq_topicMatches(MqttSpan{(const uint8_t*)f.data(), (uint32_t)f.size()}, topic)) return true;
+        }
+        return false;
+    }
 };
 
 // One member: a Consume stream. deliver() is called with the hub's lock held
@@ -156,6 +176,7 @@ struct AppHubConfig {
     bool eventsEnabled = false;                  // events: enabled - $modbee/events/... exist (at start)
     std::string directory;                       // set: named groups are kept in <directory>/groups.db
     bool syncFull = false;                       // and every commit reaches the disk first
+    size_t maxPendingBytes = (size_t)64 << 20;   // waiting for the writer, past which the kept groups take no more
 };
 
 struct AppHubStatus {
@@ -210,6 +231,13 @@ public:
     std::map<std::string, uint8_t> filtersFor(const std::string& connection) const;
     // A message a managed connection received, for its groups.
     void connectionMessage(const std::string& connection, const std::shared_ptr<const AppMessage>& message);
+    // Whether every group on `connection` that refuses when full (on_full:
+    // refuse, the default) has room for `more` messages. While one has not,
+    // the connection reads nothing more (MqttClient::holdReceive): what it is
+    // behind by waits where it is kept - the other broker's queue for its
+    // session, or Kafka for a Kafka link - rather than being taken and dropped
+    // here. A group that drops when full never holds a connection back.
+    bool roomFor(const std::string& connection, size_t more) const;
 
     std::vector<AppGroupInfo> groups() const;
     // False, with `why`, when there is no such group or it has members;

@@ -22,9 +22,15 @@
     #include <sys/stat.h>
     #include <unistd.h>
     #if defined(__linux__)
+        #include <sched.h>
         #include <sys/random.h>
     #endif
 #endif
+
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <thread>
 
 namespace server_os {
 
@@ -165,6 +171,62 @@ bool randomBytes(uint8_t* out, size_t length) {
     arc4random_buf(out, length);
     return true;
 #endif
+}
+
+#if defined(__linux__)
+namespace {
+// A cgroup's quota as CPUs, rounded up; 0 when there is none or it cannot be read.
+unsigned quotaCpus() {
+    {
+        std::ifstream v2("/sys/fs/cgroup/cpu.max");
+        std::string quota;
+        double period = 0;
+        if (v2 >> quota >> period) {
+            if (quota == "max" || period <= 0) return 0;
+            const double q = std::atof(quota.c_str());
+            return q > 0 ? (unsigned)std::ceil(q / period) : 0;
+        }
+    }
+    std::ifstream q1("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"), p1("/sys/fs/cgroup/cpu/cpu.cfs_period_us");
+    double quota = 0, period = 0;
+    if ((q1 >> quota) && (p1 >> period) && quota > 0 && period > 0) return (unsigned)std::ceil(quota / period);
+    return 0;
+}
+} // namespace
+#endif
+
+unsigned usableCpus() {
+    unsigned count = std::thread::hardware_concurrency();
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof set, &set) == 0) {
+        const int allowed = CPU_COUNT(&set);
+        if (allowed > 0) count = (unsigned)allowed;
+    }
+    const unsigned quota = quotaCpus();
+    if (quota > 0 && quota < count) count = quota;
+#endif
+    return count > 0 ? count : 1;
+}
+
+unsigned usableCpu(unsigned index) {
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof set, &set) == 0) {
+        const int allowed = CPU_COUNT(&set);
+        if (allowed > 0) {
+            unsigned want = index % (unsigned)allowed;
+            for (unsigned cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+                if (!CPU_ISSET(cpu, &set)) continue;
+                if (want-- == 0) return cpu;
+            }
+        }
+    }
+#endif
+    const unsigned all = std::thread::hardware_concurrency();
+    return all > 0 ? index % all : 0;
 }
 
 std::tm utcTime(std::time_t when) {

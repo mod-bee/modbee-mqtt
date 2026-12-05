@@ -51,4 +51,15 @@ std::tm utcTime(std::time_t when);
 // The last system error as text.
 std::string lastError();
 
+// HOW MANY CPUs THIS PROCESS MAY USE - not how many the machine has. On Linux
+// the fewest of: the CPUs its affinity allows, and a container's CPU quota
+// (cgroup v2 cpu.max, or v1 cpu.cfs_quota_us), rounded up. A server sized by
+// the machine's count ran 24 shards in a container given 4 CPUs: a third more
+// CPU for the same messages, and the slowest deliveries four times slower.
+// Elsewhere the machine's count. At least 1.
+unsigned usableCpus();
+
+// The CPU the i-th of usableCpus() is, to pin a thread to (Linux; i itself elsewhere).
+unsigned usableCpu(unsigned index);
+
 } // namespace server_os

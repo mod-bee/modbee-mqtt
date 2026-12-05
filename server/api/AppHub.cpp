@@ -165,6 +165,7 @@ bool AppHub::begin(size_t shards, std::string& error) {
         GroupStoreConfig c;
         c.directory = _config.directory;
         c.syncFull = _config.syncFull;
+        c.maxPendingBytes = _config.maxPendingBytes;
         _store.reset(new GroupStore(c));
         std::vector<StoredGroup> kept;
         // After each commit the shards look at the PUBACKs they hold.
@@ -264,7 +265,7 @@ uint32_t AppHub::offer(uint32_t index, MqttBroker& broker, const MqttBrokerRoute
                     }
                 }
             }
-            if (!matches) continue;
+            if (!matches || (!isEvent && group.options.excludes(message.topic))) continue;
             if (!origin.empty() && std::find(group.options.excludeOrigins.begin(),
                                              group.options.excludeOrigins.end(),
                                              origin) != group.options.excludeOrigins.end()) {
@@ -314,7 +315,12 @@ uint32_t AppHub::offer(uint32_t index, MqttBroker& broker, const MqttBrokerRoute
 }
 
 bool AppHub::take(Group& group, const std::shared_ptr<const AppMessage>& message, uint64_t* change) {
-    if (group.queued >= _config.maxQueued) {
+    // Full - or kept on disk by a writer that has fallen far behind: as full
+    // until it catches up (GroupStore::behind()). Not for a managed
+    // connection's: what it already read is taken, and roomFor() stops it
+    // reading more - refused here, it was lost.
+    const bool writerBehind = _store && group.durable && group.connection.empty() && _store->behind();
+    if (group.queued >= _config.maxQueued || writerBehind) {
         group.refused++;
         (group.options.onFull == AppOnFull::Refuse ? _refused : _dropped)++;
         return false;
@@ -780,12 +786,26 @@ void AppHub::connectionMessage(const std::string& connection, const std::shared_
         if (group.connection != connection) continue;
         for (const std::string& filter : group.options.filters) {
             if (mq_topicMatches(spanOf(filter), topic)) {
-                // Nobody to refuse it to: the remote broker had its answer.
-                take(group, message);
+                // Refused only past the room AppHub::roomFor kept for it.
+                if (!group.options.excludes(topic)) take(group, message);
                 break;
             }
         }
     }
+}
+
+bool AppHub::roomFor(const std::string& connection, size_t more) const {
+    std::lock_guard<std::mutex> guard(_lock);
+    std::string key = connection;
+    key.push_back('\0');
+    for (auto at = _groups.lower_bound(key); at != _groups.end() && at->first.compare(0, key.size(), key) == 0; ++at) {
+        const Group& group = *at->second;
+        if (group.connection != connection) continue;
+        if (group.options.onFull != AppOnFull::Refuse) continue;
+        if (group.queued + more > _config.maxQueued) return false;
+        if (_store && group.durable && _store->behind()) return false;
+    }
+    return true;
 }
 
 // --- Looking at it -----------------------------------------------------------

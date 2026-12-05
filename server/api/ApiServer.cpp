@@ -421,6 +421,9 @@ void infoTo(const AppConnectionInfo& info, v1::ConnectionInfo& wire) {
         status->set_records_out_failed(info.link.recordsOutFailed);
         status->set_records_in(info.link.recordsIn);
         status->set_records_in_invalid(info.link.recordsInInvalid);
+        status->set_records_in_refused(info.link.recordsInRefused);
+        status->set_waiting_for_room(info.link.waitingForRoom);
+        status->set_room_waits(info.link.roomWaits);
         status->set_lag(info.link.lag);
         status->set_held_acknowledgements(info.link.held);
     }
@@ -1172,6 +1175,9 @@ public:
         reply->set_messages_in(status.total.published);
         reply->set_messages_out(status.total.delivered);
         reply->set_dropped(status.total.dropped);
+        reply->set_dropped_queue_full(status.total.droppedQueueFull);
+        reply->set_dropped_expired(status.total.droppedExpired);
+        reply->set_dropped_too_large(status.total.droppedTooLarge);
         reply->set_refused_connects(status.total.refused);
         reply->set_shards((uint32_t)status.shards);
         reply->set_started_ms(_startedMs);
@@ -1322,7 +1328,7 @@ public:
             _queue.emplace_back();
             deliveryTo(id, message, replay, redelivered, _queue.back());
             // What a host on the connection knew of its aliases, for dress().
-            if (_sparkplug && (!message.sparkplugNames.empty() || message.sparkplugFlags != 0)) {
+            if (_sparkplug && (message.sparkplugNames || message.sparkplugFlags != 0)) {
                 _hosted[id] = std::make_pair(message.sparkplugNames, message.sparkplugFlags);
             }
             if (_writing || _holding) return;
@@ -1390,18 +1396,18 @@ private:
         if (!_sparkplug || down == nullptr || !down->has_delivery()) return;
         v1::Delivery& d = *down->mutable_delivery();
         if (d.has_sparkplug() || !sparkplug_codec::isSparkplugTopic(d.topic())) return;
-        std::pair<std::vector<AppSparkplugName>, uint8_t> hosted;
+        std::pair<std::shared_ptr<const AppSparkplugNames>, uint8_t> hosted;
         {
             std::lock_guard<std::mutex> guard(_lock);
             auto at = _hosted.find(d.id());
             if (at != _hosted.end()) {
-                hosted.first.swap(at->second.first);
-                hosted.second = at->second.second;
+                hosted = std::move(at->second);
                 _hosted.erase(at);
             }
         }
         v1::SparkplugMessage& sparkplug = *d.mutable_sparkplug();
-        sparkplug_codec::decode(d.topic(), d.payload(), sparkplug, hosted.first.empty() ? nullptr : &hosted.first);
+        sparkplug_codec::decode(d.topic(), d.payload(), sparkplug,
+                                hosted.first && !hosted.first->empty() ? hosted.first.get() : nullptr);
         sparkplug.set_stale((hosted.second & AppMessage::kSparkplugStale) != 0);
         sparkplug.set_gap((hosted.second & AppMessage::kSparkplugGap) != 0);
     }
@@ -1418,6 +1424,7 @@ private:
         options.expirySeconds = wire.expiry_seconds() ? wire.expiry_seconds() : 86400;
         options.onFull = wire.on_full() == v1::ON_FULL_DROP ? AppOnFull::Drop : AppOnFull::Refuse;
         options.excludeOrigins.assign(wire.exclude_origins().begin(), wire.exclude_origins().end());
+        options.excludeFilters.assign(wire.exclude_filters().begin(), wire.exclude_filters().end());
         v1::ConsumeDown* opened = nullptr;
         {
             std::lock_guard<std::mutex> guard(_lock);
@@ -1488,7 +1495,7 @@ private:
     bool _ending = false;
     bool _finished = false;
     bool _sparkplug = false;
-    std::map<uint64_t, std::pair<std::vector<AppSparkplugName>, uint8_t>> _hosted;   // by delivery id
+    std::map<uint64_t, std::pair<std::shared_ptr<const AppSparkplugNames>, uint8_t>> _hosted;   // by delivery id
     grpc::Status _status = grpc::Status::OK;
 };
 
@@ -1791,6 +1798,9 @@ public:
         if (_admin) reply->add_features("admin.backup");
         if (_admin) reply->add_features("events.live");    // Admin.PutEvents
         if (_admin) reply->add_features("admin.log");      // Admin.ListLog
+        if (_messages) reply->add_features("messages.exclude-filters");   // ConsumeOpen.exclude_filters
+        if (_admin) reply->add_features("stats.dropped-by-cause");        // StatsReply.dropped_*
+        if (_kafka) reply->add_features("kafka.wait-when-full");          // KafkaKafkaToMqtt.wait_when_full
         reactor->Finish(grpc::Status::OK);
         return reactor;
     }
@@ -2030,6 +2040,7 @@ bool fromKafkaFrom(const std::string& id, const v1::KafkaKafkaToMqtt& m, KafkaTo
     }
     out.retain = m.retain();
     out.group = m.consumer_group();
+    out.waitWhenFull = m.wait_when_full();
     const v1::KafkaMqttProperties& p = m.properties();
     out.contentType = p.content_type();
     out.responseTopic = p.response_topic();
@@ -2062,6 +2073,7 @@ void fromKafkaTo(const KafkaToMqttConfig& m, v1::KafkaMapping& out) {
     from->set_qos(m.qos);
     from->set_retain(m.retain);
     from->set_consumer_group(m.group);
+    from->set_wait_when_full(m.waitWhenFull);
     v1::KafkaMqttProperties* p = from->mutable_properties();
     p->set_content_type(m.contentType);
     p->set_response_topic(m.responseTopic);
@@ -2189,6 +2201,8 @@ grpc::Status status(KafkaControl& kafka, v1::KafkaStatus& reply) {
         out->set_invalid(m.invalid);
         out->set_refused(m.refused);
         out->set_lag(m.toKafka ? 0 : m.lag);
+        out->set_waits(m.waits);
+        out->set_waiting(m.waiting);
     }
     return grpc::Status::OK;
 }

@@ -11,6 +11,7 @@
 #include "sparkplug/MqttSparkplugHost.h"
 #include "sparkplug/MqttSparkplugNode.h"
 #include "sparkplug/MqttSparkplugTopic.h"
+#include "transport/MqttPollSet.h"
 #include "transport/MqttTcpTransport.h"
 #if MQTT_TLS_SOCKETS
 #include "transport/MqttTlsTransport.h"
@@ -156,6 +157,9 @@ const uint32_t kPacketBytes = 16777216;
 const uint32_t kPacketStartBytes = 65536;
 const uint32_t kLinkPacketBytes = 1114112;  // a Kafka link's: Kafka's 1 MiB record, and the packet around it
 const uint32_t kBackoffMaxMs = 60000;      // the library's reconnectMaximumMs
+// The most messages one poll of a connection hands its groups: room for this
+// many in each, or it is not read (MqttClient reads eight packets a poll).
+const size_t kRoomPerPoll = 16;
 const uint32_t kStableMs = 30000;          // MQ_RECONNECT_STABLE_MS
 const uint32_t kBusyFloorMs = 60000;       // quota exceeded, connection rate exceeded: not sooner
 const uint32_t kRefusedRetryMs = 300000;   // a refused login, tried again (MqttClientConfig::rejectedCredentialsRetryMs)
@@ -339,6 +343,9 @@ struct AppConnections::Host {
     std::unique_ptr<MqttSparkplugHost> library;
     // What the message being received means, for received() straight after.
     std::vector<AppSparkplugName> names;
+    // By topic: the names its last message carried, shared with the next
+    // that carries the same (AppMessage::sparkplugNames).
+    std::map<std::string, std::shared_ptr<const AppSparkplugNames>> shared;
     uint8_t flags = 0;
     bool fresh = false;
     std::map<std::string, uint32_t> gapsSeen;                // node -> its gaps at its last message
@@ -883,6 +890,7 @@ struct AppConnections::Connection {
         if (self.edge && (m->topic.find("/NCMD/") != std::string::npos || m->topic.find("/DCMD/") != std::string::npos)) {
             // A command to this node names its metrics by the aliases its births gave them.
             const MqttSparkplugNode& node = *self.edge->library;
+            std::shared_ptr<AppSparkplugNames> names(new AppSparkplugNames());
             for (size_t i = 0; i < node.pointCount(); i++) {
                 const MqttSparkplugPoint* point = node.pointAt(i);
                 if (point == nullptr) continue;
@@ -890,13 +898,21 @@ struct AppConnections::Connection {
                 n.alias = point->alias;
                 n.name = point->name;
                 n.datatype = (uint32_t)point->type;
-                m->sparkplugNames.push_back(n);
+                names->push_back(n);
             }
+            m->sparkplugNames = names;
         }
         if (self.host) {
             Host& h = *self.host;
             if (h.fresh) {
-                m->sparkplugNames.swap(h.names);
+                // The names this topic's last message had, when they are
+                // these again - as they are, birth to birth.
+                std::shared_ptr<const AppSparkplugNames>& last = h.shared[m->topic];
+                if (!h.names.empty()) {
+                    if (!last || *last != h.names) last.reset(new AppSparkplugNames(std::move(h.names)));
+                    m->sparkplugNames = last;
+                }
+                h.names.clear();
                 m->sparkplugFlags = h.flags;
                 if (h.birth) {
                     std::map<std::string, std::string>& kept = h.births[h.birthOf];
@@ -1034,6 +1050,7 @@ bool AppConnections::start(std::string& error) {
         if (!load(error)) return false;
     }
     _hub.attachConnections(this);
+    _signal.open();     // or not: the manager then wakes every 5 ms, as it always did
     _thread = std::thread([this] { run(); });
     return true;
 }
@@ -1045,6 +1062,7 @@ void AppConnections::stop() {
         _quit = true;
     }
     _wake.notify_all();
+    _signal.signal();
     if (_thread.joinable()) _thread.join();
     _hub.attachConnections(nullptr);
     for (auto& one : _connections) close(*one.second);
@@ -1056,6 +1074,7 @@ void AppConnections::post(std::function<void()> command) {
         _commands.push_back(std::move(command));
     }
     _wake.notify_all();
+    _signal.signal();
 }
 
 void AppConnections::call(std::function<void()> command) const {
@@ -1079,16 +1098,50 @@ void AppConnections::call(std::function<void()> command) const {
 
 // --- On the manager's thread -------------------------------------------------
 
+// THE MANAGER'S LOOP. Each pass runs what was posted and polls every
+// connection once; then it waits - for a command, for any connection's socket
+// to have something, or 5 ms, whichever is first: the timers (keepalive,
+// backoff, deadlines) are looked at at least that often.
+//
+// It does NOT wait while a connection has more to read than one poll takes
+// (MqttClient::moreToRead()). It used to, every pass: a Kafka link handing a
+// group thousands of messages a second was read eight per sleep, about 1,200
+// a second, however fast everything either side of it was. Nor does a message
+// wait out the 5 ms for its turn: the sockets wake the loop.
 void AppConnections::run() {
+    MqttPollSet ready;
+    ready.begin();
     std::unique_lock<std::mutex> guard(_lock);
     while (!_quit) {
         std::vector<std::function<void()>> commands;
         commands.swap(_commands);
         guard.unlock();
+        _signal.drain();     // before the work: a post after this wakes the wait below
         for (std::function<void()>& command : commands) command();
-        for (auto& one : _connections) service(*one.second);
+        bool more = false;
+        for (auto& one : _connections) {
+            service(*one.second);
+            if (one.second->client.moreToRead()) more = true;
+        }
         guard.lock();
-        if (_commands.empty() && !_quit) _wake.wait_for(guard, std::chrono::milliseconds(5));
+        if (more || !_commands.empty() || _quit) continue;
+        if (!_signal.isOpen() || !ready.isOpen()) {
+            _wake.wait_for(guard, std::chrono::milliseconds(5));
+            continue;
+        }
+        guard.unlock();
+        ready.clear();
+        ready.watch(_signal.handle(), false);
+        for (auto& one : _connections) {
+            // Held: its socket has what it may not read yet, and would wake
+            // the wait at once, every time - the tick looks for room instead.
+            if (one.second->client.receiveHeld()) continue;
+            const MqttTransport* transport = one.second->transport.get();
+            const int handle = transport ? transport->waitHandle() : -1;
+            if (handle >= 0) ready.watch(handle, false);
+        }
+        ready.wait(5);
+        guard.lock();
     }
 }
 
@@ -1802,6 +1855,9 @@ void AppConnections::subscribeFilters(Connection& c, bool fresh) {
 
 void AppConnections::service(Connection& c) {
     const Clock::time_point now = Clock::now();
+    // A group on it that refuses when full, full: nothing more is read until
+    // it has room (AppHub::roomFor) - one poll's worth, at the least.
+    c.client.holdReceive(!_hub.roomFor(c.spec.id, kRoomPerPoll));
     c.client.poll();
     if (c.stateReleasing && now >= c.stateReleaseAt) {
         c.stateReleasing = false;

@@ -54,7 +54,7 @@ modbee-mqtt pub -t plant/tank-01/level -m 4.25 -q 1     # the PUBACK means Kafka
 ```yaml
 broker:
   port: 1883
-  shards: 0                # one per core
+  shards: 0                # one per CPU it may use (a container's limit counts)
   max-connections: 200000
 
 metrics:
@@ -211,6 +211,7 @@ reads and writes exactly this, from one piece of code (`server/kafka/KafkaEnvelo
       retain: false
       max-age: 60                            # seconds; an older record is dropped (0: never)
       stall-after: 30                        # seconds without reading what waits: stalled
+      when-full: drop                        # or wait: see "When the broker cannot take it"
       properties:
         content-type: application/json
         user-properties: [{origin: kafka}]
@@ -242,7 +243,20 @@ reads and writes exactly this, from one piece of code (`server/kafka/KafkaEnvelo
   committed - MQTT keeps nothing for a client that has no session (a retained
   record is kept as the retained message, as it would be from any publisher).
   One the broker could not take - a subscriber's queue, or the retained store,
-  was full - is counted as `refused`.
+  was full - is counted as `refused`, and is dropped: unless the mapping
+  waits (below).
+- **When the broker cannot take it** because every session it goes to has a
+  full queue, `when-full: drop` (the default) drops it and counts it as
+  `refused`. **`when-full: wait`** waits instead: the record's partition
+  stops there - its offset is not committed - and the record is offered
+  again until the sessions have room, then reading goes on from the record
+  after it. What they are behind by stays in Kafka, as lag, and nothing is
+  lost. Waiting stops the partition for every subscriber, so it suits
+  records that go to one consumer - which is why a
+  [Kafka link](#kafka-as-a-connections-link) always waits. A partition that
+  waits is `lagging` in the [health](#health), never `stalled`, and counted
+  (`modbee_kafka_kafka_to_mqtt_waits_total`, `..._waiting`). A full retained
+  store is never waited for: that room does not come back by itself.
 - **A new group starts at the latest offset**, not the beginning of the topic.
   To replay, set `auto.offset.reset: earliest` under the cluster's
   `properties:` - and `max-age: 0`, or the old records are dropped as stale.
@@ -470,8 +484,24 @@ What it means:
   written back to it. Its own messages reach its own subscriptions once, from
   its broker, as on one MQTT broker.
 - **`ConnectionInfo.kafka`**: whether Kafka can be reached, records written
-  and refused, records read and refused, the lag (records not read yet,
-  every 5 s), publishes waiting for Kafka now.
+  and refused, records read (`records_in`), not MQTT messages
+  (`records_in_invalid`) and dropped because the connection's broker could
+  not take them (`records_in_refused`, 0 while it works as it should), the
+  lag (records not read yet, every 5 s), publishes waiting for Kafka now, and
+  `waiting_for_room` / `room_waits`.
+- **Kafka is the buffer.** When the connection is behind - your application
+  is not taking its messages as fast as they come - the link's broker fills
+  (50,000 messages) and the link **stops reading Kafka** (`waiting_for_room`)
+  until there is room again: what it is behind by waits in Kafka, as lag, and
+  nothing read is dropped (`when-full: wait`). Before 0.1.17 a record it
+  could not hand on was committed and lost.
+- **Key Sparkplug records by edge node.** A Sparkplug edge node numbers
+  everything it sends, NDATA and every device's DDATA, in one sequence. Its
+  records must stay in one partition to arrive in that order:
+  `key: "${MQTT_TOPIC_LEVEL_1}/${MQTT_TOPIC_LEVEL_3}"` (group/node) on the
+  mapping that writes them. Keyed by topic (the default), each device's
+  records go to their own partition, a host reading them sees the sequence
+  out of order - a gap for every one - and asks the node to rebirth.
 - **Wills.** A Will is sent when a session ends without a clean disconnect.
   A Kafka connection's session is inside the server, so that does not happen
   while it runs, and **a crash of the whole server sends nothing: Kafka has
@@ -675,7 +705,7 @@ modbee-mqtt kafka status
 | `sparkplug:` | `aware`: keep every Sparkplug birth on `$sparkplug/certificates/...` ([app-api.md](app-api.md#sparkplug-b)) |
 | `kafka.clusters[]` | `id`, `bootstrap-servers`, `tls`, `authentication`, `properties`, `down-after` (30 s: unreachable that long is stalled) |
 | `kafka.mqtt-to-kafka[]` | `id`, `cluster`, `mqtt-topic-filters`, `kafka-topic`, `kafka-acks` (`zero`, `one`, `all`), `max-record-bytes` (1 MB), `key`, `headers`, `partition-strategy` (`key-based`, `uniform`), `acknowledge` (`kafka`, `routed`) |
-| `kafka.kafka-to-mqtt[]` | `id`, `cluster`, `kafka-topics` or `kafka-topic-pattern`, `mqtt-topic`, `from-headers`, `qos`, `retain`, `consumer-group`, `max-age` (60 s; 0 never drops), `stall-after` (30 s, at least 10), `shared-group` (`false`; `true` when several servers share the consumer group, so none expects every partition), `properties: {content-type, response-topic, payload-format-indicator, message-expiry-interval, user-properties}` |
+| `kafka.kafka-to-mqtt[]` | `id`, `cluster`, `kafka-topics` or `kafka-topic-pattern`, `mqtt-topic`, `from-headers`, `qos`, `retain`, `consumer-group`, `max-age` (60 s; 0 never drops), `stall-after` (30 s, at least 10), `shared-group` (`false`; `true` when several servers share the consumer group, so none expects every partition), `when-full` (`drop`, or `wait`: Kafka holds what the sessions have no room for), `properties: {content-type, response-topic, payload-format-indicator, message-expiry-interval, user-properties}` |
 
 - **`broker: max-session-expiry`** is the longest a disconnected session, and
   the messages queued for it, is kept: in seconds, whatever an MQTT 5 client
@@ -688,7 +718,12 @@ modbee-mqtt kafka status
   together by default (0 = no cap). A message that would go past either is
   not queued for that subscriber, and is counted as dropped, as with a full
   `queue`; a QoS 1 or 2 publisher whose every subscriber refused it hears
-  0x97.
+  0x97. The server's own connections to itself - a Sparkplug host or a
+  consumer group on `this_server` - are not devices: each holds up to 100,000
+  messages and 256 MB of its own, outside `queue-bytes-total`, so a birth
+  storm or an application that fell behind for a moment does not drop what
+  every device sent. `Admin.Stats` counts drops by cause: a full queue, an
+  expired message, one too large for its client.
 - **`broker: connect-timeout`** is how long, in seconds, a connection has to
   send its CONNECT - a TLS handshake included - before it is closed; 10 by
   default. It bounds how long a socket that never signs in holds a slot.
@@ -803,7 +838,9 @@ Besides the broker's own counters
 | `modbee_kafka_kafka_to_mqtt_polled_total{mapping}` | Records read |
 | `modbee_kafka_kafka_to_mqtt_published_total{mapping}` | MQTT messages published |
 | `modbee_kafka_kafka_to_mqtt_invalid_total{mapping}` | Records that made no valid MQTT message |
-| `modbee_kafka_kafka_to_mqtt_refused_total{mapping}` | Records the broker could not take: a subscriber's queue was full, or the retained store was full |
+| `modbee_kafka_kafka_to_mqtt_refused_total{mapping}` | Records the broker could not take, dropped: a subscriber's queue was full, or the retained store was full |
+| `modbee_kafka_kafka_to_mqtt_waits_total{mapping}` | `when-full: wait`: times a partition stopped until the sessions had room |
+| `modbee_kafka_kafka_to_mqtt_waiting{mapping}` | `when-full: wait`: partitions stopped for room now |
 | `modbee_kafka_kafka_to_mqtt_stale_total{mapping}` | Records dropped as older than `max-age` |
 | `modbee_kafka_kafka_to_mqtt_stalled{mapping}` | 1 while the mapping is stalled |
 | `modbee_kafka_kafka_to_mqtt_assigned_partitions{mapping}` | Partitions its consumer holds |

@@ -271,6 +271,10 @@ struct MqttBrokerRouted {
     // (MqttBrokerConfirmFn), so whoever published it learns when every
     // subscriber has it.
     uint64_t confirm = 0;
+    // publishMessage(): when not null, set to whether every session it matched
+    // refused it for a full queue - room that will come back as they drain,
+    // where a full retained store will not. The Kafka pipe waits on the one.
+    bool* queuesFull = nullptr;
 #endif
 };
 
@@ -399,7 +403,10 @@ struct MqttBrokerStatus {
     // bytes.
     uint64_t published = 0;       // PUBLISHes accepted from clients
     uint64_t delivered = 0;       // PUBLISHes sent to clients
-    uint64_t dropped = 0;         // deliveries a full queue could not take
+    uint64_t dropped = 0;         // deliveries dropped, every cause: the three below
+    uint32_t droppedQueueFull = 0;   //   a session's queue (messages or bytes) was full
+    uint32_t droppedExpired = 0;     //   its Message Expiry Interval ran out while it waited
+    uint32_t droppedTooLarge = 0;    //   larger than the client's Maximum Packet Size, or our buffer
     uint32_t protocolErrors = 0;
     uint32_t keepAliveTimeouts = 0;
     uint32_t willsPublished = 0;

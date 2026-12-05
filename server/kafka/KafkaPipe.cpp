@@ -53,6 +53,10 @@ const uint8_t kImplementationError = 0x83;    // too large for this mapping, eve
 // shard's own connections. The rest wait a pass.
 const int kConsumeBudget = 512;
 
+// when-full: wait - how often a record the sessions had no room for is
+// offered again, while its partition waits.
+const mq_time_t kWaitRetryMs = 20;
+
 // How often librdkafka's queues are served even with no wake-up: its own
 // timers (retries, metadata refresh) post events that must not wait long.
 const mq_time_t kServiceIntervalMs = 100;
@@ -566,6 +570,24 @@ struct KafkaPipe::Shard {
         // When a record of each partition last reached the shard (consume()):
         // progress is records read - not an offset stored, or a seek.
         std::map<std::pair<std::string, int32_t>, mq_time_t> readAt;
+
+        // when-full: wait - per partition, the record the sessions had no
+        // room for: its partition paused, its offset not stored, offered
+        // again every kWaitRetryMs (consume()). Destroyed before the handle:
+        // librdkafka's own destroy waits for every message it handed out.
+        struct Waiting {
+            rd_kafka_message_t* record = nullptr;
+            size_t next = 0;               // its first MQTT topic not yet taken
+            mq_time_t triedAt = 0;
+        };
+        std::map<std::pair<std::string, int32_t>, Waiting> waiting;
+        void letGo() {
+            for (auto& w : waiting) {
+                rd_kafka_message_destroy(w.second.record);
+                if (from) from->counters->waiting.fetch_sub(1, std::memory_order_relaxed);
+            }
+            waiting.clear();
+        }
     };
 
     // A kafka-to-mqtt mapping's watchdog: by id, so it outlives a consumer
@@ -612,6 +634,7 @@ struct KafkaPipe::Shard {
     ~Shard() {
         broker = nullptr;
         for (auto& consumer : consumers) {
+            consumer->letGo();
             if (consumer->closing) rd_kafka_queue_destroy(consumer->closing);
             if (consumer->handle) rd_kafka_destroy(consumer->handle);
         }
@@ -634,7 +657,9 @@ struct KafkaPipe::Shard {
     void beginClose(Consumer& consumer);
     void retire();
     void consume(Consumer& consumer);
-    void publishRecord(FromKafka& mapping, const rd_kafka_message_t* record);
+    bool publishRecord(FromKafka& mapping, const rd_kafka_message_t* record, size_t& next);
+    void wait(Consumer& consumer, rd_kafka_message_t* record, size_t next);
+    void offerWaiting(Consumer& consumer, mq_time_t now);
     void watch(Consumer& consumer, mq_time_t now);
     void watchProducers(mq_time_t now);
     void noteStale(Watchdog& dog, const FromKafka& from, const rd_kafka_message_t* record, int64_t ageMs);
@@ -974,6 +999,9 @@ bool KafkaPipe::Shard::makeConsumer(Consumer& consumer, const KafkaClusterConfig
 // the close runs on its own queue, which retire() polls.
 void KafkaPipe::Shard::beginClose(Consumer& consumer) {
     if (consumer.handle == nullptr || consumer.closing != nullptr) return;
+    // What it waited to publish was never stored: whoever reads the
+    // partition next reads it again.
+    consumer.letGo();
     consumer.closing = rd_kafka_queue_new(consumer.handle);
     consumer.closingSince = mq_millis();
     rd_kafka_error_t* failed = rd_kafka_consumer_close_queue(consumer.handle, consumer.closing);
@@ -1272,7 +1300,10 @@ uint32_t KafkaPipe::offer(uint32_t shardIndex, MqttBroker& broker, const MqttBro
 
 // --- Kafka -> MQTT -----------------------------------------------------------
 
-void KafkaPipe::Shard::publishRecord(FromKafka& from, const rd_kafka_message_t* record) {
+// Publishes a record from its MQTT topic `next` on. False only for when-full:
+// wait, when the sessions had no room for topic `next` - left there, the
+// record to be offered again; true when it is done with, taken or not.
+bool KafkaPipe::Shard::publishRecord(FromKafka& from, const rd_kafka_message_t* record, size_t& next) {
     const KafkaToMqttConfig& mapping = from.config;
     const char* kafkaTopic = rd_kafka_topic_name(record->rkt);
 
@@ -1296,12 +1327,12 @@ void KafkaPipe::Shard::publishRecord(FromKafka& from, const rd_kafka_message_t* 
     KafkaEnvelope envelope;
     const bool readable = !hasHeaders || kafkaReadEnvelope(headers, envelope);
     // One this link wrote itself: Kafka has no No Local, so the link has it here.
-    if (!mapping.skipLink.empty() && envelope.link == mapping.skipLink) return;
+    if (!mapping.skipLink.empty() && envelope.link == mapping.skipLink) return true;
     if (mapping.fromHeaders && hasHeaders) {
         if (!readable) {
             // A later version of the envelope: not guessed at.
             from.counters->invalid.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return true;
         }
         if (envelope.hasTopic) topics.assign(1, envelope.topic);
         if (envelope.hasQos) qos = envelope.qos;
@@ -1334,7 +1365,7 @@ void KafkaPipe::Shard::publishRecord(FromKafka& from, const rd_kafka_message_t* 
     for (const std::string& topic : topics) strings = strings && mqttString(topic);
     if (!strings) {
         from.counters->invalid.fetch_add(1, std::memory_order_relaxed);
-        return;
+        return true;
     }
     if (!contentType.empty()) { properties.contentType = spanOf(contentType); properties.markPresent(MQ_PROP_CONTENT_TYPE); }
     // A Response Topic is a topic name [MQTT-3.3.2-13]: one from a header that
@@ -1352,7 +1383,8 @@ void KafkaPipe::Shard::publishRecord(FromKafka& from, const rd_kafka_message_t* 
     KafkaOrigin origin;
     origin.cluster = &from.config.cluster;
     origin.topic = kafkaTopic;
-    for (const std::string& topic : topics) {
+    for (; next < topics.size(); next++) {
+        const std::string& topic = topics[next];
         MqttBrokerRouted message;
         message.topic = spanOf(topic);
         message.payload.data = (const uint8_t*)record->payload;
@@ -1368,18 +1400,24 @@ void KafkaPipe::Shard::publishRecord(FromKafka& from, const rd_kafka_message_t* 
             from.counters->invalid.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        // Committed either way (at-least-once is about reaching the broker, and a
-        // refusal would refuse again on a re-read), but a refusal is COUNTED: a
-        // subscriber's queue or the retained store was full. A record no session
-        // subscribes to reaches nobody and is not counted here - with several
-        // shards, this one cannot know whether another has a subscriber.
+        // REFUSED: a subscriber's queue or the retained store was full.
+        // Dropped and committed - a refusal would refuse again on a re-read -
+        // and COUNTED; or, with when-full: wait and every queue full, waited
+        // for (wait()): Kafka keeps it until the sessions have room. A record
+        // no session subscribes to reaches nobody and is not counted here -
+        // with several shards, this one cannot know whether another has a
+        // subscriber; for the same reason, a wait sees this shard's sessions.
+        bool queuesFull = false;
+        message.queuesFull = &queuesFull;
         if (!broker->publishMessage(message)) {
+            if (queuesFull && mapping.waitWhenFull) return false;
             from.counters->refused.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
         from.counters->published.fetch_add(1, std::memory_order_relaxed);
         from.counters->lastPublishedAt.store(unixMillis(), std::memory_order_relaxed);
     }
+    return true;
 }
 
 void KafkaPipe::Shard::consume(Consumer& consumer) {
@@ -1389,9 +1427,17 @@ void KafkaPipe::Shard::consume(Consumer& consumer) {
     const mq_time_t read = mq_millis();
     rd_kafka_topic_t* lastTopic = nullptr;
     int32_t lastPartition = -1;
+    if (!consumer.waiting.empty()) offerWaiting(consumer, read);
     for (int n = 0; n < kConsumeBudget; n++) {
         rd_kafka_message_t* record = rd_kafka_consumer_poll(consumer.handle, 0);
         if (record == nullptr) return;
+        if (record->err == RD_KAFKA_RESP_ERR_NO_ERROR && !consumer.waiting.empty() &&
+            consumer.waiting.count(std::make_pair(std::string(rd_kafka_topic_name(record->rkt)), record->partition))) {
+            // Read before its partition paused, behind the record it waits
+            // with: not stored, and read again when the partition goes on.
+            rd_kafka_message_destroy(record);
+            continue;
+        }
         if (record->err == RD_KAFKA_RESP_ERR_NO_ERROR) {
             if (record->rkt != lastTopic || record->partition != lastPartition) {
                 lastTopic = record->rkt;
@@ -1412,7 +1458,11 @@ void KafkaPipe::Shard::consume(Consumer& consumer) {
                 from.counters->staleAt.store(now, std::memory_order_relaxed);
                 noteStale(watchdogs[from.config.id], from, record, now - at);
             } else {
-                publishRecord(from, record);
+                size_t next = 0;
+                if (!publishRecord(from, record, next)) {
+                    wait(consumer, record, next);      // kept, not stored
+                    continue;
+                }
             }
             // TAKEN: now, and only now, may this offset be committed. A crash
             // before here re-reads the record - at-least-once - rather than
@@ -1426,6 +1476,69 @@ void KafkaPipe::Shard::consume(Consumer& consumer) {
         rd_kafka_message_destroy(record);
     }
     backlog = true;
+}
+
+// WHEN FULL, WAIT. The sessions this record goes to have no room: its
+// partition is paused and the record kept - its offset not stored, so a
+// restart or a rebalance reads it again - and offerWaiting() offers it again
+// until they have. Kafka then holds what they are behind by, as lag, where
+// it was dropped and counted as refused before.
+void KafkaPipe::Shard::wait(Consumer& consumer, rd_kafka_message_t* record, size_t next) {
+    const char* topic = rd_kafka_topic_name(record->rkt);
+    rd_kafka_topic_partition_list_t* one = rd_kafka_topic_partition_list_new(1);
+    rd_kafka_topic_partition_list_add(one, topic, record->partition);
+    rd_kafka_pause_partitions(consumer.handle, one);
+    rd_kafka_topic_partition_list_destroy(one);
+    Consumer::Waiting& w = consumer.waiting[std::make_pair(std::string(topic), record->partition)];
+    if (w.record != nullptr) {
+        rd_kafka_message_destroy(w.record);      // cannot be: one record waits per partition
+    } else {
+        consumer.from->counters->waiting.fetch_add(1, std::memory_order_relaxed);
+    }
+    w.record = record;
+    w.next = next;
+    w.triedAt = mq_millis();
+    consumer.from->counters->waits.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Each waiting record, offered again at most every kWaitRetryMs. Taken: its
+// offset is stored, and its partition goes on from the record after it - a
+// seek, after the resume, because the records read behind it before the pause
+// took hold were let go unstored (consume()), and a resume alone would go on
+// from the last of those. A partition no longer assigned here is let go: its
+// next reader starts from the committed offset, before the record.
+void KafkaPipe::Shard::offerWaiting(Consumer& consumer, mq_time_t now) {
+    rd_kafka_topic_partition_list_t* assigned = nullptr;
+    bool tried = false;
+    for (auto at = consumer.waiting.begin(); at != consumer.waiting.end();) {
+        Consumer::Waiting& w = at->second;
+        if (mq_elapsed(w.triedAt, now) < kWaitRetryMs) { ++at; continue; }
+        w.triedAt = now;
+        if (!tried) {
+            tried = true;
+            if (rd_kafka_assignment(consumer.handle, &assigned) != RD_KAFKA_RESP_ERR_NO_ERROR) assigned = nullptr;
+        }
+        const bool ours = assigned != nullptr &&
+                          rd_kafka_topic_partition_list_find(assigned, at->first.first.c_str(), at->first.second) != nullptr;
+        bool done = !ours;
+        if (ours && publishRecord(*consumer.from, w.record, w.next)) {
+            done = true;
+            rd_kafka_error_t* stored = rd_kafka_offset_store_message(w.record);
+            if (stored) rd_kafka_error_destroy(stored);
+            rd_kafka_topic_partition_list_t* one = rd_kafka_topic_partition_list_new(1);
+            rd_kafka_topic_partition_list_add(one, at->first.first.c_str(), at->first.second)->offset = w.record->offset + 1;
+            rd_kafka_resume_partitions(consumer.handle, one);
+            rd_kafka_error_t* failed = rd_kafka_seek_partitions(consumer.handle, one, 0);
+            if (failed) rd_kafka_error_destroy(failed);
+            rd_kafka_topic_partition_list_destroy(one);
+            consumer.readAt[at->first] = now;
+        }
+        if (!done) { ++at; continue; }
+        rd_kafka_message_destroy(w.record);
+        consumer.from->counters->waiting.fetch_sub(1, std::memory_order_relaxed);
+        at = consumer.waiting.erase(at);
+    }
+    if (assigned) rd_kafka_topic_partition_list_destroy(assigned);
 }
 
 // --- The watchdog -------------------------------------------------------------
@@ -1683,6 +1796,12 @@ void KafkaPipe::Shard::watch(Consumer& consumer, mq_time_t now) {
         waitingAny = waitingAny || waiting;
         if (h.fetchState == "active") progress.idleSince = 0;
         else if (progress.idleSince == 0) progress.idleSince = now;
+        // Paused because the sessions it feeds have no room (when-full:
+        // wait): behind on purpose, not stalled - nothing to recover.
+        if (consumer.waiting.count(row.first)) {
+            progress.movedAt = now;
+            progress.idleSince = 0;
+        }
         if (!reachable) continue;
         char why[384] = "";
         const mq_time_t waited = mq_elapsed(progress.movedAt, now);
@@ -1738,6 +1857,12 @@ void KafkaPipe::Shard::watch(Consumer& consumer, mq_time_t now) {
         if (waitingAny) {
             char why[128];
             std::snprintf(why, sizeof why, "%lld record(s) waiting to be read", (long long)lag);
+            reasons.push_back(why);
+        }
+        if (!consumer.waiting.empty()) {
+            char why[160];
+            std::snprintf(why, sizeof why, "%zu partition(s) paused until the sessions they feed have room (when-full: wait)",
+                          consumer.waiting.size());
             reasons.push_back(why);
         }
         if (dog.unassignedSince != 0) {
@@ -2029,6 +2154,9 @@ KafkaPipeStatus KafkaPipe::status() const {
         m.published = from->counters->published.load();
         m.invalid = from->counters->invalid.load();
         m.refused = from->counters->refused.load();
+        m.waits = from->counters->waits.load();
+        m.waiting = from->counters->waiting.load();
+        m.waitWhenFull = from->config.waitWhenFull;
         m.stale = from->counters->stale.load();
         m.staleAt = from->counters->staleAt.load();
         m.lastPolledAt = from->counters->lastPolledAt.load();
@@ -2114,8 +2242,13 @@ void renderKafkaMetrics(const KafkaPipeStatus& status, std::string& out) {
     series(out, "modbee_kafka_kafka_to_mqtt_invalid_total", "counter",
            "Records that made no valid MQTT message.", status, false, &M::invalid);
     series(out, "modbee_kafka_kafka_to_mqtt_refused_total", "counter",
-           "Records the broker could not take: a subscriber's queue or the retained store was full.",
+           "Records the broker could not take, dropped: a subscriber's queue or the retained store was full.",
            status, false, &M::refused);
+    series(out, "modbee_kafka_kafka_to_mqtt_waits_total", "counter",
+           "when-full: wait - times a partition stopped until the sessions it feeds had room.",
+           status, false, &M::waits);
+    series(out, "modbee_kafka_kafka_to_mqtt_waiting", "gauge",
+           "when-full: wait - partitions stopped for room now.", status, false, &M::waiting);
     out += "# HELP modbee_kafka_held_acknowledgements PUBACK/PUBRECs waiting on Kafka now.\n"
            "# TYPE modbee_kafka_held_acknowledgements gauge\n"
            "modbee_kafka_held_acknowledgements " + std::to_string(status.heldAcknowledgements) + "\n";

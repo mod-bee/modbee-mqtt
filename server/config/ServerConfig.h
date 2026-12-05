@@ -210,6 +210,13 @@ struct KafkaToMqttConfig {
     // Several servers read with this group, so this one holding only some of
     // the partitions is normal.
     bool sharedGroup = false;
+    // A record the broker cannot take because every session it reaches has a
+    // full queue: dropped (and counted) - the default - or WAITED FOR
+    // (`when-full: wait`): its partition stops there and reads on once the
+    // sessions have room, so Kafka holds what they are behind by. Waiting
+    // stops the partition for every subscriber, so it suits a mapping whose
+    // records go to one consumer - a Kafka link's connection always waits.
+    bool waitWhenFull = false;
     // Not in the file: a record whose mqtt-link header is this is one the
     // link wrote itself, and is not read back (Kafka's No Local).
     std::string skipLink;

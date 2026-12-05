@@ -29,6 +29,7 @@
 #include "AppHub.h"
 
 #include <atomic>
+#include <unordered_map>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -49,6 +50,11 @@ struct sqlite3;
 struct GroupStoreConfig {
     std::string directory;       // groups.db in it
     bool syncFull = false;       // fsync every commit (power-cut safe), not only WAL
+    // Messages waiting for the writer, in bytes, past which behind() is true:
+    // the groups then take no more until it catches up (AppHub::take,
+    // roomFor). Without a bound, a writer slower than the messages arriving
+    // held them all in memory until the process was killed for it.
+    size_t maxPendingBytes = (size_t)64 << 20;
 };
 
 // A group as it was kept, and its messages, oldest first.
@@ -87,6 +93,8 @@ public:
 
     // Every change up to this number is on disk.
     uint64_t committed() const { return _committed.load(); }
+    // More waits for the writer than maxPendingBytes.
+    bool behind() const { return _pendingBytes.load(std::memory_order_relaxed) > _config.maxPendingBytes; }
     // Waits, at most `ms`, for every change queued so far.
     bool flush(uint32_t ms);
 
@@ -104,6 +112,10 @@ private:
     std::condition_variable _wake, _done;
     std::vector<Change> _queue;
     uint64_t _queued = 0;
+    // A message put, not yet written: by id, where it is in _queue - so one
+    // acknowledged before the writer got to it is never written at all.
+    std::unordered_map<uint64_t, size_t> _pendingPut;
+    std::atomic<size_t> _pendingBytes{0};
     bool _quit = false;
     std::thread _writer;
     std::atomic<uint64_t> _committed{0};

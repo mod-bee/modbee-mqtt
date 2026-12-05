@@ -508,6 +508,9 @@ void MqttClient::serviceAcknowledgements() {
 }
 
 void MqttClient::poll() {
+    // Said afresh by each pass that reads: a pass that does not (backing off,
+    // idle) must not leave a caller believing there is more and never sleeping.
+    _moreToRead = false;
     if (!_transport) return;
 
     // Anything already owed is paid before new work is taken on. A conclusion
@@ -583,7 +586,11 @@ void MqttClient::poll() {
                 }
             } uncork{*this, (uint64_t)_link.bytesSent()};
             _link.cork();
-            serviceReceive();
+            if (_receiveHeld) {
+                _keepAlive.noteReceived(mq_millis());   // not read, so not judged: see holdReceive()
+            } else {
+                serviceReceive();
+            }
             if (_status.state != MqttState::Connected) return;   // receive may have closed us
             serviceKeepAlive();
             if (_status.state != MqttState::Connected) return;
@@ -690,7 +697,9 @@ void MqttClient::serviceReceive() {
     // that stops, with _onMessage re-entered the whole time. MqttBridge sits
     // on that callback, so a busy bridge inherited the stall directly.
     //
-    // Whatever is left is read on the next poll, which is one scan away.
+    // Whatever is left is read on the next poll, which is one scan away -
+    // and moreToRead() says so, for a caller that would otherwise sleep first.
+    _moreToRead = false;
     for (size_t packets = 0; packets < kPacketsPerPoll; packets++) {
         _link.fill();
 
@@ -757,6 +766,7 @@ void MqttClient::serviceReceive() {
             return;
         }
     }
+    _moreToRead = true;     // the budget ran out, not the bytes
 }
 
 // =============================================================================

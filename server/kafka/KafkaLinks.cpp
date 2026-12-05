@@ -178,6 +178,9 @@ bool KafkaLinks::sectionFor(const std::string& id, const AppKafkaLinkSpec& link,
         m.skipLink = group;
         // Store and forward: what waited in Kafka is delivered, however old.
         m.maxAgeSeconds = 0;
+        // And Kafka is the buffer: what the connection is behind by waits
+        // there, read when it has room - never read and dropped.
+        m.waitWhenFull = true;
         out.fromKafka.push_back(m);
     }
     return true;
@@ -223,7 +226,7 @@ bool KafkaLinks::open(const std::string& id, const AppKafkaLinkSpec& link, AppLo
         c.broker.receiveMaximum = 256;
         c.broker.maxSubscriptionsPerSession = 4096;
         // What Kafka hands the connection faster than it takes it waits here.
-        c.broker.maxQueuedPerSession = 50000;
+        c.broker.maxQueuedPerSession = _queueLimit.load();
         c.broker.maxQueuedBytesPerSession = 64u << 20;
         // Retained messages Kafka's records ask it to keep - each costs room
         // whether used or not, and a producer could ask for many.
@@ -299,7 +302,10 @@ bool KafkaLinks::status(const std::string& id, AppKafkaLinkStatus& out) const {
             out.recordsOutFailed += m.failed + m.tooLarge;
         } else {
             out.recordsIn += m.published;
-            out.recordsInInvalid += m.invalid + m.refused;
+            out.recordsInInvalid += m.invalid;
+            out.recordsInRefused += m.refused;
+            out.waitingForRoom = out.waitingForRoom || m.waiting > 0;
+            out.roomWaits += m.waits;
             out.lag = m.lag;
             out.reading = m.fetching;
         }

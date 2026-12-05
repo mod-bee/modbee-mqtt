@@ -16,7 +16,7 @@
 
 
 struct GroupStore::Change {
-    enum Kind : uint8_t { PutGroup, DropGroup, PutMessage, DropMessage } kind = PutGroup;
+    enum Kind : uint8_t { PutGroup, DropGroup, PutMessage, DropMessage, Nothing } kind = PutGroup;
     uint64_t id = 0;
     std::string name, connection;
     AppConsumeOptions options;
@@ -44,6 +44,15 @@ bool addSubscribeColumn(sqlite3* db) {
     const bool has = sqlite3_prepare_v2(db, "SELECT subscribe FROM groups LIMIT 0", -1, &probe, nullptr) == SQLITE_OK;
     sqlite3_finalize(probe);
     return has || exec(db, "ALTER TABLE groups ADD COLUMN subscribe BLOB");
+}
+
+// A file from before groups could exclude filters gains the column, empty.
+bool addExcludeFiltersColumn(sqlite3* db) {
+    sqlite3_stmt* probe = nullptr;
+    const bool has =
+        sqlite3_prepare_v2(db, "SELECT exclude_filters FROM groups LIMIT 0", -1, &probe, nullptr) == SQLITE_OK;
+    sqlite3_finalize(probe);
+    return has || exec(db, "ALTER TABLE groups ADD COLUMN exclude_filters BLOB");
 }
 
 // --- A message as a blob: length-prefixed fields, in order ---
@@ -135,8 +144,8 @@ std::string encodeMessage(const AppMessage& m) {
         put(out, e.detail);
     } else {
         // What a Sparkplug host knew of its aliases (written since; an older file's messages end before it).
-        put(out, (uint64_t)m.sparkplugNames.size() | ((uint64_t)m.sparkplugFlags << 56));
-        for (const AppSparkplugName& n : m.sparkplugNames) {
+        put(out, (uint64_t)m.names().size() | ((uint64_t)m.sparkplugFlags << 56));
+        for (const AppSparkplugName& n : m.names()) {
             put(out, n.alias);
             put(out, n.name);
             put(out, (uint64_t)n.datatype);
@@ -179,13 +188,16 @@ bool decodeMessage(const void* data, int size, AppMessage& m) {
         const uint64_t head = r.number();
         m.sparkplugFlags = (uint8_t)(head >> 56);
         const uint64_t count = head & 0xFFFFFFFFull;
+        std::shared_ptr<AppSparkplugNames> names;
         for (uint64_t i = 0; i < count && r.ok; i++) {
             AppSparkplugName n;
             n.alias = r.number();
             n.name = r.text();
             n.datatype = (uint32_t)r.number();
-            m.sparkplugNames.push_back(n);
+            if (!names) names.reset(new AppSparkplugNames());
+            names->push_back(n);
         }
+        if (names) m.sparkplugNames = names;
     }
     return r.ok;
 }
@@ -252,7 +264,7 @@ bool GroupStore::open(std::vector<StoredGroup>& groups, uint64_t& nextId, std::f
     sqlite3_busy_timeout(_db, 5000);
     if (!exec(_db, "PRAGMA journal_mode=WAL") ||
         !exec(_db, _config.syncFull ? "PRAGMA synchronous=FULL" : "PRAGMA synchronous=NORMAL") ||
-        !exec(_db, kTables) || !addSubscribeColumn(_db)) {
+        !exec(_db, kTables) || !addSubscribeColumn(_db) || !addExcludeFiltersColumn(_db)) {
         error = file + ": " + sqlite3_errmsg(_db);
         sqlite3_close(_db);
         _db = nullptr;
@@ -273,7 +285,7 @@ bool GroupStore::load(std::vector<StoredGroup>& groups, uint64_t& nextId, std::s
     std::map<std::pair<std::string, std::string>, size_t> index;
     sqlite3_stmt* statement = nullptr;
     if (sqlite3_prepare_v2(_db, "SELECT connection, name, filters, events, pick, expiry, on_full, exclude, "
-                                "empty_since, subscribe FROM groups", -1, &statement, nullptr) != SQLITE_OK) {
+                                "empty_since, subscribe, exclude_filters FROM groups", -1, &statement, nullptr) != SQLITE_OK) {
         error = path() + ": " + sqlite3_errmsg(_db);
         return false;
     }
@@ -292,6 +304,7 @@ bool GroupStore::load(std::vector<StoredGroup>& groups, uint64_t& nextId, std::s
         group.emptySinceMs = sqlite3_column_int64(statement, 8);
         const std::string subscribe = column(statement, 9);
         group.options.subscribeOptions.assign(subscribe.begin(), subscribe.end());
+        group.options.excludeFilters = split(sqlite3_column_blob(statement, 10), sqlite3_column_bytes(statement, 10));
         index[std::make_pair(group.connection, group.name)] = groups.size();
         groups.push_back(std::move(group));
     }
@@ -336,6 +349,24 @@ uint64_t GroupStore::queue(Change change) {
     uint64_t number;
     {
         std::lock_guard<std::mutex> guard(_lock);
+        if (change.kind == Change::DropMessage) {
+            auto put = _pendingPut.find(change.id);
+            if (put != _pendingPut.end()) {
+                // ACKNOWLEDGED BEFORE IT WAS WRITTEN: neither is. The put
+                // stays in the queue as Nothing, so the writer still wakes and
+                // still says committed past it.
+                Change& gone = _queue[put->second];
+                _pendingBytes.fetch_sub(gone.message.size(), std::memory_order_relaxed);
+                gone.kind = Change::Nothing;
+                std::string().swap(gone.message);
+                _pendingPut.erase(put);
+                return ++_queued;
+            }
+        }
+        if (change.kind == Change::PutMessage) {
+            _pendingPut[change.id] = _queue.size();
+            _pendingBytes.fetch_add(change.message.size(), std::memory_order_relaxed);
+        }
         _queue.push_back(std::move(change));
         number = ++_queued;
     }
@@ -393,6 +424,10 @@ void GroupStore::write() {
         if (_queue.empty() && _quit) break;
         std::vector<Change> batch;
         batch.swap(_queue);
+        _pendingPut.clear();
+        size_t bytes = 0;
+        for (const Change& c : batch) bytes += c.kind == Change::PutMessage ? c.message.size() : 0;
+        _pendingBytes.fetch_sub(bytes, std::memory_order_relaxed);
         const uint64_t last = _queued;
         guard.unlock();
         if (!apply(batch)) _failures++;
@@ -417,7 +452,7 @@ bool GroupStore::apply(const std::vector<Change>& batch) {
     bool ok =
         sqlite3_prepare_v2(_db,
                            "INSERT OR REPLACE INTO groups(connection, name, filters, events, pick, expiry, on_full, "
-                           "exclude, empty_since, subscribe) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                           "exclude, empty_since, subscribe, exclude_filters) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                            -1, &putGroup, nullptr) == SQLITE_OK &&
         sqlite3_prepare_v2(_db, "DELETE FROM groups WHERE connection=? AND name=?", -1, &dropGroup, nullptr) ==
             SQLITE_OK &&
@@ -442,6 +477,7 @@ bool GroupStore::apply(const std::vector<Change>& batch) {
             bindBlob(s, 8, joined(c.options.excludeOrigins));
             sqlite3_bind_int64(s, 9, c.emptySinceMs);
             bindBlob(s, 10, std::string(c.options.subscribeOptions.begin(), c.options.subscribeOptions.end()));
+            bindBlob(s, 11, joined(c.options.excludeFilters));
             break;
         case Change::DropGroup:
             bindBlob(dropGroupMessages, 1, c.connection);
@@ -463,6 +499,8 @@ bool GroupStore::apply(const std::vector<Change>& batch) {
             s = dropMessage;
             sqlite3_bind_int64(s, 1, (sqlite3_int64)c.id);
             break;
+        case Change::Nothing:
+            continue;
         }
         ok = ok && sqlite3_step(s) == SQLITE_DONE;
         sqlite3_reset(s);

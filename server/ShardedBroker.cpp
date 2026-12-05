@@ -4,6 +4,7 @@
 // ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
 
 #include "ShardedBroker.h"
+#include "ServerOs.h"
 
 #include "SpscRing.h"
 
@@ -1028,8 +1029,7 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
     if (_running) return false;
     _connectRate->set(config.connectRate);
     size_t count = config.shards;
-    if (count == 0) count = std::thread::hardware_concurrency();
-    if (count == 0) count = 1;
+    if (count == 0) count = server_os::usableCpus();
 
     _shards.clear();
     _named.clear();
@@ -1253,7 +1253,7 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
         if (config.pinThreads) {
             cpu_set_t set;
             CPU_ZERO(&set);
-            CPU_SET(s->index % std::thread::hardware_concurrency(), &set);
+            CPU_SET(server_os::usableCpu((unsigned)s->index), &set);
             pthread_setaffinity_np(s->thread.native_handle(), sizeof set, &set);
         }
 #endif
@@ -1840,6 +1840,9 @@ ShardedBrokerStatus ShardedBroker::status() const {
         t.published += s.published;
         t.delivered += s.delivered;
         t.dropped += s.dropped;
+        t.droppedQueueFull += s.droppedQueueFull;
+        t.droppedExpired += s.droppedExpired;
+        t.droppedTooLarge += s.droppedTooLarge;
         t.protocolErrors += s.protocolErrors;
         t.keepAliveTimeouts += s.keepAliveTimeouts;
         t.willsPublished += s.willsPublished;

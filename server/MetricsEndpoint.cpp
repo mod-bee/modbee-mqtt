@@ -235,7 +235,10 @@ void renderBrokerMetrics(const ShardedBrokerStatus& s, std::string& out) {
     metric(out, "modbee_takeovers_total", "counter", "Sessions taken over by a new connection.", t.takeovers);
     metric(out, "modbee_messages_published_total", "counter", "PUBLISHes accepted from clients.", t.published);
     metric(out, "modbee_messages_delivered_total", "counter", "PUBLISHes sent to clients.", t.delivered);
-    metric(out, "modbee_messages_dropped_total", "counter", "Deliveries a full session queue could not take.", t.dropped);
+    metric(out, "modbee_messages_dropped_total", "counter", "Deliveries dropped, every cause.", t.dropped);
+    metric(out, "modbee_messages_dropped_queue_full_total", "counter", "Deliveries a full session queue could not take.", t.droppedQueueFull);
+    metric(out, "modbee_messages_dropped_expired_total", "counter", "Deliveries whose Message Expiry Interval ran out while they waited.", t.droppedExpired);
+    metric(out, "modbee_messages_dropped_too_large_total", "counter", "Deliveries larger than the client's Maximum Packet Size.", t.droppedTooLarge);
     metric(out, "modbee_protocol_errors_total", "counter", "Connections closed for a protocol error.", t.protocolErrors);
     metric(out, "modbee_keepalive_timeouts_total", "counter", "Connections closed for silence.", t.keepAliveTimeouts);
     metric(out, "modbee_wills_published_total", "counter", "Will messages published.", t.willsPublished);

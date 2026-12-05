@@ -34,6 +34,7 @@
 
 #include "AppHub.h"
 #include "ConnectionOutbox.h"
+#include "WakeSignal.h"
 #include "sparkplug/MqttSparkplugTypes.h"
 #include "sparkplug/MqttSparkplugValue.h"
 
@@ -72,6 +73,9 @@ struct AppKafkaLinkStatus {
     bool reachable = false;
     uint64_t recordsOut = 0, recordsOutFailed = 0;   // Kafka has them; refused or given up
     uint64_t recordsIn = 0, recordsInInvalid = 0;    // read and handed on; could not be
+    uint64_t recordsInRefused = 0;                   // the connection's broker could not take them: dropped
+    bool waitingForRoom = false;                     // reading stopped until the connection catches up
+    uint64_t roomWaits = 0;                          // times it stopped so
     int64_t lag = -1;                                // records not read yet; -1 not known
     bool reading = false;                            // its partitions fetched at a position: what comes, it reads
     uint64_t held = 0;                               // publishes on it waiting for Kafka now
@@ -409,7 +413,8 @@ private:
     AppKafkaLinks* _links = nullptr;
     ConnectionOutbox _outbox;                 // the manager's thread only
     mutable std::mutex _lock;                 // the maps and the queue
-    std::condition_variable _wake;
+    std::condition_variable _wake;            // when _signal could not be opened
+    WakeSignal _signal;                       // a command posted: wakes the manager from its sockets
     std::map<std::string, std::unique_ptr<Connection>> _connections;
     std::map<std::string, AppSparkplugHostSpec> _hosts;      // by id; each runs on its connection
     std::map<std::string, AppSparkplugEdgeNodeSpec> _edgeNodes;

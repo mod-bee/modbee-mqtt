@@ -797,6 +797,13 @@ void readFromKafka(Loader& loader, Section m, const ServerConfig& config, KafkaT
     if (m.integer("max-age", n, 0, 31536000)) out.maxAgeSeconds = (uint32_t)n;
     if (m.integer("stall-after", n, 10, 86400)) out.stallAfterSeconds = (uint32_t)n;
     m.flag("shared-group", out.sharedGroup);
+    std::string whenFull;
+    if (m.text("when-full", whenFull)) {
+        if (whenFull == "wait") out.waitWhenFull = true;
+        else if (whenFull != "drop") {
+            loader.problem(m.find("when-full"), m.pathOf("when-full"), "\"" + whenFull + "\": drop or wait");
+        }
+    }
 
     Section properties = m.child("properties");
     if (properties.present()) {
@@ -1473,6 +1480,7 @@ std::string renderKafkaSection(const std::vector<KafkaClusterConfig>& clusters,
         o.raw("max-age", std::to_string(m.maxAgeSeconds));
         o.raw("stall-after", std::to_string(m.stallAfterSeconds));
         o.raw("shared-group", m.sharedGroup ? "true" : "false");
+        o.str("when-full", m.waitWhenFull ? "wait" : "drop");
         JsonObject properties;
         if (!m.contentType.empty()) properties.str("content-type", m.contentType);
         if (!m.responseTopic.empty()) properties.str("response-topic", m.responseTopic);

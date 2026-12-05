@@ -34,6 +34,7 @@
 #include "KafkaControl.h"
 #include "ServerConfig.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -60,6 +61,10 @@ public:
     // Every link stopped, each given a few seconds for what it holds.
     void closeAll();
 
+    // What a link's broker holds for its connection before its pipe stops
+    // reading Kafka (default 50,000 messages): for links made after it. Tests.
+    void queueLimit(size_t messages) { _queueLimit = messages; }
+
     struct Link;
 
 private:
@@ -78,5 +83,6 @@ private:
 
     mutable std::mutex _lock;
     std::vector<KafkaClusterConfig> _clusters;           // under _lock
+    std::atomic<size_t> _queueLimit{50000};
     std::map<std::string, std::unique_ptr<Link>> _links;  // under _lock
 };

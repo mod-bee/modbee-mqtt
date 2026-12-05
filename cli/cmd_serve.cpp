@@ -30,6 +30,10 @@
 #include "SessionKeeper.h"
 #include "DiagnosticsLog.h"
 #include "ServerOs.h"
+
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #if defined(MODBEE_HAVE_APP_API)
 #include "Authority.h"
 #include "ApiServer.h"
@@ -124,7 +128,7 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"key", 0, true, "the broker's private key, PEM file (with --tls-port)"},
         {"client-ca", 0, true, "require client certificates signed by this CA, PEM file (mutual TLS)"},
         {"client-certificates", 0, true, "with --client-ca: required (default) or optional"},
-        {"shards", 's', true, "brokers, one per core (default: one per core)"},
+        {"shards", 's', true, "brokers, one per CPU (default: one per CPU this process may use - a container's CPU limit counts)"},
         {"max-connections", 'c', true, "connections, whole server (default 100000)"},
         {"max-connect-rate", 0, true, "new connections taken a second, whole server; the rest wait (default 1000, 0 no limit)"},
         {"receive-maximum", 0, true, "QoS 1/2 publishes a client may have unacknowledged (default 1024)"},
@@ -492,8 +496,7 @@ int cmdServe(int argc, char** argv) {
     }
     config.shards = b.shards;
     config.pinThreads = b.pinThreads;
-    const size_t count = b.shards > 0 ? b.shards
-                                      : (size_t)std::max(1u, std::thread::hardware_concurrency());
+    const size_t count = b.shards > 0 ? b.shards : (size_t)server_os::usableCpus();
     // Per shard, with a quarter more than an even share: the hash spreads
     // sessions evenly on average, not exactly.
     config.broker.maxConnections = ShardedBroker::perShard((size_t)b.maxConnections, count);
@@ -665,6 +668,12 @@ int cmdServe(int argc, char** argv) {
     }
     bool internalLogin = false;
     config.broker.unlimitedLogins.push_back(internalUser);
+    // The server's own connections to itself (a Sparkplug host taking every
+    // node's data, a group's connection held back while its application is
+    // behind) queue deeper than a device: 100,000 messages, 256 MB, their own.
+    config.broker.deepQueueLogins.push_back(internalUser);
+    config.broker.deepQueueMessages = 100000;
+    config.broker.deepQueueBytes = (size_t)256 << 20;
     if (file.authentication.authority.enabled) {
 #if defined(MODBEE_HAVE_APP_API)
         AuthorityConfig a;
@@ -970,8 +979,21 @@ int cmdServe(int argc, char** argv) {
     const mq_time_t started = mq_millis();
     mq_time_t lastStatus = started;
     const long long every = b.statusEvery;
+    mq_time_t lastTrim = started;
     while (!cliStopRequested()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+        // MEMORY A BACKLOG USED, GIVEN BACK. glibc keeps what is freed for the
+        // next allocation, and a backlog that drained - a consumer group that
+        // held a hundred thousand messages for a stalled application - left
+        // the process at its peak for good. Every 10 s, when more than 64 MB
+        // lies free inside the allocator, it goes back to the system. (musl,
+        // the release binaries' C library, returns it by itself.)
+        if (mq_millis() - lastTrim >= 10000) {
+            lastTrim = mq_millis();
+            if (mallinfo2().fordblks > ((size_t)64 << 20)) malloc_trim(0);
+        }
+#endif
         if (every > 0 && mq_millis() - lastStatus >= (mq_time_t)every * 1000) {
             lastStatus = mq_millis();
             const ShardedBrokerStatus s = server.status();

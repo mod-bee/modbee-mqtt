@@ -500,6 +500,24 @@ public:
     // publish was on its way when it was not.
     bool isConnected() const { return _status.state == MqttState::Connected; }
 
+    // Whether the last poll() stopped reading because it had taken all it
+    // takes in one pass (eight packets), not because nothing more had come:
+    // more is waiting, and the next poll() should not wait for the socket.
+    // A loop that polls many clients and sleeps between passes asks this
+    // before it sleeps - without it, a busy link was read eight packets per
+    // sleep.
+    bool moreToRead() const { return _moreToRead; }
+
+    // HOLD RECEIVE: while true, poll() reads nothing from the broker - what it
+    // sends waits in the socket, then in the broker's queue for this session,
+    // which is the point: an application that cannot take more messages yet
+    // stops them where they are kept, rather than taking and dropping them.
+    // Everything else goes on (sending, pings). The keepalive cannot hear the
+    // broker while it is not read, so it does not judge it: the broker is
+    // taken as heard until the hold ends.
+    void holdReceive(bool hold) { _receiveHeld = hold; }
+    bool receiveHeld() const { return _receiveHeld; }
+
     // Milliseconds since anything arrived from the broker on this connection
     // (0 when not connected or with keep-alive off). A watchdog's input that a
     // link which only looks alive from this side - a modem taking our bytes
@@ -573,6 +591,8 @@ private:
     // backoff it had before it connected - a minute's wait after seven weeks
     // of good service.
     bool _stable = false;
+    bool _moreToRead = false;     // the last receive stopped at its budget (moreToRead())
+    bool _receiveHeld = false;    // holdReceive()
     bool _keepUnsent = false;     // the next close leaves unsent operations queued
 
     // The link's byte counters as the keepalive last saw them: bytes that

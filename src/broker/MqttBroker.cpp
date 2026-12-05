@@ -1288,7 +1288,7 @@ bool MqttBroker::restoreSession(const MqttBrokerSessionImage& image) {
         message.pubrelOwed = false;
         message.keptAfter = 0;
         message.queuedAt = (mq_time_t)(now - restored.ageMs);
-        if (!session->restoreDelivery(message)) _status.dropped++;
+        if (!session->restoreDelivery(message)) { _status.dropped++; _status.droppedQueueFull++; }
     }
     for (uint16_t packetId : image.inbound) session->restoreInbound(packetId);
 
@@ -3138,6 +3138,33 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
         session->will.scheduled = false;
     }
 
+#if defined(MQTT_PLATFORM_HOST)
+    // --- Its queue: a deep one for the logins that have one ---
+    bool deep = false;
+    if (request.hasUserName) {
+        for (const std::string& name : _config.deepQueueLogins) {
+            if (name.size() == request.userName.length &&
+                memcmp(name.data(), request.userName.data, name.size()) == 0) {
+                deep = true;
+                break;
+            }
+        }
+    }
+    // (Its bytes counted in the shared total or not is changed only while it
+    // holds none: what it holds was counted one way and must leave that way.)
+    if (deep && (!session->deepQueue || session->queuedBytes() == 0)) {
+        session->deepQueue = true;
+        session->setQueueLimit(_config.maxQueuedPerSession > _config.deepQueueMessages ? _config.maxQueuedPerSession
+                                                                                       : _config.deepQueueMessages);
+        if (session->queuedBytes() == 0) session->limitQueueBytes(_config.deepQueueBytes, nullptr, 0);   // not in the shared total
+    } else if (!deep && session->deepQueue && session->queuedBytes() == 0) {
+        // A session another login's - a deep one taken over: the usual limits again.
+        session->deepQueue = false;
+        session->setQueueLimit(_config.maxQueuedPerSession);
+        session->limitQueueBytes(_config.maxQueuedBytesPerSession, &_queuedBytes, _config.maxQueuedBytesTotal);
+    }
+#endif
+
     // --- Session expiry ---
     if (isV5) {
         const uint32_t asked = MQ_PROPERTIES(packet, request).has(MQ_PROP_SESSION_EXPIRY_INTERVAL)
@@ -3593,6 +3620,7 @@ size_t MqttBroker::route(const MqttSpan& topic, const MqttSpan& payload,
         if (slot == nullptr) {
             matched++;
             _status.dropped++;
+            _status.droppedQueueFull++;
             if (droppedOut) (*droppedOut)++;
 #if defined(MQTT_PLATFORM_HOST)
             followLost(qos < (uint8_t)bestQos ? qos : (uint8_t)bestQos);
@@ -3663,6 +3691,7 @@ size_t MqttBroker::route(const MqttSpan& topic, const MqttSpan& payload,
         if (slot == nullptr) {
             matched++;
             _status.dropped++;
+            _status.droppedQueueFull++;
             if (droppedOut) (*droppedOut)++;
 #if defined(MQTT_PLATFORM_HOST)
             followLost(qos < member.subscription->qos() ? qos : member.subscription->qos());
@@ -3784,6 +3813,7 @@ void MqttBroker::deliverQueued(MqttBrokerConnection& connection) {
             if (waited >= next->properties.expiryInterval) {
                 session->discard(*next);
                 _status.dropped++;
+                _status.droppedExpired++;
                 continue;
             }
         }
@@ -3914,6 +3944,7 @@ void MqttBroker::deliverQueued(MqttBrokerConnection& connection) {
                 if (packetId != MQ_PACKET_ID_NONE) session->releasePacketId(packetId);
                 session->discard(*next);
                 _status.dropped++;
+                _status.droppedTooLarge++;
                 continue;
             }
 
@@ -4826,6 +4857,7 @@ bool MqttBroker::publishMessage(const MqttBrokerRouted& message) {
            message.clientId, matched, refusedByQueue, 0, message.origin, message.userName);
     _routingConfirm = 0;
     _status.published++;
+    if (message.queuesFull) *message.queuesFull = matched > 0 && refusedByQueue == matched;
     // The same answer as publish(), for the same reasons.
     if (!kept) return false;
     if (matched > 0 && refusedByQueue == matched) return false;
@@ -4873,6 +4905,7 @@ void MqttBroker::setQueueLimits(size_t messagesPerSession, size_t bytesPerSessio
     _config.maxQueuedBytesPerSession = bytesPerSession;
     _config.maxQueuedBytesTotal = bytesTotal;
     for (MqttBrokerSession& session : _sessions) {
+        if (session.deepQueue) continue;     // its own (deepQueueLogins)
         session.setQueueLimit(_config.maxQueuedPerSession);
         session.limitQueueBytes(bytesPerSession, &_queuedBytes, bytesTotal);
     }

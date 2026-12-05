@@ -233,6 +233,9 @@ message ConsumeOpen {
   // Sparkplug B: a message on spBv1.0/... arrives decoded as well (Delivery.sparkplug) - every datatype, templates,
   // datasets, property sets, arrays, compressed payloads - so the application needs no Sparkplug codec of its own.
   bool sparkplug = 11;
+  // Topics it does not take though one of `filters` matches them: "spBv1.0/#" in a "#" group leaves Sparkplug to the
+  // group that consumes it. MQTT filters; a group that names them again with other excludes changes them.
+  repeated string exclude_filters = 12;
 }
 
 message Subscription {
@@ -954,6 +957,10 @@ message KafkaKafkaToMqtt {
   bool retain = 7;
   string consumer_group = 8;               // default modbee-<id>-group
   KafkaMqttProperties properties = 9;      // MQTT 5 properties it publishes with
+  // A record every session it reaches has no room for (a full queue): dropped and counted as refused (false, the
+  // default), or waited for (true) - its partition stops there and reads on when they have room, so Kafka holds
+  // what they are behind by. Waiting stops the partition for every subscriber: for records that go to one consumer.
+  bool wait_when_full = 10;
 }
 message KafkaMqttProperties {
   string content_type = 1;
@@ -991,8 +998,10 @@ message KafkaMappingStatus {
   uint64 polled = 8;                       // kafka-to-mqtt: records read
   uint64 published = 9;
   uint64 invalid = 10;                     //   could not be published (a topic that is not one, ...)
-  uint64 refused = 11;                     //   the broker could not take it
+  uint64 refused = 11;                     //   the broker could not take it: dropped
   int64 lag = 12;                          //   records behind the end of its partitions, at the last statistics; -1 not known yet
+  uint64 waits = 13;                       //   wait_when_full: times a partition stopped until the sessions had room
+  uint32 waiting = 14;                     //   wait_when_full: partitions stopped so now
 }
 
 // =============================================================================
@@ -1070,9 +1079,14 @@ message KafkaLinkStatus {
   uint64 records_out = 2;          // Kafka has them
   uint64 records_out_failed = 3;   // refused, or too large
   uint64 records_in = 4;           // read, and handed to the connection
-  uint64 records_in_invalid = 5;   // read, and could not be: not a topic, a later envelope, nobody could take it
+  uint64 records_in_invalid = 5;   // read, and could not be: not a topic, a later envelope (refused ones apart, 8)
   int64 lag = 6;                   // records not read yet, at the last statistics (every 5 s); -1 not known yet
   uint64 held_acknowledgements = 7; // publishes on it waiting for Kafka now
+  // Read, and the connection's own broker could not take them: dropped. Stays 0 while the link works as it should -
+  // when the connection is behind, the link stops reading (waiting_for_room) and Kafka holds the rest, as lag.
+  uint64 records_in_refused = 8;
+  bool waiting_for_room = 9;       // reading stopped now until the connection catches up
+  uint64 room_waits = 10;          // times reading stopped so
 }
 
 // What a bridge does (EMQX's buffer, HiveMQ Edge, Mosquitto's bridge queue): every publish on the connection is
@@ -1485,4 +1499,8 @@ message StatsReply {
   int64 started_ms = 13;
   uint64 queued_messages = 14;     // held for sessions right now, every session together
   uint64 queued_bytes = 15;
+  // `dropped`, by cause:
+  uint64 dropped_queue_full = 16;  // a session's queue (messages or bytes) was full
+  uint64 dropped_expired = 17;     // its Message Expiry Interval ran out while it waited
+  uint64 dropped_too_large = 18;   // larger than the client's Maximum Packet Size
 }
