@@ -11,6 +11,73 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.17]
+
+Load and backpressure: what a platform does with this server - a Sparkplug host on a managed connection handing every
+node's data to a consumer group, over the server's own listener or a Kafka link - now runs at the rate the devices
+publish, and an application that falls behind holds messages back instead of losing them. Measured with 250 edge
+nodes x 10 devices x 100 metrics, a 4-CPU container: 0.1.16 delivered 891 of 2,443 DDATA a second and lost 41 %; this
+release delivers all of 10,000 a second (a million metric values) with p99 17 ms, none lost, and survives twice its
+ceiling without running out of memory. Nothing to change on upgrade. Two counters changed meaning:
+`KafkaLinkStatus.records_in_invalid` no longer includes records the link's broker refused (`records_in_refused`
+does), and a server's default shard count is now the CPUs it may use, not the machine's.
+
+### Fixed
+
+- **A managed connection read about 1,300 messages a second, however fast both ends were.** The thread that runs the
+  managed connections read eight packets from each and then slept up to 5 ms, every pass. A Sparkplug host on
+  `this_server` or on a Kafka link fell behind at a thousand DDATA a second, its session queue on the broker
+  overflowed, and the platform lost 25-45 % of its data with seconds of latency, at a few percent CPU. It now reads
+  until there is nothing left and waits on the sockets, not a timer.
+- **A Kafka link lost every record its connection could not take.** A record the link's own broker refused (its
+  connection was behind and the 50,000 messages it holds were full) was committed and counted with the invalid ones.
+  The link now stops reading Kafka while its connection is behind - the partition paused, the record kept and offered
+  again, its offset not committed - and goes on from it once there is room: Kafka holds the backlog, as lag, and none
+  is lost. `KafkaLinkStatus.records_in_refused` counts any dropped (0 while it works), apart from `records_in_invalid`;
+  `waiting_for_room` and `room_waits` say when it waited.
+- **A consumer group on a managed connection dropped what it could not hold.** A group that refuses when full (the
+  default) refused messages from a managed connection to nobody - there is no publisher to tell. The connection now
+  stops reading while such a group is full: what the application is behind by waits in the other broker's queue for
+  the session, or in Kafka, and is read when the group has room.
+- **A kept group's disk writer had no bound.** Every message a durable group took (`--data`, `sessions: store:
+  file`) waited for its writer in memory; a writer slower than the messages arriving held them all until the process
+  was killed for its memory (at about 20,000 Sparkplug DDATA a second in a 2 GB container). A message acknowledged
+  before it is written is now never written at all, and past 64 MB waiting a kept group takes no more until the writer
+  catches up - a managed connection holds back, a device's QoS 1 message is refused with 0x97.
+- **Every Sparkplug message a group held carried its own copy of its metrics' names.** A hundred names on each DDATA
+  a host resolved - kilobytes a message, twice the payload. Messages of one device now share them until its next
+  birth: a backlog of 100,000 Sparkplug messages takes half the memory.
+- **Memory a backlog used was kept after it drained.** With glibc (the Docker image), the server now gives back what
+  the allocator holds free past 64 MB, every 10 s: a drained backlog of 100,000 messages went from 640 MB held to 200.
+- **The server's own connections queued as little as a device.** A Sparkplug host on `this_server` takes every
+  node's data on one session, which held 1,000 messages or 1 MB like any device's - a fifth of a second at 2,500
+  DDATA a second - so a birth storm at start dropped messages. Its sessions now hold up to 100,000 messages and 256 MB
+  of their own, outside `queue-bytes-total`.
+- **`serve` ran one shard per core of the machine, not of the container.** In a container given 4 CPUs on a
+  24-core host it ran 24, and spent a third more CPU for the same messages with the slowest deliveries four times
+  slower. The default is now the CPUs the process may use: its affinity and the container's CPU limit (cgroup v1 and
+  v2). `--pin-threads` pins to those CPUs.
+
+### Added
+
+- **`when-full: wait` on a `kafka-to-mqtt` mapping** (`wait_when_full` in the API): a record every session it goes
+  to has no room for waits in Kafka - its partition paused - instead of being dropped and counted as `refused`.
+  `drop` stays the default; a Kafka link always waits. `modbee_kafka_kafka_to_mqtt_waits_total` and
+  `modbee_kafka_kafka_to_mqtt_waiting`, `KafkaMappingStatus.waits` and `waiting`. A waiting partition is `lagging`,
+  never `stalled`.
+- **`exclude_filters` on `Messages.Consume`**: topics a group does not take though one of its filters matches them -
+  a `#` group with `spBv1.0/#` excluded leaves Sparkplug to the group that consumes it. Kept with the group across a
+  restart.
+- **Drops counted by cause**: `StatsReply.dropped_queue_full`, `dropped_expired` and `dropped_too_large`, and
+  `modbee_messages_dropped_queue_full_total`, `..._expired_total`, `..._too_large_total`.
+- `Hello` features `messages.exclude-filters`, `stats.dropped-by-cause` and `kafka.wait-when-full`.
+
+### Documented
+
+- Sparkplug records written to Kafka must be keyed by edge node (`key: "${MQTT_TOPIC_LEVEL_1}/${MQTT_TOPIC_LEVEL_3}"`)
+  to keep a node's sequence in order; keyed by topic, a host reading them sees a gap on almost every message.
+  docs/kafka.md.
+
 ## [0.1.16]
 
 Named listeners: a port apart for one kind of client - edge gateways, say - with its own client CA and its own cap
