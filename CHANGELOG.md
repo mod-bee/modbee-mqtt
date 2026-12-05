@@ -11,6 +11,14 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.16]
+
+Named listeners: a port apart for one kind of client - edge gateways, say - with its own client CA and its own cap
+on connections, apart from the server's. Nothing to configure on upgrade: a server without named listeners runs as
+before, with room for them kept (`max-listener-connections`, 10000). The authority's `ConnectQuestion.listener` now
+says `LISTENER_PLAIN` or `LISTENER_TLS` where it always said unspecified. Also fixed: a full server of several
+shards could leave a client unanswered while a shard spun.
+
 ### Added
 
 - **Named listeners: a port apart for one kind of client, with its own client CA and its own cap.** Beside the plain
@@ -954,7 +962,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.15...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.16...HEAD
+[0.1.16]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.15...v0.1.16
 [0.1.15]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.12...v0.1.13
