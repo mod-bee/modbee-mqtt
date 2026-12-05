@@ -17,6 +17,10 @@
 #include "AppConnections.h"
 #include "SparkplugAware.h"
 #include "ApiServer.h"
+#include "Authority.h"
+#include "BrokerEvents.h"
+#include "transport/MqttIdentity.h"
+#include "transport/MqttTlsTransport.h"
 #include "modbee/app/v1/app.grpc.pb.h"
 #include "modbee/sparkplug/v1/wire.pb.h"
 
@@ -29,6 +33,9 @@
 #include <map>
 #include <set>
 #include <mutex>
+#include <chrono>
+#include <filesystem>
+#include <thread>
 
 using check::Client;
 using check::Fleet;
@@ -2200,6 +2207,213 @@ void sparkplugHistoryAcrossRebirths(Server& server) {
     fleet.until([] { return false; }, 200);
 }
 
+#if MQTT_TLS_SOCKETS
+// Named listeners over the API, with an authority that is a gRPC client as a
+// platform is: it admits a certificate only on the listener named "gateway".
+void namedListenersOverApi() {
+    section("Admin.PutListeners extra: a named listener, live; the authority is told its name");
+    MqttIdentity serverId, gatewayId;
+    serverId.setCommonName("localhost");
+    gatewayId.setCommonName("gw-1");
+    ok(serverId.generate(2) && gatewayId.generate(2), "a server certificate and a gateway's");
+
+    AuthorityConfig ac;
+    ac.timeoutMs = 2000;
+    Authority authority(ac);
+    AppHub hub{AppHubConfig()};
+    AppAdmin admin;
+    ShardExtensionChain chain;
+    ShardedBroker broker;
+    ApiServer api;
+    chain.add(&authority);
+    chain.add(&hub);
+    chain.add(&admin);
+    ShardedBrokerConfig c;
+    c.address = "127.0.0.1";
+    c.port = 0;
+    c.shards = 2;
+    c.listenerRoom = 16;
+    c.broker.listenerRoom = ShardedBroker::perShard(16, 2);
+    c.extension = &chain;
+    if (!ok(broker.start(c), "a server with an authority, room for 16 on named listeners")) return;
+    ApiServerConfig a;
+    a.addresses.push_back("tcp://127.0.0.1:0");
+    a.token = kToken;
+    a.serverVersion = "modbee-mqtt test";
+    a.serverId = "api-tests-named";
+    ApiServer::Services services;
+    services.authority = &authority;
+    services.messages = &hub;
+    services.admin = &admin;
+    services.server = &broker;
+    std::string why;
+    if (!ok(api.start(a, services, why), "  and its API")) return broker.stop();
+    auto channel = grpc::CreateChannel(api.listening()[0].substr(6), grpc::InsecureChannelCredentials());
+
+    // The application: admits a certificate on "gateway", a password on the plain listener.
+    std::mutex lock;
+    std::vector<std::string> asked;     // "client-id|listener_name|kind"
+    auto authorityStub = v1::Authority::NewStub(channel);
+    grpc::ClientContext serving;
+    authorize(serving);
+    auto stream = authorityStub->Serve(&serving);
+    v1::AuthorityUp open;
+    open.mutable_open()->set_instance("api-tests");
+    stream->Write(open);
+    std::thread reader([&] {
+        v1::AuthorityDown down;
+        while (stream->Read(&down)) {
+            if (!down.has_connect()) continue;
+            const v1::ConnectQuestion& q = down.connect();
+            {
+                std::lock_guard<std::mutex> guard(lock);
+                asked.push_back(q.client_id() + "|" + q.listener_name() + "|" + v1::Listener_Name(q.listener()));
+            }
+            v1::AuthorityUp up;
+            v1::Decision* d = up.mutable_decision();
+            d->set_id(q.id());
+            const bool gateway = q.listener_name() == "gateway" && !q.certificate().common_name().empty();
+            d->set_allow(gateway || q.password() == "device");
+            if (!d->allow()) d->set_refusal(v1::REFUSAL_NOT_AUTHORIZED);
+            d->mutable_scope()->add_publish("#");
+            d->mutable_scope()->add_subscribe("#");
+            stream->Write(up);
+        }
+    });
+    check::until([&] { return authority.status().streams == 1; }, [] {}, 3000);
+
+    auto adminStub = v1::Admin::NewStub(channel);
+    auto put = [&](const v1::ListenersChange& change, v1::Listeners& answer) {
+        grpc::ClientContext context;
+        authorize(context);
+        return adminStub->PutListeners(&context, change, &answer);
+    };
+    auto gatewayChange = [&](uint32_t port, uint64_t max) {
+        v1::ListenersChange change;
+        v1::ExtraListener* one = change.mutable_extra()->add_listeners();
+        one->set_name("gateway");
+        one->set_port(port);
+        one->mutable_tls()->set_certificate_pem(serverId.certificatePem());
+        one->mutable_tls()->set_key_pem(serverId.privateKeyPem());
+        one->mutable_tls()->set_client_ca_pem(gatewayId.certificatePem());
+        one->set_client_certificate_required(true);
+        one->set_max_connections(max);
+        return change;
+    };
+    v1::Listeners reply;
+    ok(put(gatewayChange(0, 2), reply).ok(), "PutListeners with one extra listener");
+    uint16_t port = 0;
+    for (const v1::ListenerInfo& info : reply.listeners()) {
+        if (info.name() != "gateway") continue;
+        port = (uint16_t)info.port();
+        ok(info.kind() == v1::LISTENER_TLS && info.port() != 0 && info.max_connections() == 2 &&
+               info.client_certificate_required() && info.certificate_subject().find("localhost") != std::string::npos,
+           "  Listeners says it: TLS, its port, its cap, certificates required, what it serves");
+    }
+    equal<uint64_t>("  and the room the named listeners have", reply.listener_connections_ceiling(), 16u);
+
+    {
+        v1::Listeners refused;
+        v1::ListenersChange bad = gatewayChange(0, 0);
+        equal<int>("max_connections 0: INVALID_ARGUMENT", put(bad, refused).error_code(),
+                   grpc::StatusCode::INVALID_ARGUMENT);
+        bad = gatewayChange(0, 2);
+        bad.mutable_extra()->mutable_listeners(0)->mutable_tls()->clear_client_ca_pem();
+        equal<int>("certificates required, no CA: INVALID_ARGUMENT", put(bad, refused).error_code(),
+                   grpc::StatusCode::INVALID_ARGUMENT);
+        bad = gatewayChange(broker.port(), 2);
+        equal<int>("the plain listener's port: INVALID_ARGUMENT", put(bad, refused).error_code(),
+                   grpc::StatusCode::INVALID_ARGUMENT);
+        bad = gatewayChange(0, 17);
+        equal<int>("past the room kept at the start: FAILED_PRECONDITION", put(bad, refused).error_code(),
+                   grpc::StatusCode::FAILED_PRECONDITION);
+        uint16_t taken = 0;
+        std::string error;
+        const int holder = mq_socket::openListeningSocket("127.0.0.1", 0, false, 16, taken, error);
+        bad = gatewayChange(taken, 2);
+        equal<int>("a port in use: FAILED_PRECONDITION", put(bad, refused).error_code(),
+                   grpc::StatusCode::FAILED_PRECONDITION);
+        MQ_CLOSE(holder);
+    }
+
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() /
+                         ("modbee-api-tests-named-" +
+                          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    const std::string crt = (dir / "gw-1.crt").string(), key = (dir / "gw-1.key").string();
+    gatewayId.saveFiles(crt.c_str(), key.c_str());
+    MqttTlsTransport tls;
+    tls.configure("127.0.0.1", port);
+    tls.setPinnedKeyFingerprint(serverId.fingerprint().c_str());
+    tls.setClientCertificate(crt.c_str(), key.c_str());
+    MqttConnectionConfig gc;
+    gc.host = "127.0.0.1";
+    gc.port = port;
+    gc.clientId = "gw-1";
+    MqttClientConfig behaviour;
+    behaviour.autoReconnect = false;
+    MqttClient gw;
+    gw.begin(tls, gc, behaviour);
+    gw.connect();
+    ok(check::until([&] { return gw.isConnected(); }, [&] { gw.poll(); }),
+       "a gateway connects on it, with its certificate");
+
+    Fleet devices(broker.port());
+    Client& device = devices.make("dev-1");
+    device.login("dev-1", "device");
+    ok(devices.connected(device), "a device on the plain listener");
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        ok(std::find(asked.begin(), asked.end(), "gw-1|gateway|LISTENER_TLS") != asked.end(),
+           "the authority was asked with listener_name \"gateway\", LISTENER_TLS");
+        ok(std::find(asked.begin(), asked.end(), "dev-1||LISTENER_PLAIN") != asked.end(),
+           "  and for the device with none, LISTENER_PLAIN");
+    }
+    ok(check::until(
+           [&] {
+               grpc::ClientContext context;
+               authorize(context);
+               v1::Listeners now;
+               if (!adminStub->GetListeners(&context, v1::Empty(), &now).ok()) return false;
+               for (const v1::ListenerInfo& info : now.listeners()) {
+                   if (info.name() == "gateway" && info.connections() == 1) return true;
+               }
+               return false;
+           },
+           [&] {
+               gw.poll();
+               devices.poll();
+           }),
+       "GetListeners: the gateway counted on its listener");
+
+    MqttBrokerClientEvent event;
+    event.kind = MqttBrokerClientEventKind::ConnectRefused;
+    event.clientId = mq_topicSpan("gw-9");
+    event.reasonCode = 0x89;
+    event.listener = "gateway";
+    ok(BrokerEvents::document(event, 1).find("\"listener\":\"gateway\"") != std::string::npos,
+       "a client event names the listener");
+
+    v1::ListenersChange off;
+    off.mutable_extra();
+    ok(put(off, reply).ok(), "PutListeners with an empty extra: turned off");
+    ok(check::until([&] { return !gw.isConnected(); }, [&] { gw.poll(); }) && gw.status().lastReasonCode == 0x98,
+       "  its gateway is closed, 0x98");
+    bool gone = true;
+    for (const v1::ListenerInfo& info : reply.listeners()) gone = gone && info.name().empty();
+    ok(gone, "  and Listeners no longer has it");
+
+    devices.poll();
+    serving.TryCancel();
+    reader.join();
+    api.stop();
+    broker.stop();
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+#endif
+
 int main() {
     Server server;
     helloAndToken(server);
@@ -2215,5 +2429,8 @@ int main() {
     if (server.started) kafkaWithoutKafka(server);
     if (server.started) sessionCounters(server);
     if (server.started) listenersLive(server);
+#if MQTT_TLS_SOCKETS
+    namedListenersOverApi();
+#endif
     return check::report("api_tests");
 }

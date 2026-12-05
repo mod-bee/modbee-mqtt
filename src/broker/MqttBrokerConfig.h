@@ -46,6 +46,15 @@ struct MqttBrokerConfig {
     // is raised. 0: maxConnections, and no more. A board ignores it.
     size_t connectionCapacity = 0;
 
+    // Room for listeners with a cap of their own (MqttListener::
+    // connectionPool()), kept apart from the above, on a host: connection
+    // slots and sessions that only their connections may take. A flood that
+    // fills maxConnections and maxSessions leaves it untouched, and they
+    // never count against either. Like connectionCapacity, reserved at
+    // begin() and built as it is used. 0: none - such a listener's clients
+    // are refused as if it were full. A board ignores it.
+    size_t listenerRoom = 0;
+
     // Sessions held, including those of clients currently disconnected whose
     // state has not expired. Larger than maxConnections on purpose: offline
     // sessions are the normal state of a plant at three in the morning.

@@ -254,6 +254,13 @@ or `config.reset` alike:
 | `broker.tls.client-ca-pem` | One or more CA certificates. Set, client certificates are verified against it |
 | `broker.tls.client-certificates` | `required` or `optional` ([kafka.md](kafka.md#tls-for-mqtt)) |
 
+The [named listeners](kafka.md#named-listeners) - `broker.listeners` and
+`broker.max-listener-connections` - are stored like any other setting and
+used at the next restart. To change them while the server runs, an
+application uses `Admin.PutListeners` `extra`
+([app-api.md](app-api.md#named-listeners)); like the rest of that call, it is
+not kept.
+
 ```json
 {"id": "8", "command": "config.set", "set": {
   "broker.tls.cert-pem": "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----\n",

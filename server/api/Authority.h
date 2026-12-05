@@ -85,6 +85,8 @@ struct AuthorityQuestion {
     uint8_t protocol = 5;
     std::string certificateName;             // a certificate the handshake VERIFIED
     std::string certificateFingerprint;
+    bool secure = false;                     // came through a TLS listener
+    std::string listenerName;                // the named listener it came through; "" for the main two
 };
 
 struct AuthorityDecision {

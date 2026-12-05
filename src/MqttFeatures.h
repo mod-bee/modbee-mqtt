@@ -191,6 +191,17 @@
     #endif
 #endif
 
+// LISTENERS WITH A CAP OF THEIR OWN (MqttListener::connectionPool(),
+// MqttConnectionPool) are a host feature: a server's named listeners, each
+// counting its connections apart from the broker's limit. A board has its
+// listeners and one limit, and the interface it compiles is unchanged. Follows
+// the platform: the host broker relies on it.
+#if defined(MQTT_PLATFORM_HOST)
+    #define MQTT_LISTENER_POOLS 1
+#else
+    #define MQTT_LISTENER_POOLS 0
+#endif
+
 // A HASH INDEX OVER THE BROKER'S RETAINED MESSAGES is a host feature for the
 // same reason. A board's store is a few hundred slots, searched in a line,
 // which is the fastest thing at that size and costs no flash. A server's is

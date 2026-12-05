@@ -250,6 +250,9 @@ public:
     bool isListening() const override { return _socket >= 0; }
     int waitHandle() const override { return _socket; }
     size_t capacityRemaining() const override;
+#if defined(MQTT_PLATFORM_HOST)
+    bool isSecure() const override { return true; }
+#endif
 
     uint16_t port() const { return _port; }
     uint16_t boundPort() const { return _boundPort; }

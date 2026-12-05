@@ -43,6 +43,18 @@ struct ConfigProblem {
 
 // --- broker: ---------------------------------------------------------------
 
+// A named listener (broker.listeners): TLS on a port of its own, with its own
+// client CA and its own cap on connections, counted apart from max-connections
+// (ShardedNamedListener). The same as `serve --listener`.
+struct NamedListenerSection {
+    std::string name;
+    uint16_t port = 0;
+    std::string certificateFile, keyFile, clientCaFile;
+    std::string certificatePem, keyPem, clientCaPem;   // text wins over a path, as for broker.tls
+    std::string clientCertificates = "required";       // with a client CA: required or optional
+    long long maxConnections = 1000;                   // whole server, through this listener
+};
+
 struct BrokerSection {
     std::string address = "0.0.0.0";
     bool plain = true;                 // the plain-TCP listener
@@ -78,6 +90,10 @@ struct BrokerSection {
     // Sparkplug gateway's data topics, its own and one per device.
     long long topicAliasMaximum = 64;
     long long maxSessions = 0;         // 0: = maxConnections
+    // The room kept at start for every named listener together: their
+    // connections and the sessions their clients make, apart from the above.
+    long long maxListenerConnections = 10000;
+    std::vector<NamedListenerSection> listeners;
     uint32_t maxPacket = 65536;
     size_t queue = 1000;               // messages held per session (its slots grow as a backlog needs)
     // And the bytes they may hold: one session's queue, and every session's

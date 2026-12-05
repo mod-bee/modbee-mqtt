@@ -127,7 +127,8 @@ void questionTo(const AuthorityQuestion& question, v1::ConnectQuestion& wire) {
     if (question.hasUsername) wire.set_username(question.username);
     if (question.hasPassword) wire.set_password(question.password);
     wire.set_address(question.address);
-    wire.set_listener(v1::LISTENER_UNSPECIFIED);
+    wire.set_listener(question.secure ? v1::LISTENER_TLS : v1::LISTENER_PLAIN);
+    wire.set_listener_name(question.listenerName);
     wire.set_protocol_version(question.protocol);
     if (!question.certificateName.empty()) {
         wire.mutable_certificate()->set_common_name(question.certificateName);
@@ -192,6 +193,7 @@ void deliveryTo(uint64_t id, const AppMessage& m, bool replay, bool redelivered,
         event->set_qos(m.event.qos);
         event->set_address(m.event.address);
         event->set_detail(m.event.detail);
+        event->set_listener(m.event.listener);
         return;
     }
     v1::Delivery* d = down.mutable_delivery();
@@ -905,11 +907,16 @@ public:
         reply->set_queue_bytes(_s.server->maxQueuedBytes());
         reply->set_queue_bytes_total(_s.server->maxQueuedBytesTotal());
         reply->set_connect_rate(_s.server->connectRate());
+        reply->set_listener_connections_ceiling(_s.server->listenerRoom());
+        // Connected now, by listener: the shards' counts, refreshed ten times a second.
+        const MqttBrokerStatus counts = _s.server->status().total;
+        const size_t ownConnections = counts.connections - std::min(counts.connections, counts.pooledConnections);
         if (_s.server->port() != 0) {
             v1::ListenerInfo* plain = reply->add_listeners();
             plain->set_kind(v1::LISTENER_PLAIN);
             plain->set_address(_s.server->address());
             plain->set_port(_s.server->port());
+            plain->set_connections(ownConnections - std::min(ownConnections, counts.secureConnections));
         }
         const ShardedTlsConfig tls = _s.server->servedTls();
         if (tls.enabled) {
@@ -917,23 +924,44 @@ public:
             secure->set_kind(v1::LISTENER_TLS);
             secure->set_address(tls.address);
             secure->set_port(_s.server->tlsPort());
-#if MQTT_TLS_SOCKETS
-            std::string pem = tls.certificatePem;
-            if (pem.empty() && !tls.certificateFile.empty()) {
-                std::ifstream in(tls.certificateFile, std::ios::binary);
-                std::ostringstream text;
-                text << in.rdbuf();
-                pem = text.str();
-            }
-            MqttCertificateFacts facts;
-            std::string error;
-            if (!pem.empty() && mqttReadCertificate(pem.c_str(), facts, error)) {
-                secure->set_certificate_subject(facts.subject);
-                secure->set_certificate_expires_ms(facts.notAfterSeconds * 1000);
-            }
-#endif
+            secure->set_connections(counts.secureConnections);
+            certificateFacts(tls, *secure);
+        }
+        for (const ShardedNamedListenerInfo& named : _s.server->namedListeners()) {
+            v1::ListenerInfo* one = reply->add_listeners();
+            one->set_kind(v1::LISTENER_TLS);
+            one->set_name(named.name);
+            one->set_address(_s.server->address());
+            one->set_port(named.port);
+            one->set_connections(named.connections);
+            one->set_max_connections(named.maxConnections);
+            one->set_client_certificate_required(!named.tls.clientCaPem.empty() &&
+                                                 !named.tls.clientCertificateOptional);
+            certificateFacts(named.tls, *one);
         }
         done(grpc::Status::OK);
+    }
+
+    // The certificate a TLS listener serves: its subject, and when it expires.
+    static void certificateFacts(const ShardedTlsConfig& tls, v1::ListenerInfo& out) {
+#if MQTT_TLS_SOCKETS
+        std::string pem = tls.certificatePem;
+        if (pem.empty() && !tls.certificateFile.empty()) {
+            std::ifstream in(tls.certificateFile, std::ios::binary);
+            std::ostringstream text;
+            text << in.rdbuf();
+            pem = text.str();
+        }
+        MqttCertificateFacts facts;
+        std::string error;
+        if (!pem.empty() && mqttReadCertificate(pem.c_str(), facts, error)) {
+            out.set_certificate_subject(facts.subject);
+            out.set_certificate_expires_ms(facts.notAfterSeconds * 1000);
+        }
+#else
+        (void)tls;
+        (void)out;
+#endif
     }
 
     void putTls(const v1::ServerTls& request, v1::Listeners* reply, Done done) {
@@ -1006,10 +1034,42 @@ public:
             change.setConnectRate = true;
             change.connectRate = request.connect_rate();
         }
+        if (request.has_extra()) {
+            change.setNamed = true;
+            for (const v1::ExtraListener& wire : request.extra().listeners()) {
+                const std::string where = "listener " + wire.name() + ": ";
+                if (wire.port() > 65535) {
+                    return done(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, where + "port: 0 to 65535"));
+                }
+                if (wire.max_connections() == 0) {
+                    return done(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, where + "max_connections: at least 1"));
+                }
+                if (wire.tls().certificate_pem().empty() != wire.tls().key_pem().empty()) {
+                    return done(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                                             where + "tls.certificate_pem and tls.key_pem go together"));
+                }
+                if (wire.client_certificate_required() && wire.tls().client_ca_pem().empty() &&
+                    !wire.tls().certificate_pem().empty()) {
+                    return done(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                                             where + "client_certificate_required needs tls.client_ca_pem"));
+                }
+                ShardedNamedListener named;
+                named.name = wire.name();
+                named.port = (uint16_t)wire.port();
+                named.maxConnections = (size_t)wire.max_connections();
+                named.tls.certificatePem = wire.tls().certificate_pem();
+                named.tls.keyPem = wire.tls().key_pem();
+                named.tls.clientCaPem = wire.tls().client_ca_pem();
+                // With a client CA: required, or asked for and checked when offered.
+                named.tls.clientCertificateOptional = !wire.client_certificate_required();
+                change.named.push_back(named);
+            }
+        }
         std::string error;
         if (!_s.server->changeListeners(change, error)) {
             const bool taken = error.find("in use") != std::string::npos ||
-                               error.find("without a restart") != std::string::npos;
+                               error.find("without a restart") != std::string::npos ||
+                               error.find("kept for them at the start") != std::string::npos;
             return done(grpc::Status(taken ? grpc::StatusCode::FAILED_PRECONDITION : grpc::StatusCode::INVALID_ARGUMENT,
                                      error));
         }
@@ -1709,6 +1769,7 @@ public:
         if (_kafkaLinks) reply->add_features("connections.kafka");
         if (_admin) reply->add_features("admin");
         if (_admin) reply->add_features("admin.listeners");
+        if (_admin) reply->add_features("admin.listeners.extra");
         if (_messages) reply->add_features("events.handshake");
         reply->add_features("sparkplug.codec");
         if (_connections) reply->add_features("sparkplug.host");

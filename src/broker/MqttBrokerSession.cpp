@@ -69,6 +69,8 @@ void MqttBrokerSession::adopt(const MqttSpan& clientId) {
     if (_inUse && _journal) _journal->sessionEnded(_clientId);
     MqttSessionJournal* const journal = _journal;
     _journal = nullptr;
+    if (!_inUse && _heldCount) (*_heldCount)++;
+    setPooled(false);           // a new identity: whoever made it says again
 #endif
     _inUse = true;
     _clientId = toString(clientId);
@@ -111,6 +113,8 @@ void MqttBrokerSession::release() {
     if (_inUse && _journal) _journal->sessionEnded(_clientId);
     MqttSessionJournal* const journal = _journal;
     _journal = nullptr;
+    if (_inUse && _heldCount && *_heldCount > 0) (*_heldCount)--;
+    setPooled(false);
 #endif
     if (_inUse) setOwner(std::string());
     _inUse = false;

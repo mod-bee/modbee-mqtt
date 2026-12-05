@@ -534,6 +534,27 @@ void readBroker(Loader& loader, Section broker, BrokerSection& out) {
     broker.integer("receive-maximum", out.receiveMaximum, 1, 65535);
     broker.integer("topic-alias-maximum", out.topicAliasMaximum, 0, MQTT_MAX_ALIASES);
     broker.integer("max-sessions", out.maxSessions, 0, 100000000);
+    broker.integer("max-listener-connections", out.maxListenerConnections, 0, 100000000);
+    const size_t named = broker.count("listeners");
+    for (size_t i = 0; i < named; i++) {
+        Section one = broker.item("listeners", i);
+        if (!one.present()) continue;
+        NamedListenerSection listener;
+        one.text("name", listener.name, true);
+        if (one.integer("port", n, 0, 65535)) listener.port = (uint16_t)n;
+        one.text("cert-pem", listener.certificatePem);
+        one.text("key-pem", listener.keyPem);
+        one.text("client-ca-pem", listener.clientCaPem);
+        const bool pair = !listener.certificatePem.empty() && !listener.keyPem.empty();
+        one.text("cert", listener.certificateFile, !pair);
+        one.text("key", listener.keyFile, !pair);
+        one.text("client-ca", listener.clientCaFile);
+        static const char* const kClientCertificates[] = {"required", "optional", nullptr};
+        one.choice("client-certificates", listener.clientCertificates, kClientCertificates);
+        one.integer("max-connections", listener.maxConnections, 1, 100000000);
+        one.finish();
+        out.listeners.push_back(listener);
+    }
     if (broker.integer("max-packet", n, 64, 268435455)) out.maxPacket = (uint32_t)n;
     if (broker.integer("queue", n, 1, 1000000)) out.queue = (size_t)n;
     broker.integer("queue-bytes", out.queueBytes, 0, 1LL << 40);

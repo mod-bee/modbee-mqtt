@@ -151,6 +151,32 @@ struct ShardedTlsConfig {
     bool clientCertificateOptional = false;
 };
 
+// A NAMED LISTENER: TLS on a port of its own, with its own client CA and its
+// own cap on connections. Its connections are counted apart from max
+// connections and never against it (MqttConnectionPool), in slots and sessions
+// kept for named listeners at the start (ShardedBrokerConfig::listenerRoom) -
+// so a flood that fills the server's own listeners cannot lock its clients
+// out, and they cannot fill the server's. Every shard listens on it, as on the
+// TLS listener, and a connection moves to its owning shard the same way.
+struct ShardedNamedListener {
+    std::string name;                  // 1 to 32 of a-z, 0-9 and -; unique
+    uint16_t port = 0;                 // 0: an ephemeral port
+    // Its certificate, key and client CA, as the TLS listener's - its own, not
+    // shared with it. `enabled`, `address` and `port` are not used.
+    ShardedTlsConfig tls;
+    size_t maxConnections = 0;         // the whole server's, through this listener
+};
+
+// What a named listener serves and holds now.
+struct ShardedNamedListenerInfo {
+    std::string name;
+    uint16_t port = 0;
+    ShardedTlsConfig tls;              // its material as served (address: the server's)
+    size_t maxConnections = 0;
+    size_t connections = 0;            // through it, now
+    uint64_t full = 0;                 // connections refused because it was full, since it was made
+};
+
 struct ShardedBrokerConfig {
     MqttBrokerConfig broker;           // per shard; maxConnections and maxSessions are per shard too
     // The whole server's maxConnections and maxQueuedBytesTotal, as they were
@@ -161,6 +187,13 @@ struct ShardedBrokerConfig {
     bool plain = true;                 // the plain-TCP listener; false for TLS only
     uint16_t port = 1883;              // 0: an ephemeral port, shared by every shard
     ShardedTlsConfig tls;
+    // ROOM FOR NAMED LISTENERS, the whole server's: the connections every
+    // named listener together may hold, and the sessions their clients make,
+    // kept at the start beside max connections and max sessions (each shard
+    // keeps perShard() of it: broker.listenerRoom). Named listeners can be
+    // added while it runs (changeListeners) up to it. 0: none.
+    size_t listenerRoom = 0;
+    std::vector<ShardedNamedListener> named;   // at the start
     size_t shards = 0;                 // 0: one per core
     // Messages waiting in one shard's inbox, from all the other shards
     // together - each sender's ring gets an equal share, a power of two, at
@@ -247,6 +280,12 @@ public:
         size_t queue = 0, queueBytes = 0, queueBytesTotal = 0;
         bool setConnectRate = false;
         uint32_t connectRate = 0;       // new connections a second; 0: no limit
+        // THE NAMED LISTENERS, the whole set: one named as now keeps its
+        // connections - a port that moves too, and material given applies to
+        // new handshakes (none given: it keeps what it serves); one not named
+        // is turned off and its connections closed, 0x98; a new one starts.
+        bool setNamed = false;
+        std::vector<ShardedNamedListener> named;
     };
     // All of it, or - false, with `error` - none of it: a port that is taken,
     // material that will not load, more connections than there is room for.
@@ -263,6 +302,12 @@ public:
     size_t maxQueuedBytesTotal() const { return _maxQueuedBytesTotal; }   // the whole server's; 0: no cap
     uint32_t connectRate() const;                                      // new connections a second; 0: no limit
 
+    // The named listeners running now, in the order they were last set.
+    std::vector<ShardedNamedListenerInfo> namedListeners() const;
+    // How many connections every named listener together may be given: the
+    // room kept for them at the start.
+    size_t listenerRoom() const { return _listenerRoom; }
+
     // Each shard's share of `total` connections (or sessions): a quarter more
     // than an even share, since the hash spreads them evenly on average, not
     // exactly. One shard has nothing to spread: `total` itself.
@@ -274,6 +319,7 @@ public:
     struct Shard;
     struct ShareRegistry;
     struct ConnectRate;
+    struct Named;
 
 private:
     friend struct Shard;
@@ -294,6 +340,13 @@ private:
     std::atomic<int64_t> _inFlight{0};     // envelopes posted and not yet handled
     mutable std::mutex _tlsLock;           // guards _tlsServed
     ShardedTlsConfig _tlsServed;
+    // Every named listener made since the start - one turned off is kept, not
+    // running, for the connections it lent until they are released - and the
+    // names running now, in order. Changed under _changeLock and _namedLock.
+    std::vector<std::unique_ptr<Named>> _named;
+    std::vector<Named*> _namedLive;
+    mutable std::mutex _namedLock;
+    size_t _listenerRoom = 0;
     ShardExtension* _extension = nullptr;
     bool _running = false;
 
@@ -302,4 +355,8 @@ private:
     void deliverTlsContexts(const std::vector<void*>& contexts);
     bool openSockets(uint16_t port, const std::string& address, std::vector<int>& sockets, uint16_t& bound,
                      std::string& error);
+    // The named listeners asked for, checked against each other, the room and
+    // the plain and TLS ports they would sit beside.
+    bool checkNamed(const std::vector<ShardedNamedListener>& named, uint16_t plainPort, uint16_t tlsPort,
+                    std::string& error) const;
 };

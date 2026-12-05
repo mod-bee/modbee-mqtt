@@ -393,6 +393,11 @@ std::string Authority::keyOf(const MqttBrokerRequest& request) const {
     key.append((const char*)digest, sizeof digest);
     key.push_back('\0');
     key += request.certificateFingerprint ? request.certificateFingerprint : "";
+    // And where it came in: an answer for one listener is not one for another
+    // (an application may admit a certificate only on its own named listener).
+    key.push_back('\0');
+    key.push_back(request.secure ? 'T' : 'P');
+    key += request.listenerName ? request.listenerName : "";
     return key;
 }
 
@@ -485,6 +490,8 @@ bool Authority::connect(Shard& shard, const MqttBrokerRequest& request, uint8_t&
     question.protocol = (uint8_t)request.version;
     question.certificateName = request.certificateName ? request.certificateName : "";
     question.certificateFingerprint = request.certificateFingerprint ? request.certificateFingerprint : "";
+    question.secure = request.secure;
+    question.listenerName = request.listenerName ? request.listenerName : "";
     const Asked asked = request.defer ? ask(shard.index, request.ticket, key, question) : Asked::NobodyToAsk;
     if (asked == Asked::Yes) {
         *request.defer = true;

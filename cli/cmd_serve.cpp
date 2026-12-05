@@ -12,6 +12,7 @@
 #include "Common.h"
 
 #include <csignal>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 
@@ -56,6 +57,61 @@
 
 namespace {
 
+// serve --listener name=gateway,port=8885,cert=FILE,key=FILE,client-ca=FILE,client-cert=required,max=1000 - the
+// keys of a broker.listeners entry, shortened where the flag would be long.
+bool parseListenerFlag(const std::string& spec, NamedListenerSection& out, std::string& why) {
+    out = NamedListenerSection();
+    size_t at = 0;
+    while (at <= spec.size()) {
+        size_t comma = spec.find(',', at);
+        if (comma == std::string::npos) comma = spec.size();
+        const std::string part = spec.substr(at, comma - at);
+        at = comma + 1;
+        if (part.empty()) continue;
+        const size_t equals = part.find('=');
+        if (equals == std::string::npos) {
+            why = "\"" + part + "\" is not key=value";
+            return false;
+        }
+        const std::string key = part.substr(0, equals), value = part.substr(equals + 1);
+        const auto number = [&](long long lo, long long hi, long long& into) {
+            char* end = nullptr;
+            const long long parsed = std::strtoll(value.c_str(), &end, 10);
+            if (value.empty() || end == nullptr || *end != '\0' || parsed < lo || parsed > hi) {
+                why = key + " is " + std::to_string(lo) + " to " + std::to_string(hi) + ", not \"" + value + "\"";
+                return false;
+            }
+            into = parsed;
+            return true;
+        };
+        long long n = 0;
+        if (key == "name") out.name = value;
+        else if (key == "port") {
+            if (!number(0, 65535, n)) return false;
+            out.port = (uint16_t)n;
+        } else if (key == "cert") out.certificateFile = value;
+        else if (key == "key") out.keyFile = value;
+        else if (key == "client-ca") out.clientCaFile = value;
+        else if (key == "client-cert" || key == "client-certificates") {
+            if (value != "required" && value != "optional") {
+                why = "client-cert is required or optional, not \"" + value + "\"";
+                return false;
+            }
+            out.clientCertificates = value;
+        } else if (key == "max" || key == "max-connections") {
+            if (!number(1, 100000000, out.maxConnections)) return false;
+        } else {
+            why = "no key \"" + key + "\" (name, port, cert, key, client-ca, client-cert, max)";
+            return false;
+        }
+    }
+    if (out.name.empty()) {
+        why = "name= is required";
+        return false;
+    }
+    return true;
+}
+
 const std::vector<ArgSpec>& serveSpecs() {
     static const std::vector<ArgSpec> specs = {
         {"config", 'C', true, "modbee.yaml to run (flags given as well override it)"},
@@ -74,6 +130,9 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"receive-maximum", 0, true, "QoS 1/2 publishes a client may have unacknowledged (default 1024)"},
         {"topic-alias-maximum", 0, true, "topic aliases a client may use, 0 none (default 64, at most 256)"},
         {"max-sessions", 0, true, "sessions, whole server (default = connections)"},
+        {"listener", 0, true, "a named TLS listener with its own client CA and cap, apart from the others (repeatable): "
+                              "name=NAME,port=N,cert=FILE,key=FILE[,client-ca=FILE][,client-cert=required|optional][,max=N]"},
+        {"max-listener-connections", 0, true, "room kept for every named listener together, whole server (default 10000)"},
         {"max-packet", 0, true, "largest packet accepted, bytes (default 65536)"},
         {"queue", 0, true, "messages held per session (default 1000)"},
         {"queue-bytes", 0, true, "bytes held per session (default 1048576, 0 no cap)"},
@@ -284,6 +343,7 @@ int cmdServe(int argc, char** argv) {
         !flag("receive-maximum", 1024, 1, 65535, b.receiveMaximum) ||
         !flag("topic-alias-maximum", 64, 0, MQTT_MAX_ALIASES, b.topicAliasMaximum) ||
         !flag("max-sessions", 0, 0, 100000000, b.maxSessions) ||
+        !flag("max-listener-connections", 10000, 0, 100000000, b.maxListenerConnections) ||
         !flag("max-packet", 65536, 64, 268435455, packet) ||
         !flag("queue", 1000, 1, 1000000, queue) ||
         !flag("subscriptions", 32, 1, 100000, subscriptions) ||
@@ -382,6 +442,23 @@ int cmdServe(int argc, char** argv) {
             return 2;
         }
     }
+    // Named listeners: one named as in the file replaces it, the rest are added.
+    for (const std::string& spec : args.all("listener")) {
+        NamedListenerSection listener;
+        std::string why;
+        if (!parseListenerFlag(spec, listener, why)) {
+            std::fprintf(stderr, "modbee-mqtt serve: --listener %s: %s\n", spec.c_str(), why.c_str());
+            return 2;
+        }
+        bool replaced = false;
+        for (NamedListenerSection& existing : b.listeners) {
+            if (existing.name == listener.name) {
+                existing = listener;
+                replaced = true;
+            }
+        }
+        if (!replaced) b.listeners.push_back(listener);
+    }
     const bool pemPair = !b.certificatePem.empty() && !b.keyPem.empty();
     if (b.tls && !pemPair && (b.certificateFile.empty() || b.keyFile.empty())) {
         std::fprintf(stderr, "modbee-mqtt serve: TLS needs a certificate and a key (--cert, --key)\n");
@@ -429,6 +506,19 @@ int cmdServe(int argc, char** argv) {
     // Every connection has a session, so max-connections can be raised while
     // it runs (Admin.PutListeners) as far as max-sessions: the slots are kept.
     config.broker.connectionCapacity = config.broker.maxSessions;
+    // The named listeners' room, beside it: their own slots and sessions.
+    config.listenerRoom = (size_t)b.maxListenerConnections;
+    config.broker.listenerRoom =
+        b.maxListenerConnections > 0 ? ShardedBroker::perShard((size_t)b.maxListenerConnections, count) : 0;
+    for (const NamedListenerSection& section : b.listeners) {
+        ShardedNamedListener named;
+        std::string why;
+        if (!namedFromSettings(section, named, why)) {
+            std::fprintf(stderr, "modbee-mqtt serve: %s\n", why.c_str());
+            return 2;
+        }
+        config.named.push_back(named);
+    }
     config.broker.receiveBufferSize = b.maxPacket;
     config.broker.transmitBufferSize = b.maxPacket;
     config.broker.maximumPacketSize = b.maxPacket;
@@ -750,6 +840,14 @@ int cmdServe(int argc, char** argv) {
                                                           : ", client certificates required");
     }
     std::printf(", up to %lld connections\n", b.maxConnections);
+    for (const ShardedNamedListenerInfo& named : server.namedListeners()) {
+        std::printf("modbee-mqtt serve: listener %s on tls %u (%s), up to %zu connections\n", named.name.c_str(),
+                    named.port,
+                    named.tls.clientCaPem.empty() ? "no client certificates"
+                    : named.tls.clientCertificateOptional ? "client certificates optional"
+                                                          : "client certificates required",
+                    named.maxConnections);
+    }
     if (gate) {
         const bool fileAdmin = file.authentication.hasAdmin && !file.authentication.accounts.empty();
         const size_t admins = gate->store().adminCount();
@@ -793,6 +891,9 @@ int cmdServe(int argc, char** argv) {
         started.detail = std::to_string(server.shardCount()) + " shard(s)";
         if (config.plain) started.detail += ", port " + std::to_string(server.port());
         if (config.tls.enabled) started.detail += ", tls " + std::to_string(server.tlsPort());
+        for (const ShardedNamedListenerInfo& named : server.namedListeners()) {
+            started.detail += ", listener " + named.name + " " + std::to_string(named.port);
+        }
         diagnostics::note(started);
     }
 #if defined(MODBEE_HAVE_APP_API)

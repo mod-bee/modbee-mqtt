@@ -196,12 +196,51 @@ public:
     MqttTransport* accept() override { return nullptr; }
     void release(MqttTransport* transport) override;
     bool isListening() const override { return false; }
+    // What the listener it stands for is: its pool, if it counts its own, and
+    // whether it is TLS. Both fixed when that listener was made.
+    MqttConnectionPool* connectionPool() const override { return _listener->connectionPool(); }
+    bool isSecure() const override { return _listener->isSecure(); }
     MqttListener* listener() const { return _listener; }
 
 private:
     ShardedBroker::Shard* _holder;
     uint32_t _origin;
     MqttListener* _listener;
+};
+
+// One shard's socket for a named listener: TLS, counted in the listener's own
+// pool, shared with the same listener on every other shard.
+class NamedTlsListener;
+#if MQTT_TLS_SOCKETS
+class NamedTlsListener : public MqttTlsListener {
+public:
+    NamedTlsListener(MqttConnectionPool* pool, const std::atomic<bool>* running)
+        : _pool(pool), _running(running) {}
+    MqttConnectionPool* connectionPool() const override { return _pool; }
+    // False once the listener is turned off: a connection it lent that is
+    // still on its way to its owning shard is not taken in.
+    bool running() const { return _running->load(std::memory_order_acquire); }
+    // proxies[holder]: where a connection this listener lent to shard
+    // `holder` is released. Made with the listener, so a shard that has not
+    // yet taken the change that started it can still adopt one.
+    std::vector<std::unique_ptr<RemoteRelease>> proxies;
+
+private:
+    MqttConnectionPool* _pool;
+    const std::atomic<bool>* _running;
+};
+#endif
+
+struct ShardedBroker::Named {
+    std::string name;
+    MqttConnectionPool pool;           // pool.name is name's text
+    std::atomic<bool> running{true};
+    uint16_t port = 0;
+    ShardedTlsConfig tls;              // as served
+    size_t maxConnections = 0;
+#if MQTT_TLS_SOCKETS
+    std::vector<std::unique_ptr<NamedTlsListener>> listeners;   // one per shard
+#endif
 };
 
 struct ShardedBroker::Shard {
@@ -254,6 +293,19 @@ struct ShardedBroker::Shard {
         uint32_t maxPacket = 0;
         bool setQueue = false;              // all three, each shard's share of the total
         size_t queue = 0, queueBytes = 0, queueBytesTotal = 0;
+        // Named listeners: started, moved, given new material or a larger
+        // pool, or turned off.
+        struct NamedStep {
+            ShardedBroker::Named* named = nullptr;
+            NamedTlsListener* listener = nullptr;   // this shard's
+            bool place = false;                     // listen on `socket` (-1: this shard does not)
+            int socket = -1;
+            uint16_t port = 0;
+            void* context = nullptr;                // new material, or null
+            size_t pool = 0;                        // its transports, at least
+            bool off = false;
+        };
+        std::vector<NamedStep> named;
     };
     std::mutex changeLock;
     std::deque<Change> changes;
@@ -262,6 +314,10 @@ struct ShardedBroker::Shard {
     // Every listener a connection on this shard may have been lent by: its
     // own, and each other shard's, through the proxy it is released to.
     std::vector<const MqttListener*> lenders(bool tls) const;
+    // ...and for a named listener.
+    std::vector<const MqttListener*> namedLenders(const ShardedBroker::Named& named) const;
+    // The named listeners this shard listens on now.
+    std::vector<NamedTlsListener*> named;
 
     // inbox[from]: the ring shard `from` writes and this shard reads.
     std::vector<std::unique_ptr<SpscRing<Envelope>>> inbox;
@@ -279,6 +335,7 @@ struct ShardedBroker::Shard {
         listener.end();
 #if MQTT_TLS_SOCKETS
         tlsListener.end();
+        for (NamedTlsListener* listening : named) listening->end();
 #endif
     }
     std::vector<uint8_t> wakePending;
@@ -741,13 +798,29 @@ void ShardedBroker::Shard::drain(bool stopping) {
             case Envelope::HandOff: {
                 bool adopted = false;
                 RemoteRelease* proxy = proxyFor(envelope.from, envelope.listener);
-                if (!stopping && proxy != nullptr) {
+                bool running = true;
+#if MQTT_TLS_SOCKETS
+                // A named listener's: its own proxies, made with it. Only a
+                // named listener counts in a pool of its own.
+                MqttConnectionPool* const pool =
+                    envelope.listener != nullptr ? envelope.listener->connectionPool() : nullptr;
+                if (proxy == nullptr && pool != nullptr) {
+                    NamedTlsListener* const lender = static_cast<NamedTlsListener*>(envelope.listener);
+                    if (index < lender->proxies.size()) proxy = lender->proxies[index].get();
+                    running = lender->running();
+                }
+#endif
+                if (!stopping && proxy != nullptr && running) {
                     const std::vector<uint8_t>& bytes = *envelope.bytes;
                     adopted = broker.adopt(*envelope.transport, proxy,
                                            bytes.empty() ? nullptr : bytes.data(),
                                            bytes.size());
                 }
                 delete envelope.bytes;
+#if MQTT_TLS_SOCKETS
+                // Counted in its pool when it was accepted; it ends here.
+                if (!adopted && pool != nullptr) pool->give();
+#endif
                 if (!adopted) {
                     // Nowhere to put it (a full shard, or shutting down): it goes
                     // home and is closed there, by the only thread that may.
@@ -905,6 +978,52 @@ uint32_t ShardedBroker::connectRate() const { return _connectRate->perSecond.loa
 
 ShardedBroker::~ShardedBroker() { stop(); }
 
+// --- Named listeners ----------------------------------------------------------
+
+namespace {
+
+bool validListenerName(const std::string& name) {
+    if (name.empty() || name.size() > 32) return false;
+    for (char c : name) {
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
+    }
+    return true;
+}
+
+bool hasMaterial(const ShardedTlsConfig& tls) {
+    return !tls.certificatePem.empty() || !tls.certificateFile.empty();
+}
+
+}  // namespace
+
+// A named listener and its socket on every shard, made on the caller's thread
+// before any shard hears of it: its pool, its listeners (each sized for its
+// share, growing past it when the kernel hands it more), and the proxies a
+// shard releases the connections it lends through.
+static ShardedBroker::Named* makeNamed(const ShardedNamedListener& wanted,
+                                      const std::vector<std::unique_ptr<ShardedBroker::Shard>>& shards) {
+    ShardedBroker::Named* named = new ShardedBroker::Named();
+    named->name = wanted.name;
+    named->pool.name = named->name.c_str();
+    named->pool.limit.store(wanted.maxConnections, std::memory_order_release);
+    named->maxConnections = wanted.maxConnections;
+#if MQTT_TLS_SOCKETS
+    for (size_t i = 0; i < shards.size(); i++) {
+        named->listeners.push_back(std::unique_ptr<NamedTlsListener>(new NamedTlsListener(&named->pool, &named->running)));
+        named->listeners.back()->configure("", 0, ShardedBroker::perShard(wanted.maxConnections, shards.size()));
+    }
+    for (size_t origin = 0; origin < shards.size(); origin++) {
+        for (size_t holder = 0; holder < shards.size(); holder++) {
+            named->listeners[origin]->proxies.push_back(std::unique_ptr<RemoteRelease>(
+                new RemoteRelease(shards[holder].get(), (uint32_t)origin, named->listeners[origin].get())));
+        }
+    }
+#else
+    (void)shards;
+#endif
+    return named;
+}
+
 bool ShardedBroker::start(const ShardedBrokerConfig& config) {
     if (_running) return false;
     _connectRate->set(config.connectRate);
@@ -913,6 +1032,9 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
     if (count == 0) count = 1;
 
     _shards.clear();
+    _named.clear();
+    _namedLive.clear();
+    _listenerRoom = config.listenerRoom;
     _extension = config.extension;
     if (_extension != nullptr) {
         std::string why;
@@ -969,6 +1091,8 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
             other->wake.close();
         }
         _shards.clear();
+        _namedLive.clear();
+        _named.clear();
         return false;
     };
 #if !MQTT_TLS_SOCKETS
@@ -1069,6 +1193,43 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
         // what, or a message published elsewhere would never be sent here.
         if (_extension != nullptr) _extension->prepare(s.index, s.broker);
     }
+    // The named listeners, beside the plain and TLS ones.
+    if (!config.named.empty()) {
+        std::string why;
+        if (!checkNamed(config.named, config.plain ? port : 0, config.tls.enabled ? tlsPort : 0, why)) {
+            return abandon(why);
+        }
+#if MQTT_TLS_SOCKETS
+        for (const ShardedNamedListener& wanted : config.named) {
+            if (!hasMaterial(wanted.tls)) return abandon("listener " + wanted.name + ": TLS needs a certificate and its key");
+            std::vector<void*> contexts;
+            if (!makeTlsContexts(wanted.tls, contexts, why)) return abandon("listener " + wanted.name + ": " + why);
+            std::vector<int> sockets;
+            uint16_t bound = 0;
+            if (!openSockets(wanted.port, config.address, sockets, bound, why)) {
+                for (void* made : contexts) MqttTlsListener::dropContext(made);
+                return abandon("listener " + wanted.name + ": " + why);
+            }
+            Named* named = makeNamed(wanted, _shards);
+            _named.push_back(std::unique_ptr<Named>(named));
+            _namedLive.push_back(named);
+            named->port = bound;
+            named->tls = wanted.tls;
+            named->tls.address = config.address;
+            for (size_t i = 0; i < _shards.size(); i++) {
+                Shard& s = *_shards[i];
+                NamedTlsListener* listening = named->listeners[i].get();
+                listening->useContext(contexts[i]);
+                listening->useSocket(sockets[i], bound, perShard(wanted.maxConnections, _shards.size()));
+                if (sockets[i] >= 0) {
+                    s.broker.addListener(*listening);
+                    s.named.push_back(listening);
+                }
+            }
+        }
+#endif
+    }
+
     _address = config.address;
     _port = config.plain ? port : 0;
     _tlsPort = config.tls.enabled ? tlsPort : 0;
@@ -1115,8 +1276,15 @@ void ShardedBroker::stop() {
         for (const Shard::Change& change : shard->changes) {
             if (change.plainSocket >= 0) MQ_CLOSE(change.plainSocket);
             if (change.tlsSocket >= 0) MQ_CLOSE(change.tlsSocket);
+            for (const Shard::Change::NamedStep& step : change.named) {
+                if (step.socket >= 0) MQ_CLOSE(step.socket);
+#if MQTT_TLS_SOCKETS
+                MqttTlsListener::dropContext(step.context);
+#endif
+            }
         }
         shard->changes.clear();
+        shard->named.clear();
     }
 #if MQTT_TLS_SOCKETS
     // A context replaceTls() delivered after the last pass took one.
@@ -1126,6 +1294,13 @@ void ShardedBroker::stop() {
         shard->tlsPending = nullptr;
     }
 #endif
+    // Every shard has ended and every transport is home: the named listeners,
+    // those turned off while it ran included, can go.
+    {
+        std::lock_guard<std::mutex> guard(_namedLock);
+        _namedLive.clear();
+        _named.clear();
+    }
     _running = false;
 }
 
@@ -1211,6 +1386,69 @@ bool ShardedBroker::replaceTls(const ShardedTlsConfig& tls, std::string& error) 
     return true;
 }
 
+
+bool ShardedBroker::checkNamed(const std::vector<ShardedNamedListener>& named, uint16_t plainPort,
+                               uint16_t tlsPort, std::string& error) const {
+#if !MQTT_TLS_SOCKETS
+    if (!named.empty()) {
+        error = "named listeners are TLS, and this build has no TLS engine";
+        return false;
+    }
+#endif
+    size_t total = 0;
+    for (size_t i = 0; i < named.size(); i++) {
+        const ShardedNamedListener& one = named[i];
+        if (!validListenerName(one.name)) {
+            error = "listener name \"" + one.name + "\": 1 to 32 of a-z, 0-9 and -";
+            return false;
+        }
+        if (one.maxConnections == 0) {
+            error = "listener " + one.name + ": max connections must be at least 1";
+            return false;
+        }
+        if (one.port != 0 && (one.port == plainPort || one.port == tlsPort)) {
+            error = "listener " + one.name + ": port " + std::to_string(one.port) +
+                    " is the server's " + (one.port == plainPort ? "plain" : "TLS") + " port";
+            return false;
+        }
+        for (size_t j = 0; j < i; j++) {
+            if (named[j].name == one.name) {
+                error = "listener " + one.name + " is named twice";
+                return false;
+            }
+            if (one.port != 0 && named[j].port == one.port) {
+                error = "listeners " + named[j].name + " and " + one.name + " both ask for port " +
+                        std::to_string(one.port);
+                return false;
+            }
+        }
+        total += one.maxConnections;
+    }
+    if (total > _listenerRoom) {
+        error = "the named listeners ask for " + std::to_string(total) + " connections, and " +
+                std::to_string(_listenerRoom) +
+                " is the room kept for them at the start (max-listener-connections)";
+        return false;
+    }
+    return true;
+}
+
+std::vector<ShardedNamedListenerInfo> ShardedBroker::namedListeners() const {
+    std::vector<ShardedNamedListenerInfo> out;
+    std::lock_guard<std::mutex> guard(_namedLock);
+    for (const Named* named : _namedLive) {
+        ShardedNamedListenerInfo info;
+        info.name = named->name;
+        info.port = named->port;
+        info.tls = named->tls;
+        info.maxConnections = named->maxConnections;
+        info.connections = named->pool.live.load(std::memory_order_acquire);
+        info.full = named->pool.full.load(std::memory_order_relaxed);
+        out.push_back(info);
+    }
+    return out;
+}
+
 // --- Listeners and limits, while running -------------------------------------
 
 size_t ShardedBroker::perShard(size_t total, size_t shards) {
@@ -1274,6 +1512,23 @@ bool ShardedBroker::changeListeners(const ListenerChange& change, std::string& e
         error = "messages queued per session is 1 to 1000000";
         return false;
     }
+    // No two listeners on one port: SO_REUSEPORT would let a second socket
+    // bind it, and the kernel would share its connections between the two.
+    {
+        const uint16_t plainAfter = change.setPlain ? (change.plain ? change.port : 0) : _port.load();
+        const uint16_t tlsAfter = change.setTls ? (change.tls.enabled ? change.tls.port : 0) : _tlsPort.load();
+        if (change.setNamed) {
+            if (!checkNamed(change.named, plainAfter, tlsAfter, error)) return false;
+        } else {
+            std::lock_guard<std::mutex> guard(_namedLock);
+            for (const Named* named : _namedLive) {
+                if (named->port != 0 && (named->port == plainAfter || named->port == tlsAfter)) {
+                    error = "port " + std::to_string(named->port) + " is listener " + named->name + "'s";
+                    return false;
+                }
+            }
+        }
+    }
 
     // The TLS material, when TLS is turned on or given new material.
     const bool tlsMaterial = change.setTls && change.tls.enabled &&
@@ -1319,8 +1574,88 @@ bool ShardedBroker::changeListeners(const ListenerChange& change, std::string& e
         }
     }
 
+    // The named listeners' material and sockets, the same way: made here,
+    // where anything can still be refused with nothing changed.
+    struct NamedPlan {
+        const ShardedNamedListener* wanted = nullptr;
+        Named* existing = nullptr;
+        bool moves = false;
+        std::vector<int> sockets;
+        uint16_t bound = 0;
+        std::vector<void*> contexts;
+    };
+    std::vector<NamedPlan> plans;
+    auto unwind = [&] {
+        for (NamedPlan& plan : plans) {
+            for (int opened : plan.sockets) {
+                if (opened >= 0) MQ_CLOSE(opened);
+            }
+#if MQTT_TLS_SOCKETS
+            for (void* made : plan.contexts) MqttTlsListener::dropContext(made);
+#endif
+        }
+        for (int opened : plainSockets) {
+            if (opened >= 0) MQ_CLOSE(opened);
+        }
+        for (int opened : tlsSockets) {
+            if (opened >= 0) MQ_CLOSE(opened);
+        }
+        dropContexts();
+    };
+    if (change.setNamed) {
+        for (const ShardedNamedListener& wanted : change.named) {
+            plans.push_back(NamedPlan());
+            NamedPlan& plan = plans.back();
+            plan.wanted = &wanted;
+            {
+                std::lock_guard<std::mutex> guard(_namedLock);
+                for (Named* named : _namedLive) {
+                    if (named->name == wanted.name) plan.existing = named;
+                }
+            }
+            if (plan.existing == nullptr && !hasMaterial(wanted.tls)) {
+                error = "listener " + wanted.name + ": TLS needs a certificate and its key";
+                unwind();
+                return false;
+            }
+            if (hasMaterial(wanted.tls) && !makeTlsContexts(wanted.tls, plan.contexts, error)) {
+                error = "listener " + wanted.name + ": " + error;
+                unwind();
+                return false;
+            }
+            plan.moves = plan.existing == nullptr || wanted.port != plan.existing->port || wanted.port == 0;
+            if (plan.moves && !openSockets(wanted.port, _address, plan.sockets, plan.bound, error)) {
+                plan.sockets.clear();       // closed by openSockets
+                error = "listener " + wanted.name + ": " + error;
+                unwind();
+                return false;
+            }
+            if (!plan.moves) plan.bound = plan.existing->port;
+        }
+    }
+
     // Nothing can fail from here.
     if (!contexts.empty()) deliverTlsContexts(contexts);
+    // New named listeners are made before any shard hears of them; those not
+    // named any more stop taking in what they lent on its way to its shard.
+    std::vector<Named*> nowLive;
+    std::vector<Named*> retiring;
+    if (change.setNamed) {
+        std::lock_guard<std::mutex> guard(_namedLock);
+        for (NamedPlan& plan : plans) {
+            Named* named = plan.existing;
+            if (named == nullptr) {
+                named = makeNamed(*plan.wanted, _shards);
+                _named.push_back(std::unique_ptr<Named>(named));
+            }
+            nowLive.push_back(named);
+        }
+        for (Named* named : _namedLive) {
+            if (std::find(nowLive.begin(), nowLive.end(), named) != nowLive.end()) continue;
+            named->running.store(false, std::memory_order_release);
+            retiring.push_back(named);
+        }
+    }
     for (size_t i = 0; i < _shards.size(); i++) {
         Shard& shard = *_shards[i];
         Shard::Change c;
@@ -1339,6 +1674,26 @@ bool ShardedBroker::changeListeners(const ListenerChange& change, std::string& e
         c.queueBytes = change.setQueueBytes ? change.queueBytes : _maxQueuedBytes.load();
         const size_t total = change.setQueueBytesTotal ? change.queueBytesTotal : _maxQueuedBytesTotal.load();
         c.queueBytesTotal = total == 0 ? 0 : (total + _shards.size() - 1) / _shards.size();
+#if MQTT_TLS_SOCKETS
+        for (size_t k = 0; k < plans.size(); k++) {
+            Shard::Change::NamedStep step;
+            step.named = nowLive[k];
+            step.listener = nowLive[k]->listeners[i].get();
+            step.place = plans[k].moves;
+            step.socket = plans[k].moves ? plans[k].sockets[i] : -1;
+            step.port = plans[k].bound;
+            step.context = plans[k].contexts.empty() ? nullptr : plans[k].contexts[i];
+            step.pool = perShard(plans[k].wanted->maxConnections, _shards.size());
+            c.named.push_back(step);
+        }
+        for (Named* named : retiring) {
+            Shard::Change::NamedStep step;
+            step.named = named;
+            step.listener = named->listeners[i].get();
+            step.off = true;
+            c.named.push_back(step);
+        }
+#endif
         {
             std::lock_guard<std::mutex> guard(shard.changeLock);
             shard.changes.push_back(c);
@@ -1355,6 +1710,23 @@ bool ShardedBroker::changeListeners(const ListenerChange& change, std::string& e
         _tlsServed.enabled = change.tls.enabled;
         _tlsServed.address = address;
         _tlsServed.port = _tlsPort;
+    }
+    if (change.setNamed) {
+        std::lock_guard<std::mutex> guard(_namedLock);
+        for (size_t k = 0; k < plans.size(); k++) {
+            Named& named = *nowLive[k];
+            const ShardedNamedListener& wanted = *plans[k].wanted;
+            named.port = plans[k].bound;
+            if (hasMaterial(wanted.tls)) {
+                named.tls = wanted.tls;
+                named.tls.address = _address;
+            }
+            named.maxConnections = wanted.maxConnections;
+            // A lowered cap closes nobody: new connections are refused until
+            // enough have gone.
+            named.pool.limit.store(wanted.maxConnections, std::memory_order_release);
+        }
+        _namedLive = nowLive;
     }
     if (change.maxConnections != 0) _maxConnections = change.maxConnections;
     if (change.maxPacket != 0) _maxPacket = change.maxPacket;
@@ -1397,8 +1769,42 @@ void ShardedBroker::Shard::takeChanges() {
             if (c.tlsSocket >= 0) broker.addListener(tlsListener);
             if (c.tlsOff) broker.disconnectFrom(lenders(true), 0x98);
         }
+        for (const Change::NamedStep& step : c.named) {
+            NamedTlsListener& listening = *step.listener;
+            if (step.context != nullptr) listening.useContext(step.context);
+            if (step.pool != 0) listening.grow(step.pool);
+            if (step.place || step.off) {
+                broker.removeListener(listening);
+                named.erase(std::remove(named.begin(), named.end(), &listening), named.end());
+            }
+            if (step.place) {
+                listening.useSocket(step.socket, step.port, step.pool);
+                if (step.socket >= 0) {
+                    broker.addListener(listening);
+                    named.push_back(&listening);
+                }
+            }
+            if (step.off) {
+                listening.end();
+                broker.disconnectFrom(namedLenders(*step.named), 0x98);
+            }
+        }
 #endif
     }
+}
+
+std::vector<const MqttListener*> ShardedBroker::Shard::namedLenders(const ShardedBroker::Named& lender) const {
+    std::vector<const MqttListener*> out;
+#if MQTT_TLS_SOCKETS
+    for (size_t origin = 0; origin < lender.listeners.size(); origin++) {
+        const NamedTlsListener* listening = lender.listeners[origin].get();
+        if (origin == index) out.push_back(listening);
+        else if (index < listening->proxies.size()) out.push_back(listening->proxies[index].get());
+    }
+#else
+    (void)lender;
+#endif
+    return out;
 }
 
 std::vector<const MqttListener*> ShardedBroker::Shard::lenders(bool tls) const {
@@ -1445,6 +1851,8 @@ ShardedBrokerStatus ShardedBroker::status() const {
         t.sessions += s.sessions;
         t.queuedMessages += s.queuedMessages;
         t.queuedBytes += s.queuedBytes;
+        t.pooledConnections += s.pooledConnections;
+        t.secureConnections += s.secureConnections;
         t.retained = s.retained;     // replicated: every shard holds the same set
         out.mailboxFull += shard->mailboxFull.load(std::memory_order_relaxed);
         out.skipped += shard->skipped.load(std::memory_order_relaxed);

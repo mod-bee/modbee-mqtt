@@ -150,6 +150,8 @@ void MqttBrokerConnection::recycle() {
     parked = false;
     sentDisconnect = false;
     parkedConnect.clear();
+    pool = nullptr;
+    pooled = false;
 #endif
 }
 
@@ -184,6 +186,11 @@ void MqttBroker::begin(const MqttBrokerConfig& config) {
 #if defined(MQTT_PLATFORM_HOST)
     if (_config.connectionCapacity < _config.maxConnections) _config.connectionCapacity = _config.maxConnections;
     if (_config.connectionCapacity > _config.maxSessions) _config.connectionCapacity = _config.maxSessions;
+    if ((uint64_t)_config.listenerRoom > 0xFFFFFFFEull - _config.maxSessions) {
+        _config.listenerRoom = (size_t)(0xFFFFFFFEull - _config.maxSessions);
+    }
+    // Every session slot, the named listeners' room included.
+    const size_t sessionTable = _config.maxSessions + _config.listenerRoom;
 #endif
 
     // ADVERTISE ONLY WHAT WE CAN HOLD. A Maximum Packet Size larger than the
@@ -201,7 +208,11 @@ void MqttBroker::begin(const MqttBrokerConfig& config) {
     // structure is four small arrays, so a board configured for eight sessions
     // pays a few hundred bytes and a gateway for a thousand pays a few kB.
     size_t buckets = 16;
+#if defined(MQTT_PLATFORM_HOST)
+    while (buckets < sessionTable * 2) buckets *= 2;
+#else
     while (buckets < _config.maxSessions * 2) buckets *= 2;
+#endif
 #if defined(MQTT_PLATFORM_HOST)
     // A host routes through _routeIndex; these are the board's index, never
     // built there. The marks grow with the sessions (growSessions()).
@@ -240,7 +251,7 @@ void MqttBroker::begin(const MqttBrokerConfig& config) {
     // Room for raising the limit later without moving a slot: reserved, not
     // built (setMaxConnections).
     std::vector<MqttBrokerConnection>().swap(_connections);
-    _connections.reserve(_config.connectionCapacity + 1);
+    _connections.reserve(_config.connectionCapacity + _config.listenerRoom + 1);
     const size_t connectionsBuilt =
         _config.reserveUpFront || _config.maxConnections < kSlotBlock ? _config.maxConnections
                                                                       : (size_t)kSlotBlock;
@@ -262,14 +273,14 @@ void MqttBroker::begin(const MqttBrokerConfig& config) {
     _sessions.clear();
 #if defined(MQTT_PLATFORM_HOST)
     std::vector<MqttBrokerSession>().swap(_sessions);
-    _sessions.reserve(_config.maxSessions);
+    _sessions.reserve(sessionTable);
     _sessions.resize(_config.reserveUpFront || _config.maxSessions < kSlotBlock
                          ? _config.maxSessions : (size_t)kSlotBlock);
 #else
     _sessions.resize(_config.maxSessions);
 #endif
 #if defined(MQTT_PLATFORM_HOST)
-    _sessionIndex.configure(_config.maxSessions, _sessions.data(), &MqttBroker::identifierOf);
+    _sessionIndex.configure(sessionTable, _sessions.data(), &MqttBroker::identifierOf);
     _routeIndex.configure(buckets,
                           _config.reserveUpFront
                               ? _config.maxSessions * _config.maxSubscriptionsPerSession : 0);
@@ -288,6 +299,10 @@ void MqttBroker::begin(const MqttBrokerConfig& config) {
     for (MqttBrokerConnection& slot : _connections) slot.onHeldList = false;
     _working.clear();
     _liveConnections = 0;
+    _pooledConnections = 0;
+    _secureConnections = 0;
+    _sessionsHeld = 0;
+    _pooledSessions = 0;
     _timerCursor = 0;
     _timerSweptAt = 0;
     _wheel.reset(mq_millis());      // the sessions were just rebuilt, unarmed
@@ -308,6 +323,7 @@ void MqttBroker::prepareSession(MqttBrokerSession& session) {
     session.attachLoginCounts(&_sessionsPerLogin);
 #if defined(MQTT_PLATFORM_HOST)
     session.attachIndex(&_sessionIndex, (uint32_t)(&session - _sessions.data()));
+    session.attachHeldCounts(&_sessionsHeld, &_pooledSessions);
     session.attachRoutes(&_routeIndex);
     session.attachJournal(_journal);
     session.attachConfirm(_onConfirm, _confirmContext);
@@ -322,7 +338,8 @@ void MqttBroker::growSessions(size_t index) {
     if (index < built) return;
     size_t target = built + kSlotBlock;
     if (target < index + 1) target = index + 1;
-    if (target > _config.maxSessions) target = _config.maxSessions;
+    const size_t table = _config.maxSessions + _config.listenerRoom;
+    if (target > table) target = table;
     _sessions.resize(target);
     if (_routeMark.size() < target) _routeMark.resize(target, 0);
     for (size_t at = built; at < target; at++) prepareSession(_sessions[at]);
@@ -334,10 +351,12 @@ bool MqttBroker::growConnections() {
     const size_t built = _connections.size();      // with the refusing slot
     if (built == 0) return false;
     const size_t serving = built - 1;
-    if (serving >= _config.maxConnections || serving >= _config.connectionCapacity) return false;
+    // Every slot kept: the broker's own room and the named listeners'. Which
+    // connections may use them is counted elsewhere (freeConnection()).
+    const size_t room = _config.connectionCapacity + _config.listenerRoom;
+    if (serving >= room) return false;
     size_t target = serving + kSlotBlock;
-    if (target > _config.maxConnections) target = _config.maxConnections;
-    if (target > _config.connectionCapacity) target = _config.connectionCapacity;
+    if (target > room) target = room;
     _connections.resize(target + 1);
     for (size_t index = target; index > built; index--) _freeConnections.push_back((uint32_t)(index - 1));
     // The old refusing slot serves now - once it is not refusing somebody.
@@ -380,6 +399,7 @@ void MqttBroker::end() {
         if (!connection.inUse()) continue;
 #if defined(MQTT_PLATFORM_HOST)
         unwatch(connection);     // before the descriptor closes, always
+        uncount(connection, true);
         releaseConnectionSlot(connection);
 #endif
         if (connection.origin) connection.origin->release(connection.transport);
@@ -397,10 +417,16 @@ void MqttBroker::end() {
     for (MqttBrokerSession& session : _sessions) session.release();
     _listeners.clear();
 #if defined(MQTT_PLATFORM_HOST)
+    _listenerOut.clear();
+    _listenerBlocked.clear();
+#endif
+#if defined(MQTT_PLATFORM_HOST)
     _work.clear();
     _held.clear();
     for (MqttBrokerConnection& slot : _connections) slot.onHeldList = false;
     _liveConnections = 0;
+    _pooledConnections = 0;
+    _secureConnections = 0;
 #endif
 }
 
@@ -415,10 +441,9 @@ bool MqttBroker::addListener(MqttListener& listener) {
     }
     _listeners.push_back(&listener);
 #if defined(MQTT_PLATFORM_HOST)
-    // Not while full: pauseListeners(false) adds every listener back.
-    if (_eventDriven && _readiness != nullptr && !_listenersPaused) {
-        _readiness->add(listener.waitHandle(), kListenerToken, false);
-    }
+    _listenerOut.push_back(1);        // not in the set yet
+    _listenerBlocked.push_back(0);
+    placeListener(_listeners.size() - 1);
 #endif
     return true;
 }
@@ -459,10 +484,12 @@ void MqttBroker::clientEvent(MqttBrokerClientEventKind kind, const MqttBrokerSes
     if (kind == MqttBrokerClientEventKind::Connected && session.connected &&
         session.connectionSlot < _connections.size() && _connections[session.connectionSlot].transport != nullptr) {
         event.address = mq_topicSpan(_connections[session.connectionSlot].transport->peerName());
+        event.listener = listenerNameOf(_connections[session.connectionSlot]);
     }
     if (connection != nullptr) {
         if (connection->transport != nullptr) event.address = mq_topicSpan(connection->transport->peerName());
         event.byClient = connection->sentDisconnect;
+        event.listener = listenerNameOf(*connection);
     }
 #else
     (void)connection;
@@ -481,6 +508,7 @@ void MqttBroker::refusalEvent(MqttBrokerClientEventKind kind, const MqttSpan& cl
     event.userName = userName;
     event.filter = filter;
     event.reasonCode = reasonCode;
+    if (connection != nullptr) event.listener = listenerNameOf(*connection);
     if (connection != nullptr && connection->transport != nullptr) {
         event.address = mq_topicSpan(connection->transport->peerName());
         if (kind == MqttBrokerClientEventKind::HandshakeFailed) {
@@ -505,9 +533,8 @@ void MqttBroker::useReadiness(MqttPollSet& set) {
 
     // Persistent membership: everything is registered once, here or as it
     // arrives, and removed as it leaves.
-    for (MqttListener* listener : _listeners) {
-        if (listener != nullptr) set.add(listener->waitHandle(), kListenerToken, false);
-    }
+    _listenerOut.assign(_listeners.size(), 1);
+    for (size_t index = 0; index < _listeners.size(); index++) placeListener(index);
     for (MqttBrokerConnection& connection : _connections) {
         if (!connection.inUse()) continue;
         watch(connection);
@@ -800,7 +827,9 @@ void MqttBroker::pollEvents(mq_time_t now) {
         _status.sessions = live;
         _retained.sweep(now, &_status.retained);
     }
-    _status.connections = _liveConnections;
+    _status.connections = _liveConnections + _pooledConnections;
+    _status.pooledConnections = _pooledConnections;
+    _status.secureConnections = _secureConnections;
     _status.queuedMessages = _queuedMessages;
     _status.queuedBytes = _queuedBytes;
 }
@@ -1043,7 +1072,7 @@ void MqttBroker::handOff(MqttBrokerConnection& connection, int target) {
     // slot is free here from this moment. The transport is NOT ended - it is
     // the receiver's now, and so is the job of handing it back to `origin`.
     unwatch(connection);
-    if (_liveConnections > 0) _liveConnections--;
+    uncount(connection, false);       // its pool's count goes with it
     releaseConnectionSlot(connection);
     connection.recycle();
     _status.handedOff++;
@@ -1218,6 +1247,8 @@ bool MqttBroker::restoreSession(const MqttBrokerSessionImage& image) {
     if (image.clientId.empty() || image.expiryInterval == 0) return false;
     const MqttSpan clientId = asSpan(image.clientId);
     if (sessionFor(clientId) != nullptr) return false;
+    // Within the broker's own room: the named listeners' is kept for them.
+    if (_sessionsHeld - _pooledSessions >= _config.maxSessions) return false;
     MqttBrokerSession* session = freeSession();
     if (session == nullptr) return false;
 
@@ -1290,7 +1321,10 @@ void MqttBroker::restoreWill(const MqttBrokerSessionImage& image) {
 bool MqttBroker::adopt(MqttTransport& transport, MqttListener* origin,
                        const uint8_t* bytes, size_t length) {
     if (_connections.empty()) return false;
-    MqttBrokerConnection* slot = freeConnection();
+    // Through a listener with its own pool: counted there already, by the
+    // broker that accepted it, and served from the slots kept for such.
+    MqttConnectionPool* const pool = origin != nullptr ? origin->connectionPool() : nullptr;
+    MqttBrokerConnection* slot = pool != nullptr ? freeConnection(true) : freeConnection();
     if (slot == nullptr) return false;
 
     slot->recycle();
@@ -1315,7 +1349,14 @@ bool MqttBroker::adopt(MqttTransport& transport, MqttListener* origin,
         releaseConnectionSlot(*slot);
         return false;
     }
-    _liveConnections++;
+    if (pool != nullptr) {
+        slot->pool = pool;
+        slot->pooled = true;
+        if (!slot->refuseOnly) _pooledConnections++;
+    } else {
+        _liveConnections++;
+        if (origin != nullptr && origin->isSecure()) _secureConnections++;
+    }
     _status.adopted++;
     if (_eventDriven) {
         watch(*slot);
@@ -1445,7 +1486,7 @@ void MqttBroker::poll() {
     _status.connections = liveConnections;
 }
 
-MqttBrokerConnection* MqttBroker::freeConnection() {
+MqttBrokerConnection* MqttBroker::freeConnection(bool pooled) {
     // The serving slots first. _connections holds maxConnections + 1; the last
     // is the reserve and is never handed out for ordinary service.
     const size_t serving = _connections.size() > 0 ? _connections.size() - 1 : 0;
@@ -1456,7 +1497,12 @@ MqttBrokerConnection* MqttBroker::freeConnection() {
     // most polls find nobody waiting, and the slot must stay free for them.
     // Slots past the limit are room kept for raising it (setMaxConnections):
     // the limit is a count, not a range of slots.
-    while (_liveConnections < _config.maxConnections && !_freeConnections.empty()) {
+    // A listener's own pool is not limited by maxConnections, only by the
+    // slots kept for such listeners (listenerRoom) - and the broker's own
+    // connections never take those.
+    const bool allowed = pooled ? _pooledConnections < _config.listenerRoom
+                                : _liveConnections < _config.maxConnections;
+    while (allowed && !_freeConnections.empty()) {
         const uint32_t index = _freeConnections.back();
         if (index < serving && !_connections[index].inUse()) {
             _connections[index].refuseOnly = false;
@@ -1465,8 +1511,9 @@ MqttBrokerConnection* MqttBroker::freeConnection() {
         _freeConnections.pop_back();     // stale - never expected, and harmless
     }
     // Every slot built is taken, and the limit allows more: the next block.
-    if (_liveConnections < _config.maxConnections && growConnections()) return freeConnection();
+    if (allowed && growConnections()) return freeConnection(pooled);
 #else
+    (void)pooled;
     for (size_t index = 0; index < serving; index++) {
         if (!_connections[index].inUse()) {
             _connections[index].refuseOnly = false;
@@ -1493,14 +1540,64 @@ void MqttBroker::releaseConnectionSlot(MqttBrokerConnection& connection) {
 }
 
 void MqttBroker::pauseListeners(bool pause) {
-    if (pause == _listenersPaused || !_eventDriven || _readiness == nullptr) return;
-    if (!pause && _acceptHeld) return;      // a slot came free, but the accept limit still holds
-    for (MqttListener* listener : _listeners) {
-        if (listener == nullptr || listener->waitHandle() < 0) continue;
-        if (pause) _readiness->remove(listener->waitHandle());
-        else _readiness->add(listener->waitHandle(), kListenerToken, false);
+    if (!_eventDriven || _readiness == nullptr) return;
+    if (!pause && _acceptHeld) pause = true;     // a slot came free, but the accept limit still holds
+    if (pause == _listenersPaused) {
+        // The broker's own listeners are where they should be; one with its
+        // own pool follows the accept limit, which may just have changed.
+        for (size_t index = 0; index < _listeners.size(); index++) {
+            if (_listeners[index] != nullptr && _listeners[index]->connectionPool() != nullptr) placeListener(index);
+        }
+        return;
     }
     _listenersPaused = pause;
+    for (size_t index = 0; index < _listeners.size(); index++) placeListener(index);
+}
+
+// In the readiness set or out of it, as it should be now. The broker's own
+// listeners are out while no slot is free or the accept limit holds; one with
+// its own pool is not held back by the broker being full - only by the accept
+// limit, or by its own pool and the refusing slot being taken.
+void MqttBroker::placeListener(size_t index) {
+    if (!_eventDriven || _readiness == nullptr || index >= _listeners.size()) return;
+    MqttListener* const listener = _listeners[index];
+    if (listener == nullptr || listener->waitHandle() < 0) return;
+    if (_listenerOut.size() < _listeners.size()) _listenerOut.resize(_listeners.size(), 1);
+    if (_listenerBlocked.size() < _listeners.size()) _listenerBlocked.resize(_listeners.size(), 0);
+    const bool out = listener->connectionPool() != nullptr ? (_acceptHeld || _listenerBlocked[index] != 0)
+                                                           : _listenersPaused;
+    if (out == (_listenerOut[index] != 0)) return;
+    if (out) _readiness->remove(listener->waitHandle());
+    else _readiness->add(listener->waitHandle(), kListenerToken, false);
+    _listenerOut[index] = out ? 1 : 0;
+}
+
+void MqttBroker::uncount(MqttBrokerConnection& connection, bool closed) {
+    if (connection.pool != nullptr) {
+        if (connection.pooled) {
+            if (!connection.refuseOnly && _pooledConnections > 0) _pooledConnections--;
+            if (closed) connection.pool->give();
+        }
+    } else {
+        if (_liveConnections > 0) _liveConnections--;
+        if (connection.origin != nullptr && connection.origin->isSecure() && _secureConnections > 0) {
+            _secureConnections--;
+        }
+    }
+    connection.pool = nullptr;
+    connection.pooled = false;
+}
+
+const char* MqttBroker::listenerNameOf(const MqttBrokerConnection& connection) const {
+    return connection.pool != nullptr && connection.pool->name != nullptr ? connection.pool->name : "";
+}
+
+MqttBrokerConnection* MqttBroker::refusingSlot() {
+    if (_connections.empty()) return nullptr;
+    MqttBrokerConnection& reserve = _connections[_connections.size() - 1];
+    if (reserve.inUse()) return nullptr;
+    reserve.refuseOnly = true;
+    return &reserve;
 }
 #endif
 
@@ -1512,8 +1609,18 @@ void MqttBroker::acceptNew() {
         pauseListeners(false);
     }
 #endif
-    for (MqttListener* listener : _listeners) {
+    for (size_t listenerIndex = 0; listenerIndex < _listeners.size(); listenerIndex++) {
+        MqttListener* const listener = _listeners[listenerIndex];
         if (listener == nullptr || !listener->isListening()) continue;
+#if defined(MQTT_PLATFORM_HOST)
+        // A listener with its own pool: looked at again every poll, since its
+        // pool is shared with other brokers and frees without telling this one.
+        MqttConnectionPool* const pool = listener->connectionPool();
+        if (pool != nullptr && listenerIndex < _listenerBlocked.size() && _listenerBlocked[listenerIndex]) {
+            _listenerBlocked[listenerIndex] = 0;
+            placeListener(listenerIndex);
+        }
+#endif
 
         // A BOUNDED BATCH per listener per poll - not one, and not a drain.
         //
@@ -1538,14 +1645,35 @@ void MqttBroker::acceptNew() {
         // linear instead of quadratic. A plant panel with a dozen devices
         // never reaches the bound and behaves exactly as before.
         for (size_t accepted = 0; accepted < kAcceptsPerPoll; accepted++) {
+#if defined(MQTT_PLATFORM_HOST)
+            MqttBrokerConnection* slot = nullptr;
+            if (pool != nullptr) {
+                // Its own count, never the broker's: a slot kept for such
+                // listeners while its pool has room, else only the refusing
+                // slot - to say it is full - and, while that is taken, the
+                // backlog, without waking the loop.
+                slot = pool->hasRoom() ? freeConnection(true) : refusingSlot();
+                if (slot == nullptr) {
+                    if (listenerIndex < _listenerBlocked.size()) _listenerBlocked[listenerIndex] = 1;
+                    placeListener(listenerIndex);
+                    break;
+                }
+            } else {
+                slot = freeConnection();
+            }
+#else
             MqttBrokerConnection* slot = freeConnection();
+#endif
             if (slot == nullptr) {
 #if defined(MQTT_PLATFORM_HOST)
                 // Full, the reserve too: those waiting stay in the backlog,
-                // and the shard sleeps until a slot comes free.
+                // and the shard sleeps until a slot comes free. A listener
+                // with its own pool is not held up by it.
                 pauseListeners(true);
-#endif
+                break;
+#else
                 return;
+#endif
             }
 
 #if defined(MQTT_PLATFORM_HOST)
@@ -1575,6 +1703,19 @@ void MqttBroker::acceptNew() {
             }
 #endif
             slot->origin = listener;
+#if defined(MQTT_PLATFORM_HOST)
+            if (pool != nullptr) {
+                slot->pool = pool;
+                if (!slot->refuseOnly && pool->take()) {
+                    slot->pooled = true;
+                    _pooledConnections++;
+                } else {
+                    // Full: taken only to be told so (see refuseOnly).
+                    slot->refuseOnly = true;
+                    pool->full.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+#endif
             slot->openedAt = mq_millis();
             slot->lastPacketAt = slot->openedAt;
             // Full size now, or small and grown on demand - see
@@ -1588,7 +1729,10 @@ void MqttBroker::acceptNew() {
 #endif
             _status.accepted++;
 #if defined(MQTT_PLATFORM_HOST)
-            _liveConnections++;
+            if (pool == nullptr) {
+                _liveConnections++;
+                if (listener->isSecure()) _secureConnections++;
+            }
             if (_eventDriven) {
                 watch(*slot);
                 slot->readable = true;     // its CONNECT may already be here
@@ -1767,8 +1911,11 @@ void MqttBroker::serviceConnection(MqttBrokerConnection& connection) {
         // session lives on, so every byte read so far - the CONNECT and
         // anything pipelined behind it - is kept, in case the connection has
         // to move to that broker along with them.
+        // Not one taken only to be told its listener is full: that is
+        // answered here, where its pool was found full.
         const bool placing = _onPlace != nullptr && !connection.connectSeen &&
-                             header.type == MQ_PKT_CONNECT;
+                             header.type == MQ_PKT_CONNECT &&
+                             !(connection.pool != nullptr && connection.refuseOnly);
         if (placing) {
             _handOffBytes.assign(connection.link.rawPacket(),
                                  connection.link.rawPacket() + connection.link.buffered());
@@ -2021,7 +2168,7 @@ void MqttBroker::finishClosing(MqttBrokerConnection& connection, mq_time_t now) 
     // BEFORE the descriptor is closed. A closed descriptor left in the
     // interest list is the stale registration MqttPollSet.h warns about.
     unwatch(connection);
-    if (_liveConnections > 0) _liveConnections--;
+    uncount(connection, true);
     releaseConnectionSlot(connection);
 #endif
     if (connection.origin) connection.origin->release(connection.transport);
@@ -2202,7 +2349,7 @@ MqttBrokerSession* MqttBroker::freeSession() {
 #if defined(MQTT_PLATFORM_HOST)
     if (_sessionIndex.configured()) {
         const uint32_t index = _sessionIndex.takeFree();
-        if (index == MqttSessionIndex::kNone || index >= _config.maxSessions) return nullptr;
+        if (index == MqttSessionIndex::kNone || index >= _config.maxSessions + _config.listenerRoom) return nullptr;
         growSessions(index);
         return &_sessions[index];
     }
@@ -2385,6 +2532,10 @@ bool MqttBroker::authorise(MqttBrokerConnection& connection, MqttBrokerAction ac
     request.certificateFingerprint =
         connection.transport ? connection.transport->peerCertificateFingerprint() : "";
     if (request.certificateFingerprint == nullptr) request.certificateFingerprint = "";
+#if defined(MQTT_PLATFORM_HOST)
+    request.listenerName = listenerNameOf(connection);
+    request.secure = connection.origin != nullptr && connection.origin->isSecure();
+#endif
     request.login = action == MqttBrokerAction::Connect ? login : nullptr;
     request.replaceSession = action == MqttBrokerAction::Connect ? replaceSession : nullptr;
     request.sessionLimit = action == MqttBrokerAction::Connect ? sessionLimit : nullptr;
@@ -2536,8 +2687,12 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
                     false, nullptr);
         _status.refused++;
 #if defined(MQTT_PLATFORM_HOST)
+        // A listener with its own pool says which listener was full.
+        std::string full;
+        if (connection.pool != nullptr) full = std::string("listener ") + listenerNameOf(connection) + " is full";
         refusalEvent(MqttBrokerClientEventKind::ConnectRefused, request.clientId,
-                     request.hasUserName ? request.userName : MqttSpan(), MqttSpan(), MQ_REASON_SERVER_BUSY, &connection);
+                     request.hasUserName ? request.userName : MqttSpan(), MqttSpan(), MQ_REASON_SERVER_BUSY, &connection,
+                     full.empty() ? MqttSpan() : mq_topicSpan(full.c_str()));
 #endif
         closeConnection(connection,
                         (uint8_t)(isBusyV5 ? MQ_REASON_SERVER_BUSY
@@ -2940,7 +3095,17 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
     }
 
     if (session == nullptr) {
+#if defined(MQTT_PLATFORM_HOST)
+        // Each side its own room: the broker's connections hold at most
+        // maxSessions; a listener's own pool, at most listenerRoom - so
+        // neither can fill the other's.
+        const bool roomLeft = connection.pool != nullptr
+                                  ? _pooledSessions < _config.listenerRoom
+                                  : _sessionsHeld - _pooledSessions < _config.maxSessions;
+        session = roomLeft ? freeSession() : nullptr;
+#else
         session = freeSession();
+#endif
         if (session == nullptr) {
             sendConnAck(connection,
                         isV5 ? MQ_REASON_SERVER_BUSY : MQ_RETURN_SERVER_UNAVAILABLE,
@@ -2957,6 +3122,9 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
         session->version = connection.version;
 #if defined(MQTT_PLATFORM_HOST)
         session->traffic = carried;
+        // Counted in the named listeners' room, not maxSessions (after adopt(),
+        // which starts every identity uncounted).
+        if (connection.pool != nullptr) session->setPooled(true);
 #endif
     } else {
         // [V5:MQTT-3.2.2-2] "If the Server accepts a connection with Clean
@@ -4719,10 +4887,12 @@ void MqttBroker::setMaximumPacketSize(uint32_t bytes) {
 void MqttBroker::removeListener(MqttListener& listener) {
     for (size_t i = 0; i < _listeners.size(); i++) {
         if (_listeners[i] != &listener) continue;
-        if (_eventDriven && _readiness != nullptr && !_listenersPaused && listener.waitHandle() >= 0) {
+        if (_readiness != nullptr && i < _listenerOut.size() && !_listenerOut[i] && listener.waitHandle() >= 0) {
             _readiness->remove(listener.waitHandle());
         }
         _listeners.erase(_listeners.begin() + (std::ptrdiff_t)i);
+        if (i < _listenerOut.size()) _listenerOut.erase(_listenerOut.begin() + (std::ptrdiff_t)i);
+        if (i < _listenerBlocked.size()) _listenerBlocked.erase(_listenerBlocked.begin() + (std::ptrdiff_t)i);
         return;
     }
 }

@@ -77,7 +77,7 @@ Each entry has a **time**, a **kind**, the **client id**, the **login**, the
 | 135 Not authorized | `the login is disabled`, `the login is waiting for an admin to approve it`, `its key "..." is turned off (devices 0)`, `its Will is on a topic its login may not publish to` (detail: the Will's topic) |
 | 151 Quota exceeded | `its key "..." has its N device(s) at once online`; `the login holds all the sessions it may` (max-sessions-per-login) |
 | 133 Client Identifier not valid | `the client id is held - a session of another login has it` (detail: which login) - a board signing up again while one is connected as it, say |
-| 137 Server busy | `the server is at its connections or sessions` (max-connections, max-sessions) |
+| 137 Server busy | `the server is at its connections or sessions` (max-connections, max-sessions); through a [named listener](kafka.md#named-listeners): `listener ... is at its connections (its max), or the named listeners' room is full (max-listener-connections)`, detail `listener ... is full` |
 
 A login the application decides (`--authority`) is the application's to
 explain; the log keeps the connections and what the broker itself refused.

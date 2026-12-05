@@ -70,6 +70,7 @@ AppClientEvent eventOf(const std::string& topic, const std::string& payload) {
     if (event.filter.empty()) event.filter = value.str("topic");
     event.address = value.str("address");
     event.detail = value.str("detail");
+    event.listener = value.str("listener");
     event.timeMs = value.integer("time");
     event.resumed = value.flag("resumed");
     event.reasonCode = (uint32_t)value.integer("reason");

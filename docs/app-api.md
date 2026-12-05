@@ -23,7 +23,7 @@ started with flags alone (`serve --api unix:<path> --api-token-file <file> --aut
 
 `Hello`'s `features` lists what a server serves (`authority`, `messages`, `connections`, `admin`), and what
 it added since (`connections.subscriptions`: subscription options on a connection; `admin.listeners`:
-`PutListeners`; `events.handshake`; `sparkplug.codec`; `sparkplug.host`; `sparkplug.edge`; `sparkplug.structures` - the edge node's templates, arrays and DataSets; `sparkplug.aware`; `kafka`: the `Kafka` service; `connections.kafka`: a connection over Kafka; `admin.backup`: `Backup`; `events.live`: `GetEvents` and `PutEvents`; `admin.log`: `ListLog`; the edge node's
+`PutListeners`; `admin.listeners.extra`: named listeners, `PutListeners` `extra`; `events.handshake`; `sparkplug.codec`; `sparkplug.host`; `sparkplug.edge`; `sparkplug.structures` - the edge node's templates, arrays and DataSets; `sparkplug.aware`; `kafka`: the `Kafka` service; `connections.kafka`: a connection over Kafka; `admin.backup`: `Backup`; `events.live`: `GetEvents` and `PutEvents`; `admin.log`: `ListLog`; the edge node's
 `sparkplug.edge.quality` - a Quality with each value, `sparkplug.edge.properties` - properties in its births,
 `sparkplug.edge.devices` - `PutDevice`, `DeleteDevice` and `PutEdgeNode` changed in the session,
 `sparkplug.edge.history-limits` - `history_max_bytes` and `history_max_age_ms`, `sparkplug.edge.history-rate`,
@@ -169,7 +169,8 @@ it, a clock you can trust - and the MQTT 5 properties it was published with.
 - **`$` topics** come only when a filter names them (`$modbee/provision/+/request`).
 - **`events: true`** adds client events - connected, disconnected, subscribed,
   unsubscribed, a publish, subscribe or CONNECT refused, a TLS handshake that
-  failed (`ClientEvent.address`, `detail`) - dealt like the messages: to the instance that gets that
+  failed (`ClientEvent.address`, `detail`; `listener`: the [named
+  listener](#named-listeners) it came through) - dealt like the messages: to the instance that gets that
   client's messages, in order with them, acknowledged by `id`. The server
   needs `events: enabled`, `serve --events` or `Admin.PutEvents`
   ([events.md](events.md)).
@@ -314,12 +315,54 @@ running server, without restarting it:
 | `Kick` | Closes a client's connection, or every connection of a login, with DISCONNECT `0x98` (administrative action); its Will is published. `discard_session` ends the session too |
 | `ListRetained` `DeleteRetained` | Retained messages under a filter, with payloads if asked; deleting is the same as a device publishing an empty retained message to each |
 | `GetListeners` `PutTls` | The listeners, and the TLS certificate they serve - replaced live: new handshakes use it, open connections keep theirs |
-| `PutListeners` | Changed live, all or nothing: the plain and TLS ports (`0` turns one off, the last one too: the server then takes no connection until one is opened again, as `serve --no-plain --api ...` starts it; turning TLS on brings its certificate in `tls`), `max_connections` and `max_packet`. A listener that moves keeps its connections - they have their sockets already; one turned off closes its own with DISCONNECT `0x98`. `max_connections` goes as far as `max_connections_ceiling`, the room kept for sessions at the start (`--max-sessions`); lowered, it closes nobody and refuses new connections (`0x89`) until enough have gone. A connection already up keeps the packet size its CONNACK told it. A taken port is `FAILED_PRECONDITION`, with nothing changed. The queue caps too: `queue` (messages a session holds), `queue_bytes` (its bytes) and `queue_bytes_total` (every session's together, the whole server's; `0`: no cap) - a queue already over a lowered cap keeps what it holds and refuses new messages, counted as dropped, until it drains below it. And `connect_rate`: new connections taken a second, the whole server's (`serve --max-connect-rate`, 1000 by default; `0`: no limit) - past it the rest wait in the kernel's backlog, so a reconnect storm sees a slower connect, not a refusal it would back off from. Like `PutTls` it is not kept: the next start uses what the server is started with |
+| `PutListeners` | Changed live, all or nothing: the plain and TLS ports (`0` turns one off, the last one too: the server then takes no connection until one is opened again, as `serve --no-plain --api ...` starts it; turning TLS on brings its certificate in `tls`), `max_connections` and `max_packet`. A listener that moves keeps its connections - they have their sockets already; one turned off closes its own with DISCONNECT `0x98`. `max_connections` goes as far as `max_connections_ceiling`, the room kept for sessions at the start (`--max-sessions`); lowered, it closes nobody and refuses new connections (`0x89`) until enough have gone. A connection already up keeps the packet size its CONNACK told it. A taken port is `FAILED_PRECONDITION`, with nothing changed. The queue caps too: `queue` (messages a session holds), `queue_bytes` (its bytes) and `queue_bytes_total` (every session's together, the whole server's; `0`: no cap) - a queue already over a lowered cap keeps what it holds and refuses new messages, counted as dropped, until it drains below it. And `connect_rate`: new connections taken a second, the whole server's (`serve --max-connect-rate`, 1000 by default; `0`: no limit) - past it the rest wait in the kernel's backlog, so a reconnect storm sees a slower connect, not a refusal it would back off from. Like `PutTls` it is not kept: the next start uses what the server is started with. **`extra`**: the named listeners ([below](#named-listeners)) |
 | `Stats` | The server's counters: connections, sessions, messages in and out, what is queued right now (`queued_messages`, `queued_bytes`), logins asked of your application and answered from its cache |
 | `Backup` | A copy of the login database, made now in its backups folder - what `modbee-mqtt backup` does over MQTT - and its file named; with `contents: true`, its bytes too, for an application on another machine. A restore is `modbee-mqtt restore`, with the server stopped: a running server cannot have its database replaced under it |
 | `GetEvents` `PutEvents` | [Client events](events.md) on or off, live. Not kept: a lasting change is `serve --events` or `SetSettings` `events.enabled` |
 | `ListLog` | The [diagnostics log](diagnostics.md): every connection and how it ended, every refused login with its reason in words, sign-ups and their answers, changes made by admins, the server's warnings - kept on disk for a week, with client events on or off. Newest first, a page at a time (`page_size` 100, at most 1000; `next_page_token`); filtered by `client_id`, `login`, `kinds`, `since_ms`, `until_ms`. `after_id` instead returns the entries after that one, oldest first - to follow it (`0`: from the oldest). Each `LogEntry`: `id`, `time_ms`, `kind`, `client_id`, `login`, `address`, `reason_code` (where there is one), `reason`, `detail`; `dropped` counts what the server could not keep up with. A login refused is kept whether the logins are in the database or the file; one your application decides (`--authority`) is the application's. A server without a log: `FAILED_PRECONDITION` |
 | `GetSettings` `CheckSettings` `SetSettings` `ApplySettings` `ResetSettings` | The settings kept in the login database - what `modbee-mqtt config` does over MQTT ([settings.md](settings.md)): single settings by their path (`set`, `remove`), or a whole `modbee.yaml` (`document`), validated as the file is and applied at the next start, or at once with `restart`; the TLS material is applied live. A change that would not load is `INVALID_ARGUMENT`, naming the setting; `CheckSettings` answers with the problems instead. Without a login database, `FAILED_PRECONDITION` |
+
+### Named listeners
+
+`PutListeners` `extra` sets the server's **named listeners**: TLS on a port of
+their own, each with its own client CA and its own cap - a port for edge
+gateways beside the devices' 1883 and 8883, say. The whole set at once: one
+named as now keeps its connections (a port that moves too, and material given
+applies to new handshakes); one left out is turned off and its connections
+closed (`0x98`); an empty `extra` turns them all off; no `extra` leaves them
+as they are.
+
+```json
+{"extra": {"listeners": [{"name": "gateway", "port": 8885, "max_connections": 1000,
+  "client_certificate_required": true,
+  "tls": {"certificate_pem": "...", "key_pem": "...", "client_ca_pem": "...gateways' CA..."}}]}}
+```
+
+| `ExtraListener` field | |
+| --- | --- |
+| `name` | 1 to 32 of a-z, 0-9 and -; unique. Sent as `ConnectQuestion.listener_name`, and in `ClientEvent.listener` |
+| `port` | Not the plain or TLS port, nor another's; `0`: one the system picks |
+| `tls` | Its certificate, key and `client_ca_pem` - the CAs trusted for client certificates on this listener only, apart from the TLS listener's. None given, one running now keeps what it serves; a new one needs them. `client_certificate_optional` is not read |
+| `client_certificate_required` | A client without a certificate from `client_ca_pem` fails its handshake. False, with a CA: one is asked for and checked when offered |
+| `max_connections` | At least 1; the whole server's, through this listener |
+
+Its connections count against its `max_connections` and **never** against the
+server's `max_connections`, and the sessions its clients make never against
+`--max-sessions`: a flood that fills the server's listeners cannot lock its
+clients out, and its clients cannot fill theirs. Full, the next client is told
+`0x89` Server busy (3.1.1: `3`), and the `CONNECT_REFUSED` event says
+`listener`. Every named listener's `max_connections` together fits in
+`Listeners.listener_connections_ceiling` - room kept at the start
+(`serve --max-listener-connections`, 10000 by default); past it is
+`FAILED_PRECONDITION`, as is a port in use. A name, a port that clashes or a
+`max_connections` of 0 is `INVALID_ARGUMENT`. All or nothing, with the rest of
+the change.
+
+`Listeners` lists each as a `ListenerInfo` of kind `LISTENER_TLS` with its
+`name`, `max_connections` and `client_certificate_required`; every listener
+says how many are `connections` through it now. `serve --listener` and
+`broker: listeners:` start the server with them ([cli.md](cli.md#serving));
+like the rest of `PutListeners`, a change is not kept.
 
 ### REST
 
@@ -402,8 +445,12 @@ Your application opens `Authority.Serve` - a stream - and sends `open`. From
 then on, when a device connects with a login the server has no answer for, it
 sends your application a `ConnectQuestion`: the client id, the user name and
 password, where it came from, the MQTT version, and the client certificate
-when the TLS handshake verified one. Your application sends back a `Decision`
-with the question's `id`.
+when the TLS handshake verified one - and the listener: `listener`
+(`LISTENER_PLAIN` or `LISTENER_TLS`) and `listener_name`, the [named
+listener](#named-listeners) it came through (`""` for the plain and TLS
+listeners), so a certificate can be admitted on one listener only. Your
+application sends back a `Decision` with the question's `id`. What is kept is
+kept per listener too: an answer given on one is not reused on another.
 
 **Only CONNECT is asked, and only once per login.** The answer says how long
 it holds (`ttl_seconds`); until then the same client id, login and password

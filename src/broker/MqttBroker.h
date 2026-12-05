@@ -118,6 +118,14 @@ struct MqttBrokerRequest {
     const char* certificateName = "";
     const char* certificateFingerprint = "";
 
+#if defined(MQTT_PLATFORM_HOST)
+    // Connect only: the listener it came through - its name, for one with its
+    // own pool (MqttConnectionPool::name), "" for the broker's own - and
+    // whether that listener is TLS.
+    const char* listenerName = "";
+    bool secure = false;
+#endif
+
     // Connect only, and only for a hook that authenticated the client by
     // something OTHER than the user name it sent - a certificate. The hook
     // writes the login it accepted here, and the session carries that name
@@ -226,6 +234,8 @@ struct MqttBrokerClientEvent {
                                        // it was about (the login holding the client id, the Will's topic)
     bool byClient = false;             // Disconnected: the client sent DISCONNECT (else the connection just closed,
                                        // or the server closed it with reasonCode)
+    const char* listener = "";         // the named listener it came through (MqttConnectionPool::name); "" for the
+                                       // broker's own
 #endif
 };
 
@@ -408,6 +418,10 @@ struct MqttBrokerStatus {
 #if defined(MQTT_PLATFORM_HOST)
     size_t queuedMessages = 0;    // held for sessions now, every session together
     size_t queuedBytes = 0;
+    // Of `connections`: those counted in a listener's own pool (a server's
+    // named listeners), and of the rest, those through a TLS listener.
+    size_t pooledConnections = 0;
+    size_t secureConnections = 0;
 #endif
 };
 
@@ -541,6 +555,13 @@ struct MqttBrokerConnection {
     // It sent DISCONNECT: what its Disconnected event says, apart from a
     // connection that only closed.
     bool sentDisconnect = false;
+
+    // A listener with its own cap (MqttListener::connectionPool()): the pool
+    // this connection came through, so it is counted there and NOT against
+    // maxConnections. `pooled` says the pool counted it; false with a pool is
+    // a connection taken only to be told the listener is full.
+    MqttConnectionPool* pool = nullptr;
+    bool pooled = false;
 #endif
 
     bool inUse() const { return transport != nullptr; }
@@ -882,7 +903,9 @@ private:
     bool _eventDriven = false;
     std::vector<uint32_t> _work;       // slots to service on the next pass
     std::vector<uint32_t> _working;    // the pass in progress
-    size_t _liveConnections = 0;
+    size_t _liveConnections = 0;       // counted against maxConnections: not those of a listener's own pool
+    size_t _sessionsHeld = 0;          // sessions in use
+    size_t _pooledSessions = 0;        // ...of them, made through a listener's own pool (listenerRoom)
     size_t _timerCursor = 0;           // where the deadline sweep resumes
     size_t _workRotation = 0;          // where the next pass starts, for fairness
 
@@ -934,6 +957,23 @@ private:
     // wake for it at once on every pass with nothing it could do.
     bool _listenersPaused = false;
     void pauseListeners(bool pause);
+    // Per _listeners entry: its socket is out of the readiness set; and, for
+    // one with its own pool, it can take nobody now (full, and the refusing
+    // slot busy) - so it waits in the backlog without waking the loop.
+    std::vector<uint8_t> _listenerOut;
+    std::vector<uint8_t> _listenerBlocked;
+    void placeListener(size_t index);
+    // Takes a connection off the books it was counted in: the pool it came
+    // through (given back when `closed`; a hand-off carries the count with
+    // it), or maxConnections.
+    void uncount(MqttBrokerConnection& connection, bool closed);
+    size_t _pooledConnections = 0;     // slots held by connections counted in a listener's own pool
+    size_t _secureConnections = 0;     // of the broker's own (not pooled), those through a TLS listener
+    // The listener's name a connection came through ("" for the broker's own).
+    const char* listenerNameOf(const MqttBrokerConnection& connection) const;
+    // The refusing slot, if nobody is being refused on it: for a listener
+    // whose own pool is full.
+    MqttBrokerConnection* refusingSlot();
     // Paused by the accept limit rather than for want of a slot, until then.
     MqttAcceptLimit* _acceptLimit = nullptr;
     bool _acceptHeld = false;
@@ -1102,7 +1142,9 @@ private:
     // Drains a lingering connection and releases it once the peer has gone or
     // the linger has elapsed.
     void finishClosing(MqttBrokerConnection& connection, mq_time_t now);
-    MqttBrokerConnection* freeConnection();
+    // `pooled`: for a connection counted in a listener's own pool, which
+    // maxConnections does not limit - only the slots kept for them.
+    MqttBrokerConnection* freeConnection(bool pooled = false);
     MqttBrokerConnection* connectionForSession(const MqttBrokerSession& session);
 
     // --- Packets in ---

@@ -32,6 +32,11 @@
 // holds will not load - a key that is not the certificate's own among them.
 bool tlsFromSettings(const BrokerSection& broker, ShardedTlsConfig& out, std::string& error);
 
+// A named listener's configuration from its settings (broker.listeners, or
+// serve --listener), its material read as for tlsFromSettings. False, with
+// `error` naming the listener.
+bool namedFromSettings(const NamedListenerSection& section, ShardedNamedListener& out, std::string& error);
+
 // Whether a stored setting is one a running server applies at once.
 bool isLiveTlsSetting(const std::string& path);
 

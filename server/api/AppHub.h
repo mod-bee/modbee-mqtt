@@ -53,6 +53,7 @@ struct AppClientEvent {
                           PublishRefused, SubscribeRefused, ConnectRefused, HandshakeFailed };
     Kind kind = Unknown;
     std::string clientId, login, filter, address, detail;
+    std::string listener;              // the named listener it came through; "" for the server's own
     int64_t timeMs = 0;
     bool resumed = false;
     uint32_t reasonCode = 0;

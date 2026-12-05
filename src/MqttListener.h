@@ -37,6 +37,39 @@
 
 #include "MqttTransport.h"
 
+#if MQTT_LISTENER_POOLS
+#include <atomic>
+#include <cstddef>
+
+// CONNECTIONS COUNTED APART FROM THE BROKER'S OWN LIMIT. A listener that has
+// one - a server's named listener, with a cap of its own - says so through
+// MqttListener::connectionPool(), and the broker then counts its connections
+// here instead of against MqttBrokerConfig::maxConnections: a flood on the
+// other listeners cannot lock it out, and it cannot fill theirs. One pool may
+// be shared by several brokers (a server's shards), hence the atomics; the
+// broker that accepts a connection takes it, the one that closes it gives it
+// back. Host only.
+struct MqttConnectionPool {
+    std::atomic<size_t> live{0};       // connections it holds now
+    std::atomic<size_t> limit{0};      // the most it may hold
+    std::atomic<uint64_t> full{0};     // connections refused because it was full
+    const char* name = "";             // what events and the permission hook are told; the owner's string
+
+    bool hasRoom() const { return live.load(std::memory_order_acquire) < limit.load(std::memory_order_acquire); }
+    bool take() {
+        size_t now = live.load(std::memory_order_acquire);
+        while (now < limit.load(std::memory_order_acquire)) {
+            if (live.compare_exchange_weak(now, now + 1, std::memory_order_acq_rel)) return true;
+        }
+        return false;
+    }
+    void give() {
+        size_t now = live.load(std::memory_order_acquire);
+        while (now > 0 && !live.compare_exchange_weak(now, now - 1, std::memory_order_acq_rel)) {}
+    }
+};
+#endif
+
 class MqttListener {
 public:
     virtual ~MqttListener() = default;
@@ -75,4 +108,14 @@ public:
     // capacity can answer 0x97 Quota Exceeded on the connection it does have,
     // instead of leaving the next one silently unanswered.
     virtual size_t capacityRemaining() const { return 0; }
+
+#if MQTT_LISTENER_POOLS
+    // Its own count of connections, kept apart from the broker's limit (see
+    // MqttConnectionPool), or null: its connections count against the
+    // broker's maxConnections, as every listener's always did.
+    virtual MqttConnectionPool* connectionPool() const { return nullptr; }
+
+    // Whether its connections are TLS - what the permission hook is told.
+    virtual bool isSecure() const { return false; }
+#endif
 };

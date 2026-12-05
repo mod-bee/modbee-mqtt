@@ -386,6 +386,15 @@ fingerprint (`MqttBrokerRequest::certificateName`, [broker.md](broker.md)),
 which is how `modbee-mqtt serve` lets a certificate be a login
 ([logins.md](logins.md#logging-in-with-a-certificate)).
 
+**One CA per kind of client.** A server's TLS listener trusts one client CA;
+a [named listener](kafka.md#named-listeners) - `serve --listener`, or
+`PutListeners` `extra` - trusts its own, on a port of its own, with its own
+cap on connections. A certificate the devices' CA signed fails the handshake
+on a gateways' listener, and the other way round, and the permission hook is
+told which listener a client came through (`MqttBrokerRequest::listenerName`,
+the authority's `ConnectQuestion.listener_name`), so a certificate can be
+admitted on one listener only.
+
 **With a client CA, wolfSSL makes every connection a full handshake.** A
 resumed session skips the certificate exchange, and what wolfSSL reports as
 the peer's certificate afterwards depends on how it was built - so a device

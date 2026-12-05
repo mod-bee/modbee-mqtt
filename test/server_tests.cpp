@@ -17,9 +17,13 @@
 #include "RetainedKeeper.h"
 #include "AuthGate.h"
 #include "AuthHash.h"
+#include "transport/MqttIdentity.h"
+#include "transport/MqttTlsTransport.h"
 
 #include <filesystem>
 #include <memory>
+#include <string>
+#include <vector>
 
 using check::Client;
 using check::Fleet;
@@ -231,6 +235,177 @@ void adminSetBeside() {
     broker.stop();
 }
 
+// --- Named listeners ---------------------------------------------------------
+
+#if MQTT_TLS_SOCKETS
+// A client of a TLS listener, trusting the server by its key and presenting
+// `own` when given. Connected, or given up on.
+struct TlsClient {
+    MqttTlsTransport tls;
+    MqttClient mqtt;
+    bool connect(uint16_t port, const std::string& id, const MqttIdentity& server, const MqttIdentity* own,
+                 const fs::path& dir) {
+        tls.configure("127.0.0.1", port);
+        tls.setPinnedKeyFingerprint(server.fingerprint().c_str());
+        if (own != nullptr) {
+            const std::string crt = (dir / (id + ".crt")).string(), key = (dir / (id + ".key")).string();
+            own->saveFiles(crt.c_str(), key.c_str());
+            tls.setClientCertificate(crt.c_str(), key.c_str());
+        }
+        MqttConnectionConfig c;
+        c.host = "127.0.0.1";
+        c.port = port;
+        c.clientId = id;
+        c.keepAlive = 30;
+        MqttClientConfig behaviour;
+        behaviour.autoReconnect = false;
+        mqtt.begin(tls, c, behaviour);
+        mqtt.connect();
+        check::until([&] { return mqtt.isConnected() || mqtt.state() == MqttState::Idle; }, [&] { mqtt.poll(); },
+                     4000);
+        return mqtt.isConnected();
+    }
+};
+
+std::string onShard(const std::string& stem, uint32_t shard, size_t shards) {
+    for (int n = 0;; n++) {
+        const std::string id = stem + "-" + std::to_string(n);
+        if (ShardedBroker::ownerOf((const uint8_t*)id.data(), id.size(), shards) == shard) return id;
+    }
+}
+
+ShardedNamedListener gatewayListener(const MqttIdentity& server, const MqttIdentity& clientCa, size_t max) {
+    ShardedNamedListener named;
+    named.name = "gateway";
+    named.port = 0;
+    named.tls.certificatePem = server.certificatePem();
+    named.tls.keyPem = server.privateKeyPem();
+    named.tls.clientCaPem = clientCa.certificatePem();
+    named.tls.clientCertificateOptional = false;
+    named.maxConnections = max;
+    return named;
+}
+
+// The named listener's own cap and its own room: full while the server's
+// connections and sessions are, and the other way round.
+void namedListenerCaps() {
+    section("a named listener: its own cap, apart from the server's full connections and sessions");
+    TempDir dir("named-caps");
+    MqttIdentity server, gateway;
+    server.setCommonName("localhost");
+    ok(server.generate(2) && gateway.generate(2), "a server certificate and a gateway's");
+    ShardedBroker broker;
+    ShardedBrokerConfig c;
+    c.address = "127.0.0.1";
+    c.port = 0;
+    c.shards = 2;
+    c.broker.maxConnections = 1;      // a shard: two devices fill the server, and its sessions
+    c.broker.maxSessions = 1;
+    c.listenerRoom = 8;
+    c.broker.listenerRoom = ShardedBroker::perShard(8, 2);
+    c.named.push_back(gatewayListener(server, gateway, 2));
+    ok(broker.start(c), "two shards of one connection each, and a named listener of 2");
+    const std::vector<ShardedNamedListenerInfo> named = broker.namedListeners();
+    if (!ok(named.size() == 1 && named[0].port != 0, "  it runs, on a port of its own")) return broker.stop();
+
+    Fleet devices(broker.port());
+    Client& d0 = devices.make(onShard("dev", 0, 2));
+    Client& d1 = devices.make(onShard("dev", 1, 2));
+    ok(devices.connected(d0) && devices.connected(d1), "two devices fill the server");
+    Client& d2 = devices.make(onShard("dev-late", 0, 2));
+    ok(!devices.connected(d2, 1500), "  a third is refused");
+
+    std::vector<std::unique_ptr<TlsClient>> gateways;
+    for (int n = 0; n < 2; n++) {
+        gateways.emplace_back(new TlsClient());
+        ok(gateways.back()->connect(named[0].port, onShard("gw" + std::to_string(n), 0, 2), server, &gateway, dir.path),
+           "a gateway connects while the server is full");
+    }
+    TlsClient third;
+    ok(!third.connect(named[0].port, "gw-third", server, &gateway, dir.path) &&
+           third.mqtt.status().connectReasonCode == 0x89,
+       "  a third gateway: 0x89 - the listener's own cap");
+    equal<size_t>("  it counts 2", broker.namedListeners()[0].connections, 2u);
+
+    d0.mqtt.disconnect();
+    devices.until([] { return false; }, 150);
+    Client& d3 = devices.make(onShard("dev-again", 0, 2));
+    ok(devices.connected(d3), "the listener full: a device gets the room one left");
+    for (std::unique_ptr<TlsClient>& g : gateways) g->mqtt.disconnect();
+    check::until([] { return false; }, [&] { for (auto& g : gateways) g->mqtt.poll(); }, 150);
+    broker.stop();
+}
+
+// Its own client CA, live: turned on, moved and turned off.
+void namedListenerLive() {
+    section("a named listener: required certificates from its own CA; on, moved and off, live");
+    TempDir dir("named-live");
+    MqttIdentity server, devicesCa, gatewaysCa;
+    server.setCommonName("localhost");
+    ok(server.generate(2) && devicesCa.generate(2) && gatewaysCa.generate(2), "three certificates");
+    ShardedBroker broker;
+    ShardedBrokerConfig c;
+    c.address = "127.0.0.1";
+    c.port = 0;
+    c.shards = 2;
+    c.broker.maxConnections = 32;
+    c.broker.maxSessions = 64;
+    c.tls.enabled = true;
+    c.tls.port = 0;
+    c.tls.certificatePem = server.certificatePem();
+    c.tls.keyPem = server.privateKeyPem();
+    c.tls.clientCaPem = devicesCa.certificatePem();
+    c.listenerRoom = 8;
+    c.broker.listenerRoom = ShardedBroker::perShard(8, 2);
+    ok(broker.start(c), "plain and TLS - its CA the devices' - and no named listener");
+    std::string error;
+    ShardedBroker::ListenerChange on;
+    on.setNamed = true;
+    on.named.push_back(gatewayListener(server, gatewaysCa, 4));
+    ok(broker.changeListeners(on, error) && broker.namedListeners().size() == 1, "a named listener turned on");
+    if (broker.namedListeners().empty()) return broker.stop();
+    const uint16_t first = broker.namedListeners()[0].port;
+
+    TlsClient good, none, wrong, device;
+    ok(good.connect(first, "gw-good", server, &gatewaysCa, dir.path), "a certificate from its CA: connected");
+    ok(!none.connect(first, "gw-none", server, nullptr, dir.path), "none: refused at the handshake");
+    ok(!wrong.connect(first, "gw-wrong", server, &devicesCa, dir.path),
+       "one from the TLS listener's CA: refused at the handshake");
+    ok(device.connect(broker.tlsPort(), "device-tls", server, &devicesCa, dir.path),
+       "  which the TLS listener still takes");
+
+    ok(broker.changeListeners(on, error) && broker.namedListeners()[0].port != first,
+       "moved (port 0: another), its material given again");
+    check::until([] { return false; }, [&] { good.mqtt.poll(); }, 150);
+    ok(good.mqtt.isConnected(), "  its gateway stays");
+    TlsClient moved;
+    ok(moved.connect(broker.namedListeners()[0].port, "gw-moved", server, &gatewaysCa, dir.path),
+       "  a new one connects on the new port");
+
+    ShardedBroker::ListenerChange clash;
+    clash.setNamed = true;
+    clash.named.push_back(gatewayListener(server, gatewaysCa, 4));
+    clash.named[0].port = broker.tlsPort();
+    ok(!broker.changeListeners(clash, error), "on the TLS listener's port: refused");
+    clash.named[0].port = 0;
+    clash.named[0].maxConnections = 9;
+    ok(!broker.changeListeners(clash, error) && error.find("room") != std::string::npos,
+       "more than the room kept at the start: refused");
+
+    ShardedBroker::ListenerChange off;
+    off.setNamed = true;
+    ok(broker.changeListeners(off, error) && broker.namedListeners().empty(), "turned off");
+    ok(check::until([&] { return !good.mqtt.isConnected() && !moved.mqtt.isConnected(); },
+                    [&] { good.mqtt.poll(); moved.mqtt.poll(); }) &&
+           good.mqtt.status().lastReasonCode == 0x98,
+       "  its gateways are closed, 0x98");
+    ok(device.mqtt.isConnected() || (device.mqtt.poll(), device.mqtt.isConnected()), "  the TLS device is not");
+    device.mqtt.disconnect();
+    check::until([] { return false; }, [&] { device.mqtt.poll(); }, 100);
+    broker.stop();
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -238,5 +413,9 @@ int main() {
     takeover();
     keptAcrossRestart();
     adminSetBeside();
+#if MQTT_TLS_SOCKETS
+    namedListenerCaps();
+    namedListenerLive();
+#endif
     return check::report("server_tests");
 }

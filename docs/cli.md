@@ -212,6 +212,9 @@ modbee-mqtt serve -c 200000                                   # plain MQTT on 18
 modbee-mqtt serve --tls-port 8883 --cert broker.pem --key broker.key
 modbee-mqtt serve --no-plain --tls-port 8883 --cert broker.pem --key broker.key --client-ca devices-ca.pem
 modbee-mqtt serve --tls-port 8883 --cert broker.pem --key broker.key --client-ca devices-ca.pem --client-certificates optional
+# A named listener beside them: its own port, its own client CA, its own cap
+modbee-mqtt serve --tls-port 8883 --cert broker.pem --key broker.key \
+    --listener name=gateway,port=8885,cert=broker.pem,key=broker.key,client-ca=gateways-ca.pem,client-cert=required,max=1000
 # An application's own broker, from flags alone - then changed through the API while it runs:
 modbee-mqtt serve --data /var/lib/app/broker --api unix:/run/app/broker.sock --api-token-file /run/app/token \
     --authority --authority-timeout-ms 1500 --events --max-sessions 200000 --queue-bytes-total 268435456
@@ -246,6 +249,20 @@ modbee-mqtt serve --data /var/lib/app/broker --api unix:/run/app/broker.sock --a
   [app-api.md](app-api.md#administration-and-rest)) as far as `--max-sessions` - every
   connection has a session - so set that higher to leave room; the room
   costs nothing until it is used.
+- **`--listener`** adds a named listener (repeat it for more): TLS on a port
+  of its own, with its own client CA and its own cap, apart from the plain
+  and TLS listeners - `name=` (1 to 32 of a-z, 0-9 and -), `port=`,
+  `cert=`, `key=`, `client-ca=`, `client-cert=required|optional` (required
+  by default, with a `client-ca`) and `max=` (connections through it, whole
+  server; 1000 by default). Its connections count against its `max` and
+  never against `-c`, and the sessions its clients make never against
+  `--max-sessions`: a flood that fills those cannot lock its clients out.
+  Every named listener together fits in **`--max-listener-connections`**
+  (10000 by default, whole server), room kept at the start beside
+  `--max-sessions`. The same as `broker: listeners:` in the file
+  ([kafka.md](kafka.md#named-listeners)), and `Admin.PutListeners` `extra`
+  while it runs ([app-api.md](app-api.md#administration-and-rest)). A comma
+  separates the keys, so a path cannot hold one.
 - **`--username` and `--password`** require that login of every MQTT client.
   For a login per device, changed while the broker runs, use
   `authentication: database:` in the file ([logins.md](logins.md)).

@@ -83,6 +83,12 @@ std::string BrokerEvents::document(const MqttBrokerClientEvent& e, uint64_t time
     // Where it came from: a client connected or turned away, and one whose TLS handshake failed - which has no
     // client id to go by, only its address and what the TLS engine said.
     if (e.address.length != 0) out += ",\"address\":" + quote(text(e.address));
+    // ...and through which named listener (broker.listeners); absent for the server's own two.
+    if (e.listener != nullptr && e.listener[0] != '\0' &&
+        (e.kind == MqttBrokerClientEventKind::Connected || e.kind == MqttBrokerClientEventKind::ConnectRefused ||
+         e.kind == MqttBrokerClientEventKind::HandshakeFailed)) {
+        out += ",\"listener\":" + quote(e.listener);
+    }
     if (e.kind == MqttBrokerClientEventKind::HandshakeFailed) out += ",\"detail\":" + quote(text(e.detail));
     return out + ",\"time\":" + std::to_string(timeMillis) + "}";
 }
@@ -98,9 +104,11 @@ DiagnosticsEntry BrokerEvents::entryFor(const MqttBrokerClientEvent& e) {
     out.login = text(e.userName);
     out.address = text(e.address);
     const std::string detail = text(e.detail);
+    const std::string listener = e.listener != nullptr ? e.listener : "";
     switch (e.kind) {
     case MqttBrokerClientEventKind::Connected:
         out.detail = e.resumed ? "its session resumed" : "a new session";
+        if (!listener.empty()) out.detail += ", through listener " + listener;
         break;
     case MqttBrokerClientEventKind::Disconnected:
         out.reasonCode = e.reasonCode;
@@ -146,6 +154,11 @@ DiagnosticsEntry BrokerEvents::entryFor(const MqttBrokerClientEvent& e) {
         } else if (e.reasonCode == MQ_REASON_NOT_AUTHORIZED) {
             out.reason = named(e.reasonCode, MQ_PKT_CONNACK, "its Will is on a topic its login may not publish to");
             out.detail = "Will topic " + detail;
+        } else if (e.reasonCode == MQ_REASON_SERVER_BUSY && !listener.empty()) {
+            out.reason = named(e.reasonCode, MQ_PKT_CONNACK,
+                               ("listener " + listener + " is at its connections (its max), or the named listeners' "
+                                "room is full (max-listener-connections)").c_str());
+            out.detail = detail.empty() ? "through listener " + listener : detail;
         } else {
             out.reason = named(e.reasonCode, MQ_PKT_CONNACK,
                                e.reasonCode == MQ_REASON_SERVER_BUSY
@@ -158,6 +171,7 @@ DiagnosticsEntry BrokerEvents::entryFor(const MqttBrokerClientEvent& e) {
         break;
     case MqttBrokerClientEventKind::HandshakeFailed:
         out.reason = detail.empty() ? std::string("the TLS handshake failed") : detail;
+        if (!listener.empty()) out.detail = "on listener " + listener;
         break;
     }
     return out;

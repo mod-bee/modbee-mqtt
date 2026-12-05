@@ -81,6 +81,55 @@ bool tlsFromSettings(const BrokerSection& b, ShardedTlsConfig& out, std::string&
     return true;
 }
 
+bool namedFromSettings(const NamedListenerSection& n, ShardedNamedListener& out, std::string& error) {
+    out = ShardedNamedListener();
+    out.name = n.name;
+    out.port = n.port;
+    out.maxConnections = n.maxConnections > 0 ? (size_t)n.maxConnections : 0;
+    const std::string where = "listener " + n.name + ": ";
+    const bool text = !n.certificatePem.empty() && !n.keyPem.empty();
+    if (text) {
+        out.tls.certificatePem = n.certificatePem;
+        out.tls.keyPem = n.keyPem;
+    } else {
+        if (n.certificateFile.empty() || n.keyFile.empty()) {
+            error = where + "TLS needs a certificate and its key (cert, key)";
+            return false;
+        }
+        if (!readText(n.certificateFile, out.tls.certificatePem)) {
+            error = where + "cannot read the certificate " + n.certificateFile;
+            return false;
+        }
+        if (!readText(n.keyFile, out.tls.keyPem)) {
+            error = where + "cannot read the private key " + n.keyFile;
+            return false;
+        }
+    }
+    if (!n.clientCaPem.empty()) {
+        out.tls.clientCaPem = n.clientCaPem;
+    } else if (!n.clientCaFile.empty() && !readText(n.clientCaFile, out.tls.clientCaPem)) {
+        error = where + "cannot read the client CA " + n.clientCaFile;
+        return false;
+    }
+    if (n.clientCertificates != "required" && n.clientCertificates != "optional") {
+        error = where + "client certificates are required or optional, not \"" + n.clientCertificates + "\"";
+        return false;
+    }
+    out.tls.clientCertificateOptional = n.clientCertificates == "optional";
+#if MQTT_TLS_AVAILABLE
+    std::string why;
+    if (!mqttCertificateMatchesKey(out.tls.certificatePem.c_str(), out.tls.keyPem.c_str(), why)) {
+        error = where + why;
+        return false;
+    }
+    if (!out.tls.clientCaPem.empty() && mqttCountCertificates(out.tls.clientCaPem.c_str()) == 0) {
+        error = where + "the client CA would not parse";
+        return false;
+    }
+#endif
+    return true;
+}
+
 bool isLiveTlsSetting(const std::string& path) {
     return path == "broker.tls.cert-pem" || path == "broker.tls.key-pem" ||
            path == "broker.tls.client-ca-pem" || path == "broker.tls.client-certificates";

@@ -663,7 +663,7 @@ modbee-mqtt kafka status
 
 | Section | Keys |
 | --- | --- |
-| `broker:` | `address`, `plain`, `port`, `tls: {port, cert, key, client-ca, client-certificates, cert-pem, key-pem, client-ca-pem}` ([below](#tls-for-mqtt)), `shards`, `max-connections`, `max-connect-rate`, `receive-maximum`, `topic-alias-maximum`, `max-sessions`, `max-session-expiry`, `connect-timeout`, `max-keepalive`, `max-packet`, `queue-bytes`, `queue-bytes-total`, `queue`, `subscriptions`, `max-retained`, `pin-threads`, `status-every` |
+| `broker:` | `address`, `plain`, `port`, `tls: {port, cert, key, client-ca, client-certificates, cert-pem, key-pem, client-ca-pem}` ([below](#tls-for-mqtt)), `shards`, `max-connections`, `max-connect-rate`, `receive-maximum`, `topic-alias-maximum`, `max-sessions`, `max-listener-connections`, `listeners: [{name, port, cert, key, client-ca, cert-pem, key-pem, client-ca-pem, client-certificates, max-connections}]` ([below](#named-listeners)), `max-session-expiry`, `connect-timeout`, `max-keepalive`, `max-packet`, `queue-bytes`, `queue-bytes-total`, `queue`, `subscriptions`, `max-retained`, `pin-threads`, `status-every` |
 | `authentication:` | `database`: device logins in SQLite, managed live ([logins.md](logins.md)), with `username`/`password` (or `password-file`) as the admin. Without `database`: `username`/`password` and `users:` are a fixed set of logins. Any login makes logging in required. `certificate-login`: a verified client certificate logs in as the login its CN names ([logins.md](logins.md#logging-in-with-a-certificate)). `default-topics`: `all` (default) or `none` - what a database login with no rules may use ([logins.md](logins.md#what-a-device-may-do)) |
 | `authentication: authority:` | Logins decided by your application over the Application API: `timeout-ms` (2000), `stale-for` (86400 s), `cache-size`, `max-pending` ([app-api.md](app-api.md#logins-decided-by-your-application)) |
 | `api:` | The Application API: `grpc` (`unix:<path>`, `tcp://<host>:<port>`), `tls: {cert, key, client-ca}`, `token` or `token-file`, `plain` (TCP without TLS where only this machine or a private network reaches it, the token still required), `max-queued` (100000 per consumer group), `state-directory` (`/var/lib/modbee`, where managed connections, and Kafka changes made live, are kept), `rest` (the Admin calls as JSON on the metrics listener; off loopback only with a token) ([app-api.md](app-api.md)) |
@@ -731,6 +731,38 @@ A change to the material - `cert-pem`, `key-pem`, `client-ca-pem` or
 `client-certificates` - is applied to the running server at once, with no
 restart: new handshakes see it, connections already up carry on
 ([settings.md](settings.md#the-tls-material-applied-while-it-runs)).
+
+### Named listeners
+
+A port apart for one kind of client - edge gateways, say - with its own
+client CA and its own cap on connections:
+
+```yaml
+broker:
+  max-listener-connections: 10000      # room for every named listener together, kept at the start
+  listeners:
+    - name: gateway                     # 1 to 32 of a-z, 0-9 and -
+      port: 8885
+      cert: /etc/modbee/broker.pem
+      key: /etc/modbee/broker.key
+      client-ca: /etc/modbee/gateways-ca.pem   # trusted on this listener only
+      client-certificates: required     # or optional
+      max-connections: 1000             # whole server, through this listener
+```
+
+| Key | |
+| --- | --- |
+| `name` | 1 to 32 of a-z, 0-9 and -; unique. What the authority's question carries as `listener_name`, and what events and the diagnostics log name |
+| `port` | Not the plain or TLS port, nor another named listener's |
+| `cert`, `key`, `client-ca`, `cert-pem`, `key-pem`, `client-ca-pem`, `client-certificates` | As for `tls:` above - its own, apart from the TLS listener's: a certificate the TLS listener's CA signed does not pass here unless this `client-ca` signed it too |
+| `max-connections` | 1000 by default. Its connections count against this and **never** against `max-connections`; the sessions its clients make count against `max-listener-connections` and never against `max-sessions`. Full, the next client is told `0x89` Server busy (3.1.1: `3`), and the `connect-refused` event and the diagnostics log name the listener |
+| `max-listener-connections` | (in `broker:`) 10000 by default: what every named listener's `max-connections` may add up to, added or raised while the server runs as well. Kept at the start beside `max-sessions`, so a device flood that fills those cannot lock a named listener's clients out |
+
+Every shard listens on it, as on the TLS listener. `serve --listener` gives
+the same from the command line ([cli.md](cli.md#serving)), and
+`Admin.PutListeners` `extra` changes the whole set while the server runs
+([app-api.md](app-api.md#administration-and-rest)).
+
 - **With a login database, settings can be stored in it** and changed over
   MQTT - `modbee-mqtt config set broker.max-session-expiry=86400` - applied at
   the next restart; the environment still wins over them

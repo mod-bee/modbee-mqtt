@@ -537,6 +537,25 @@ public:
     }
     void attachLoginCounts(std::unordered_map<std::string, uint32_t>* counts) { _loginCounts = counts; }
 
+#if defined(MQTT_PLATFORM_HOST)
+    // The broker's count of sessions held, and of those a connection through
+    // a listener with its own pool made (MqttBrokerConfig::listenerRoom), kept
+    // right as sessions are adopted, marked and released.
+    void attachHeldCounts(size_t* held, size_t* pooled) {
+        _heldCount = held;
+        _pooledCount = pooled;
+    }
+    // Made through such a listener: counted against its room, not maxSessions.
+    void setPooled(bool pooled) {
+        if (pooled == _pooled) return;
+        _pooled = pooled;
+        if (_pooledCount == nullptr) return;
+        if (pooled) (*_pooledCount)++;
+        else if (*_pooledCount > 0) (*_pooledCount)--;
+    }
+    bool pooled() const { return _pooled; }
+#endif
+
     // How many retained topics its login may hold (MqttBrokerRetainedStore's
     // quota), as the authorise hook said at CONNECT; 0 = no limit.
     uint32_t retainedLimit = 0;
@@ -648,6 +667,11 @@ private:
     MqttDeliverySlots _queue;
     size_t _queuedBytes = 0;
     std::unordered_map<std::string, uint32_t>* _loginCounts = nullptr;
+#if defined(MQTT_PLATFORM_HOST)
+    size_t* _heldCount = nullptr;
+    size_t* _pooledCount = nullptr;
+    bool _pooled = false;
+#endif
     size_t _maxQueuedBytes = 0;
     size_t* _queuedBytesTotal = nullptr;
 #if defined(MQTT_PLATFORM_HOST)

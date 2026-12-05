@@ -11,6 +11,35 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Added
+
+- **Named listeners: a port apart for one kind of client, with its own client CA and its own cap.** Beside the plain
+  and TLS listeners, a server can run any number of named TLS listeners - edge gateways on 8885, say, apart from the
+  devices' 1883 and 8883. Each has its own certificate, its own client CA (`client-certificates: required`: a client
+  without a certificate from THAT CA fails the handshake - one the TLS listener's CA signed does not pass) and its own
+  `max-connections`. Its connections count against its own cap and never against the server's `max-connections`, and
+  the sessions its clients make never against `max-sessions`, so a flood that fills those cannot lock its clients out.
+  Full, the next client is told 0x89 Server busy and the `connect-refused` event and the diagnostics log name the
+  listener. Every shard listens on it, as on the TLS listener. `serve --listener
+  name=gateway,port=8885,cert=FILE,key=FILE,client-ca=FILE,client-cert=required,max=1000` (repeatable), `broker:
+  listeners:` in the file, and `Admin.PutListeners` `extra` while the server runs - the whole set, all or nothing, a
+  listener that moves keeps its connections and one left out closes its own with 0x98. Every named listener together
+  fits in `max-listener-connections` (10000 by default), room kept at the start. docs/kafka.md, "Named listeners".
+- **The authority is told which listener a client came through.** `ConnectQuestion.listener` is now `LISTENER_PLAIN`
+  or `LISTENER_TLS` (it was always unspecified), and `listener_name` names the named listener, so a certificate can be
+  admitted on one listener only. A decision kept is kept per listener. `ClientEvent.listener`, the events'
+  `listener` and `ListenerInfo.name` / `connections` / `max_connections` / `client_certificate_required` say the
+  same; `Listeners.listener_connections_ceiling` is the room. `Hello` adds the feature `admin.listeners.extra`.
+
+### Fixed
+
+- **A full server of several shards could leave a client unanswered, with a shard spinning.** A shard's listener
+  lends its connections to the shards that own their sessions, and it was sized for its own share - so when the
+  kernel handed it more than that, it stopped accepting while the server still had room: the next client waited
+  with no answer (not even 0x89 Server busy), and the shard, its listening socket readable, ran at 100% CPU until a
+  connection it had lent ended. A listener on a host now takes more when every connection it holds is lent; the
+  brokers' own limits still bound what is accepted.
+
 ## [0.1.15]
 
 A Kafka → MQTT mapping that stops reading is found, moved on and reported, and stale commands are no longer

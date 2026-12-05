@@ -684,6 +684,16 @@ MqttTransport* MqttTlsListener::accept() {
         for (size_t index = _pool.size(); index > 0; index--) {
             if (!_pool[index - 1]->inUse()) giveBack((uint32_t)(index - 1));
         }
+#if defined(MQTT_PLATFORM_HOST)
+        // ON A HOST, MORE. Every transport is lent - and a server of several
+        // brokers lends its listeners' to connections living on the others,
+        // so the share a listener was sized for can run out while the server
+        // has room. Left so, the connection waiting would never be taken, and
+        // its listening socket, readable, would wake the loop waiting on it
+        // at once, every time: a shard spinning, and a client never answered.
+        // What is accepted is still bounded by the brokers' own slots.
+        if (_free.empty()) grow(_pool.size() - 1 + (_pool.size() / 4 > 16 ? _pool.size() / 4 : 16));
+#endif
         if (_free.empty()) return nullptr;
         slotIndex = _free.back();
         slot = _pool[slotIndex];

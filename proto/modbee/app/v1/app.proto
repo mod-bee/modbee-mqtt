@@ -105,9 +105,10 @@ message ConnectQuestion {
   optional string username = 3;    // absent: the CONNECT had none
   optional bytes password = 4;
   string address = 5;              // "10.0.4.7:51544"
-  Listener listener = 6;
+  Listener listener = 6;           // PLAIN or TLS; a named listener is TLS
   uint32 protocol_version = 7;     // 4 (3.1.1) or 5
   Certificate certificate = 8;     // set only for a certificate the TLS handshake VERIFIED
+  string listener_name = 9;        // the named listener it came through (ListenersChange.extra); "" for the main two
 }
 
 enum Listener {
@@ -315,6 +316,8 @@ message ClientEvent {
   uint32 qos = 8;                  // SUBSCRIBED: the QoS granted
   string address = 9;              // CONNECTED, CONNECT_REFUSED, HANDSHAKE_FAILED: where it came from, "10.0.4.7:51544"
   string detail = 11;              // HANDSHAKE_FAILED: why, in the TLS engine's words
+  string listener = 12;            // CONNECTED, CONNECT_REFUSED, HANDSHAKE_FAILED: the named listener it came through;
+                                   // "" for the main two. CONNECT_REFUSED 0x89 with one set: that listener was full
 }
 
 enum ClientEventKind {
@@ -1395,6 +1398,25 @@ message ListenersChange {
   // New connections taken a second, the whole server's, as `serve --max-connect-rate`; 0: no limit. Past it the
   // rest wait in the kernel's backlog - a slower connect, not a refusal.
   optional uint32 connect_rate = 9;
+  // The named listeners, as `serve --listener`: absent, as they are; present, the whole set - one named as now keeps
+  // its connections (a port that moves too), one left out is turned off and its connections closed (MQTT 5: 0x98).
+  optional ExtraListeners extra = 10;
+}
+message ExtraListeners {
+  repeated ExtraListener listeners = 1;
+}
+// A NAMED LISTENER: TLS on a port of its own, with its own client CA and its own cap. Its connections count against
+// its max_connections and never against the server's (nor its sessions against max-sessions): a flood that fills the
+// server's listeners cannot lock its clients out. Every one together fits in the room kept at the start,
+// Listeners.listener_connections_ceiling (serve --max-listener-connections).
+message ExtraListener {
+  string name = 1;                     // 1 to 32 of a-z, 0-9 and -; unique. ConnectQuestion.listener_name
+  uint32 port = 2;                     // not the plain or TLS port, nor another's; 0: one the system picks
+  // Its certificate and key - none for one running now: it keeps what it serves - and client_ca_pem: the CAs trusted
+  // for client certificates on THIS listener, apart from the TLS listener's. client_certificate_optional is not read.
+  ServerTls tls = 3;
+  bool client_certificate_required = 4;  // a client without a certificate from tls.client_ca_pem fails its handshake
+  uint64 max_connections = 5;          // at least 1; the whole server's, through this listener
 }
 message Listeners {
   repeated ListenerInfo listeners = 1;
@@ -1405,13 +1427,18 @@ message Listeners {
   uint64 queue_bytes = 6;
   uint64 queue_bytes_total = 7;
   uint32 connect_rate = 8;             // new connections a second; 0: no limit
+  uint64 listener_connections_ceiling = 9;  // the most every named listener's max_connections may add up to
 }
 message ListenerInfo {
-  Listener kind = 1;
+  Listener kind = 1;               // a named listener: TLS
   string address = 2;
   uint32 port = 3;
   string certificate_subject = 4;  // TLS
   int64 certificate_expires_ms = 5;
+  string name = 6;                 // a named listener's; "" for the main two
+  uint64 connections = 7;          // connected through it now
+  uint64 max_connections = 8;      // a named listener's own cap; 0 for the main two (Listeners.max_connections)
+  bool client_certificate_required = 9;  // a named listener's; the main TLS listener's is in its ServerTls
 }
 
 message Settings {
