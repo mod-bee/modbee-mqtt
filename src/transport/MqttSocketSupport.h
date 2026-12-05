@@ -234,8 +234,15 @@ inline int openListeningSocket(const std::string& address, uint16_t port, bool r
         error = "could not create a listening socket";
         return -1;
     }
+#if !defined(_WIN32)
     const int one = 1;
+    // Lets a port whose old connections are still in TIME_WAIT be bound again.
+    // NOT ON WINDOWS, where it means something else: it lets this socket bind
+    // a port another socket is listening on, so a port in use would not be
+    // refused - two listeners on one port, the connections shared between
+    // them. Windows rebinds past TIME_WAIT without it.
     setsockopt(handle, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof one);
+#endif
 #if defined(SO_REUSEPORT)
     if (reusePort) setsockopt(handle, SOL_SOCKET, SO_REUSEPORT, (const char*)&one, sizeof one);
 #else

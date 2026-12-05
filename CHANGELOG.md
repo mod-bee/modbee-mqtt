@@ -47,6 +47,9 @@ shards could leave a client unanswered while a shard spun.
   with no answer (not even 0x89 Server busy), and the shard, its listening socket readable, ran at 100% CPU until a
   connection it had lent ended. A listener on a host now takes more when every connection it holds is lent; the
   brokers' own limits still bound what is accepted.
+- **On Windows, a listener moved onto a port in use was not refused.** `Admin.PutListeners` moving the plain, TLS
+  or a named listener onto a port another socket was listening on succeeded, and the two shared its connections:
+  Windows' `SO_REUSEADDR` allows that. It is now refused, `FAILED_PRECONDITION`, as on Linux.
 
 ## [0.1.15]
 
