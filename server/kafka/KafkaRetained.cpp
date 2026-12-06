@@ -4,6 +4,7 @@
 // ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
 
 #include "KafkaRetained.h"
+#include "ServerOs.h"
 #include "DiagnosticsLog.h"
 #include "KafkaCommon.h"
 
@@ -42,6 +43,7 @@ public:
         if (!ensureTopic(error)) return false;
         if (!readAll(into, error)) return false;
         _poller = std::thread([this] {
+            server_os::nameThisThread("mb-kafka-retain");
             while (!_quit) rd_kafka_poll(_producer, 200);
         });
         return true;

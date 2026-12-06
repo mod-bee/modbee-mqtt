@@ -355,8 +355,34 @@ bool sameSpec(const AppConnectionSpec& a, const AppConnectionSpec& b) { return t
 struct AppConnections::Host {
     AppSparkplugHostSpec spec;
     std::unique_ptr<MqttSparkplugHost> library;
-    // What the message being received means, for received() straight after.
-    std::vector<AppSparkplugName> names;
+    // What the message being received means, for received() straight after:
+    // the library's own names, pointed at - copied only when they differ from
+    // what this topic's last message had (a hundred strings a DDATA, made and
+    // thrown away, when they did not).
+    struct NameRef {
+        uint64_t alias;
+        const char* name;    // the library's; nullptr: not known
+        uint32_t datatype;
+    };
+    std::vector<NameRef> names;
+    static bool same(const AppSparkplugNames& kept, const std::vector<NameRef>& now) {
+        if (kept.size() != now.size()) return false;
+        for (size_t i = 0; i < now.size(); i++) {
+            const AppSparkplugName& k = kept[i];
+            if (k.alias != now[i].alias || k.datatype != now[i].datatype) return false;
+            if (now[i].name == nullptr ? !k.name.empty() : k.name != now[i].name) return false;
+        }
+        return true;
+    }
+    static AppSparkplugNames copied(const std::vector<NameRef>& now) {
+        AppSparkplugNames out(now.size());
+        for (size_t i = 0; i < now.size(); i++) {
+            out[i].alias = now[i].alias;
+            if (now[i].name != nullptr) out[i].name = now[i].name;
+            out[i].datatype = now[i].datatype;
+        }
+        return out;
+    }
     // By topic: the names its last message carried, shared with the next
     // that carries the same (AppMessage::sparkplugNames).
     std::map<std::string, std::shared_ptr<const AppSparkplugNames>> shared;
@@ -412,13 +438,9 @@ struct AppConnections::Host {
         for (size_t i = 0; in.payload != nullptr && i < in.payload->metricCount; i++) {
             const MqttSparkplugMetric& m = in.payload->metrics[i];
             if (!m.hasAlias) continue;
-            AppSparkplugName n;
-            n.alias = m.alias;
             const char* name = node ? node->metricName(m.alias) : nullptr;
-            if (name) n.name = name;
-            n.datatype = node ? (uint32_t)node->metricType(m.alias) : 0;
             if (!name && data) unknownAlias = true;
-            h.names.push_back(n);
+            h.names.push_back(Host::NameRef{m.alias, name, node ? (uint32_t)node->metricType(m.alias) : 0});
         }
         bool gap = false;
         if (node != nullptr) {
@@ -956,7 +978,7 @@ struct AppConnections::Connection {
                 // these again - as they are, birth to birth.
                 std::shared_ptr<const AppSparkplugNames>& last = h.shared[m->topic];
                 if (!h.names.empty()) {
-                    if (!last || *last != h.names) last.reset(new AppSparkplugNames(std::move(h.names)));
+                    if (!last || !Host::same(*last, h.names)) last.reset(new AppSparkplugNames(Host::copied(h.names)));
                     m->sparkplugNames = last;
                 }
                 h.names.clear();
@@ -1091,6 +1113,7 @@ bool AppConnections::start(std::string& error) {
     // What store and forward held when the server stopped, before the
     // connections it belongs to are opened again.
     if (!_outbox.open(_directory, _syncFull, error)) return false;
+    _outbox.writeBehind(_journalAfterMs);
     if (!_directory.empty()) {
         server_os::makeDirectory(_directory, 0700);
         if (!loadHosts(error)) return false;
@@ -1098,7 +1121,7 @@ bool AppConnections::start(std::string& error) {
     }
     _hub.attachConnections(this);
     _signal.open();     // or not: the manager then wakes every 5 ms, as it always did
-    _thread = std::thread([this] { run(); });
+    _thread = std::thread([this] { server_os::nameThisThread("mb-connections"); run(); });
     return true;
 }
 
@@ -1165,6 +1188,7 @@ void AppConnections::run() {
         guard.unlock();
         _signal.drain();     // before the work: a post after this wakes the wait below
         for (std::function<void()>& command : commands) command();
+        _outbox.writeDue();  // what has waited write-after-ms unacknowledged, to the file
         bool more = false;
         for (auto& one : _connections) {
             service(*one.second);
@@ -2045,6 +2069,16 @@ void AppConnections::service(Connection& c) {
     }
     // A group on it that refuses when full, full: nothing more is read until
     // it has room (AppHub::roomFor) - one poll's worth, at the least.
+    // Its link down: what it keeps goes to the file now, and what it is given
+    // meanwhile (ConnectionOutbox::down) - an edge node's history as well.
+    {
+        const bool linkDown = !c.client.isConnected();
+        _outbox.down(c.spec.id, linkDown);
+        if (c.edge) {
+            _outbox.down(c.edge->key(), linkDown);
+            _outbox.down(c.edge->firstKey(), linkDown);
+        }
+    }
     const bool hold = !_hub.roomFor(c.spec.id, kRoomPerPoll);
     if (hold && !c.held) {
         c.holds++;

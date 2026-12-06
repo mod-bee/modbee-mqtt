@@ -11,6 +11,36 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Changed
+
+- **Half the CPU at moderate loads: a shard woken from idle waits 200 us before it works** (`broker.batch-us`,
+  `--batch-us`), so one pass - its system calls, its writes to each subscriber - takes several messages instead of
+  one. Measured with Mosquitto on the same 4-CPU container (1,000 publishers, 4 subscribers, 2 KB at QoS 1, 20,000 a
+  second in): ModBee 101 % CPU down to 48 % (Mosquitto 47 %), median latency 0.07 ms to 0.58 ms (Mosquitto 0.52),
+  p99 1.2 ms (Mosquitto 9.6). At five times the load: 218 % to 126 %, and none dropped. `0` keeps every message the
+  moment it arrives - the lowest latency, the most CPU.
+
+- **Retained messages are kept in memory only by default** - nothing written to the disk for them, as EMQX keeps
+  them - `--data` included (it used to turn the file store on). `--retained-store file` keeps them on disk as well:
+  the topics that changed are written `retained.save-after-ms` after a change (60 s by default; 600000 is ten
+  minutes, 1800000 Mosquitto's thirty) and everything when the server stops. It was two seconds - nine hundred times
+  Mosquitto's default - and a fleet whose retained topics all changed every second wrote 58 GB a day.
+- **Store and forward writes the disk only when it is needed**, as EMQX's buffer and Ignition's store and forward
+  do: a message is kept in memory while the link is up and keeping up, and written to `outbox.db` once the link is
+  down, it has waited `sessions.write-after-ms` (5 s) unacknowledged, or memory holds 64 MiB of them; everything at a
+  clean stop. A message acknowledged at once never touches the disk - every one was written and deleted again. A
+  crash loses at most the last few seconds the link had not acknowledged; `sessions: sync: full` writes every one at
+  once, as before.
+
+### Fixed
+
+- **Kafka: records waited for a 100 ms timer, and a shard with a Kafka mapping never slept** (Linux). Kafka's client
+  wakes a shard by writing its descriptor itself; since the shards stopped reading a descriptor nothing had
+  signalled, that write was never read, so the shard kept waking with nothing to do and its Kafka work ran only on the
+  100 ms timer - about 100 ms more at each Kafka step. Measured on the platform's path (10,000 Sparkplug messages a
+  second, MQTT to Kafka to a managed connection): median 111 ms to 14 ms, p99 130-214 ms to 21-44 ms.
+- **The Windows build compiles again** - a queue of a type MSVC's `std::deque` needs whole (`GroupStore`).
+
 ## [0.1.18]
 
 Limits, safeguards and the disk. Every limit the server has can be set - a `serve` flag, a `modbee.yaml` key, the

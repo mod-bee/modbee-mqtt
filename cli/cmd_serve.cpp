@@ -119,7 +119,7 @@ bool parseListenerFlag(const std::string& spec, NamedListenerSection& out, std::
 const std::vector<ArgSpec>& serveSpecs() {
     static const std::vector<ArgSpec> specs = {
         {"config", 'C', true, "modbee.yaml to run (flags given as well override it)"},
-        {"data", 0, true, "keep everything in this folder - logins and settings (auth.db), retained messages, sessions, the diagnostics log; how `modbee-mqtt service` runs it"},
+        {"data", 0, true, "keep everything in this folder - logins and settings (auth.db), sessions, the diagnostics log, and retained messages with --retained-store file; how `modbee-mqtt service` runs it"},
         {"address", 'a', true, "address to listen on (default 0.0.0.0)"},
         {"port", 'p', true, "port (default 1883)"},
         {"no-plain", 0, false, "no plain-TCP listener (TLS only)"},
@@ -145,6 +145,7 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"internal-queue", 0, true, "messages held for the server's own connections to itself, each (default 1000000)"},
         {"internal-queue-bytes", 0, true, "bytes held for each of them (default -1: a quarter of the memory it may use, at least 256 MB)"},
         {"mailbox", 0, true, "messages a shard may hold for the others at once (default 262144)"},
+        {"batch-us", 0, true, "woken from idle, a shard waits this long (us) so a pass takes several messages (default 200; 0: lowest latency, most CPU)"},
         {"memory-limit-percent", 0, true, "past this percent of the memory it may use, take nothing new in until 10 points under (default 85, 0 off)"},
         {"max-retained", 0, true, "retained topics kept, whole server (default 100000)"},
         {"max-session-expiry", 0, true, "the longest a disconnected session is kept, seconds (default 3600)"},
@@ -153,7 +154,7 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"group-queue", 0, true, "messages a consumer group holds (default 100000)"},
         {"write-after-ms", 0, true, "a group's message or an edge node's value is written once unconfirmed this long (default 5000; sync full: at once)"},
         {"write-behind-mb", 0, true, "group messages waiting for the disk past which groups take no more (default 256)"},
-        {"retained-save-after-ms", 0, true, "--retained-store file: written this long after a change (default 2000)"},
+        {"retained-save-after-ms", 0, true, "--retained-store file: the topics changed, written this long after a change and at a clean stop (default 60000; 600000 is 10 minutes, 1800000 Mosquitto's 30)"},
         {"username", 0, true, "require this MQTT user name of every client (with --password)"},
         {"password", 0, true, "the password for --username"},
         {"retained-store", 0, true, "where retained messages are kept as well: memory (default), file, kafka"},
@@ -275,7 +276,9 @@ int cmdServe(int argc, char** argv) {
     const auto keepIn = [&data](ServerConfig& c) {
         if (data.empty()) return;
         c.authentication.database = cliInFolder(data, "auth.db");
-        if (c.retained.store == RetainedStore::Memory) c.retained.store = RetainedStore::File;
+        // Retained messages stay in memory unless asked for (--retained-store
+        // file): none is written to the disk by default, as EMQX keeps them.
+        // Asked for, the file is here.
         c.retained.file = cliInFolder(data, "retained.db");
         c.sessions.store = SessionStore::File;
         c.sessions.directory = cliInFolder(data, "sessions");
@@ -367,6 +370,7 @@ int cmdServe(int argc, char** argv) {
         !flag("internal-queue-bytes", -1, -1, 1LL << 44, b.internalQueueBytes) ||
         !flag("mailbox", 262144, 4096, 1LL << 28, b.mailbox) ||
         !flag("memory-limit-percent", 85, 0, 99, b.memoryLimitPercent) ||
+        !flag("batch-us", 200, 0, 100000, b.batchUs) ||
         !flag("max-retained", 100000, 0, 100000000, retained) ||
         !flag("max-session-expiry", 3600, 0, 4294967295LL, b.maxSessionExpiry) ||
         !flag("connect-timeout", 10, 1, 300, b.connectTimeout) ||
@@ -374,7 +378,7 @@ int cmdServe(int argc, char** argv) {
         !flag("group-queue", 100000, 1, 100000000, file.api.maxQueued) ||
         !flag("write-after-ms", 5000, 0, 3600000, file.sessions.writeAfterMs) ||
         !flag("write-behind-mb", 256, 1, 1LL << 20, file.sessions.writeBehindMb) ||
-        !flag("retained-save-after-ms", 2000, 0, 3600000, file.retained.saveAfterMs) ||
+        !flag("retained-save-after-ms", 60000, 0, 3600000, file.retained.saveAfterMs) ||
         !flag("status-every", 5, 0, 86400, b.statusEvery) ||
         !flag("queue-bytes", 16777216, 0, 1LL << 40, b.queueBytes) ||
         !flag("queue-bytes-total", -1, -1, 1LL << 44, b.queueBytesTotal) ||
@@ -559,6 +563,7 @@ int cmdServe(int argc, char** argv) {
     config.broker.maxQueuedBytesTotal = (size_t)((b.queueBytesTotal + (long long)count - 1) / (long long)count);
     config.maxQueuedBytesTotal = (size_t)b.queueBytesTotal;
     config.mailboxCapacity = (size_t)b.mailbox;
+    config.batchMicros = (uint32_t)b.batchUs;
     config.broker.maxSubscriptionsPerSession = b.subscriptions;
     config.broker.maximumSessionExpiry = (uint32_t)b.maxSessionExpiry;
     config.broker.connectTimeoutMs = (mq_time_t)(b.connectTimeout * 1000);

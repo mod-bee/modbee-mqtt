@@ -564,6 +564,7 @@ void readBroker(Loader& loader, Section broker, BrokerSection& out) {
     broker.integer("internal-queue-bytes", out.internalQueueBytes, -1, 1LL << 44);
     broker.integer("mailbox", out.mailbox, 4096, 1LL << 28);
     broker.integer("memory-limit-percent", out.memoryLimitPercent, 0, 99);
+    broker.integer("batch-us", out.batchUs, 0, 100000);
     broker.integer("max-session-expiry", out.maxSessionExpiry, 0, 4294967295LL);
     broker.integer("connect-timeout", out.connectTimeout, 1, 300);
     broker.integer("max-keepalive", out.maxKeepAlive, 0, 65535);

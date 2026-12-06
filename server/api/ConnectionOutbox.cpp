@@ -6,6 +6,7 @@
 #include "ConnectionOutbox.h"
 #include "DiagnosticsLog.h"
 
+#include <algorithm>
 #include <cstdio>
 #include "GroupStore.h"
 #include "ServerOs.h"
@@ -59,28 +60,141 @@ bool ConnectionOutbox::open(const std::string& directory, bool syncFull, std::st
         close();
         return false;
     }
+    // Ids are given here, before a message reaches the file: on from the file's.
+    {
+        Statement s(_db, "SELECT COALESCE(MAX(id),0) FROM outbox");
+        if (sqlite3_step(s.s) == SQLITE_ROW) _nextId = (uint64_t)sqlite3_column_int64(s.s, 0) + 1;
+    }
+    _syncFullOpen = syncFull;
+    if (syncFull) _writeAfterMs = 0;
     return true;
 }
 
 void ConnectionOutbox::close() {
+    writeAll();                              // a clean stop keeps what memory held
     if (_db) sqlite3_close(_db);
     _db = nullptr;
 }
 
+bool ConnectionOutbox::insert(const std::string& connection, uint64_t id, const AppMessage& message) {
+    Statement s(_db, "INSERT OR REPLACE INTO outbox(id, connection, bytes, taken, message) VALUES(?,?,?,?,?)");
+    s.number(1, (int64_t)id);
+    s.text(2, connection);
+    s.number(3, (int64_t)(message.topic.size() + message.payload.size()));
+    s.number(4, message.brokerTimeMs);
+    s.text(5, encodeAppMessage(message));
+    return sqlite3_step(s.s) == SQLITE_DONE;
+}
+
 bool ConnectionOutbox::push(const std::string& connection, const AppMessage& message, uint64_t& id) {
     if (!_db) return false;
-    Statement s(_db, "INSERT INTO outbox(connection, bytes, taken, message) VALUES(?,?,?,?)");
-    s.text(1, connection);
-    s.number(2, (int64_t)(message.topic.size() + message.payload.size()));
-    s.number(3, message.brokerTimeMs);
-    s.text(4, encodeAppMessage(message));
-    if (sqlite3_step(s.s) != SQLITE_DONE) return false;
-    id = (uint64_t)sqlite3_last_insert_rowid(_db);
+    const size_t bytes = message.topic.size() + message.payload.size();
+    // Down, or every one at once (sync full): to the file now. Anything held
+    // for it goes first, so the file keeps their order.
+    if (_writeAfterMs == 0 || _down.count(connection)) {
+        auto held = _held.find(connection);
+        if (held != _held.end() && !held->second.empty()) writeHeld(connection, held->second.size());
+        id = _nextId;
+        if (!insert(connection, id, message)) return false;
+        _nextId++;
+        return true;
+    }
+    id = _nextId++;
+    Held h;
+    h.id = id;
+    h.message = message;
+    h.bytes = bytes;
+    h.at = std::chrono::steady_clock::now();
+    _held[connection].push_back(std::move(h));
+    _heldBy[id] = connection;
+    _memoryBytes += bytes;
+    // More than memory may hold: the oldest of the largest to the file.
+    while (_memoryBytes > _maxMemoryBytes) {
+        auto largest = _held.end();
+        size_t most = 0;
+        for (auto it = _held.begin(); it != _held.end(); ++it) {
+            if (it->second.size() > most) {
+                most = it->second.size();
+                largest = it;
+            }
+        }
+        if (largest == _held.end()) break;
+        writeHeld(largest->first, std::max<size_t>(1, largest->second.size() / 2));
+    }
     return true;
+}
+
+void ConnectionOutbox::writeHeld(const std::string& connection, size_t count) {
+    auto held = _held.find(connection);
+    if (held == _held.end() || !_db) return;
+    std::deque<Held>& q = held->second;
+    count = std::min(count, q.size());
+    if (count == 0) return;
+    exec(_db, "BEGIN");
+    bool ok = true;
+    for (size_t i = 0; i < count && ok; i++) ok = insert(connection, q[i].id, q[i].message);
+    if (!ok || !exec(_db, "COMMIT")) {
+        exec(_db, "ROLLBACK");
+        diagnostics::error("connections", "outbox.db: %zu message(s) of %s could not be written - kept in memory\n",
+                           count, connection.c_str());
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        _memoryBytes -= std::min(_memoryBytes, q.front().bytes);
+        _heldBy.erase(q.front().id);
+        q.pop_front();
+    }
+    if (q.empty()) _held.erase(held);
+}
+
+void ConnectionOutbox::down(const std::string& connection, bool isDown) {
+    if (!isDown) {
+        _down.erase(connection);
+        return;
+    }
+    if (!_down.insert(connection).second) return;
+    auto held = _held.find(connection);
+    if (held != _held.end()) writeHeld(connection, held->second.size());
+}
+
+void ConnectionOutbox::writeDue() {
+    if (_held.empty()) return;
+    const auto due = std::chrono::steady_clock::now() - std::chrono::milliseconds(_writeAfterMs);
+    std::vector<std::pair<std::string, size_t>> writes;
+    for (const auto& one : _held) {
+        size_t n = 0;
+        while (n < one.second.size() && one.second[n].at <= due) n++;
+        if (n) writes.push_back(std::make_pair(one.first, n));
+    }
+    for (const auto& w : writes) writeHeld(w.first, w.second);
+}
+
+void ConnectionOutbox::writeAll() {
+    std::vector<std::pair<std::string, size_t>> writes;
+    for (const auto& one : _held) writes.push_back(std::make_pair(one.first, one.second.size()));
+    for (const auto& w : writes) writeHeld(w.first, w.second);
 }
 
 std::vector<ConnectionOutbox::Kept> ConnectionOutbox::next(const std::string& connection, uint64_t afterId,
                                                            size_t limit, std::vector<Kept>* lost) {
+    std::vector<Kept> out = nextOnDisk(connection, afterId, limit, lost);
+    // Then what memory holds: every id there is above the file's.
+    auto held = _held.find(connection);
+    if (held == _held.end()) return out;
+    for (const Held& h : held->second) {
+        if (out.size() >= limit) break;
+        if (h.id <= afterId) continue;
+        Kept k;
+        k.id = h.id;
+        k.message = h.message;
+        k.bytes = h.bytes;
+        out.push_back(std::move(k));
+    }
+    return out;
+}
+
+std::vector<ConnectionOutbox::Kept> ConnectionOutbox::nextOnDisk(const std::string& connection, uint64_t afterId,
+                                                                 size_t limit, std::vector<Kept>* lost) {
     std::vector<Kept> out;
     if (!_db) return out;
     Statement s(_db, "SELECT id, bytes, message FROM outbox WHERE connection=? AND id>? ORDER BY id LIMIT ?");
@@ -114,6 +228,23 @@ std::vector<ConnectionOutbox::Kept> ConnectionOutbox::next(const std::string& co
 }
 
 void ConnectionOutbox::drop(uint64_t id) {
+    // Held in memory: gone without the file ever knowing.
+    auto by = _heldBy.find(id);
+    if (by != _heldBy.end()) {
+        auto held = _held.find(by->second);
+        _heldBy.erase(by);
+        if (held != _held.end()) {
+            std::deque<Held>& q = held->second;
+            for (auto it = q.begin(); it != q.end(); ++it) {
+                if (it->id != id) continue;
+                _memoryBytes -= std::min(_memoryBytes, it->bytes);
+                q.erase(it);
+                break;
+            }
+            if (q.empty()) _held.erase(held);
+        }
+        return;
+    }
     if (!_db) return;
     Statement s(_db, "DELETE FROM outbox WHERE id=?");
     s.number(1, (int64_t)id);
@@ -132,11 +263,22 @@ bool ConnectionOutbox::dropOldest(const std::string& connection, Kept* dropped, 
 }
 
 uint64_t ConnectionOutbox::dropAll(const std::string& connection) {
-    if (!_db) return 0;
+    uint64_t inMemory = 0;
+    auto held = _held.find(connection);
+    if (held != _held.end()) {
+        for (const Held& h : held->second) {
+            _memoryBytes -= std::min(_memoryBytes, h.bytes);
+            _heldBy.erase(h.id);
+        }
+        inMemory = held->second.size();
+        _held.erase(held);
+    }
+    _down.erase(connection);
+    if (!_db) return inMemory;
     Statement s(_db, "DELETE FROM outbox WHERE connection=?");
     s.text(1, connection);
     sqlite3_step(s.s);
-    return (uint64_t)sqlite3_changes(_db);
+    return inMemory + (uint64_t)sqlite3_changes(_db);
 }
 
 bool ConnectionOutbox::replayApply(const std::string& node, const std::vector<ReplayChange>& changes) {
@@ -213,6 +355,16 @@ ConnectionOutbox::Totals ConnectionOutbox::totals(const std::string& connection)
         t.messages = (uint64_t)sqlite3_column_int64(s.s, 0);
         t.bytes = (uint64_t)sqlite3_column_int64(s.s, 1);
         t.oldestMs = sqlite3_column_int64(s.s, 2);
+    }
+    auto held = _held.find(connection);
+    if (held != _held.end()) {
+        for (const Held& h : held->second) {
+            t.messages++;
+            t.bytes += h.bytes;
+            if (t.oldestMs == 0 || (h.message.brokerTimeMs != 0 && h.message.brokerTimeMs < t.oldestMs)) {
+                t.oldestMs = h.message.brokerTimeMs;
+            }
+        }
     }
     return t;
 }

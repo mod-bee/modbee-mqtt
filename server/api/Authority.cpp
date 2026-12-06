@@ -4,6 +4,7 @@
 // ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
 
 #include "Authority.h"
+#include "ServerOs.h"
 
 #include "AuthHash.h"
 #include "TopicRules.h"
@@ -333,7 +334,7 @@ bool Authority::begin(size_t shards, std::string& error) {
         }
         _shards.push_back(std::move(shard));
     }
-    _timer = std::thread([this] { timeouts(); });
+    _timer = std::thread([this] { server_os::nameThisThread("mb-authority"); timeouts(); });
     return true;
 }
 

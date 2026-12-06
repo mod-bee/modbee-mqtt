@@ -200,6 +200,9 @@ struct ShardedBrokerConfig {
     // least 1024. A budget per shard, not per pair: rings per pair of this
     // size would cost N^2 (24 shards: 2.6 GB before a single client).
     size_t mailboxCapacity = 65536;
+    // Woken from idle, a shard waits this long before it works, so one pass
+    // takes several messages (ShardedBroker::run). 0: none.
+    uint32_t batchMicros = 200;
     bool pinThreads = false;           // one shard per core, pinned
     ShardExtension* extension = nullptr;   // not owned; must outlive stop()
     // NEW CONNECTIONS A SECOND, the whole server's; 0: as fast as they come.
@@ -222,6 +225,7 @@ struct ShardedBrokerStatus {
 
 class ShardedBroker {
     std::atomic<bool> _overloaded{false};
+    uint32_t _batchMicros = 0;
 public:
     ShardedBroker();
     ~ShardedBroker();

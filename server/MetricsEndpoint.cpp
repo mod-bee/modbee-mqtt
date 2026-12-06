@@ -4,6 +4,7 @@
 // ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
 
 #include "MetricsEndpoint.h"
+#include "ServerOs.h"
 
 #include "transport/MqttSocketSupport.h"   // POSIX sockets, or Winsock
 
@@ -51,7 +52,7 @@ bool MetricsEndpoint::start(const std::string& address, uint16_t port, RenderFn 
     _port = ntohs(at.sin_port);
     _wake.open();
     _stopping = false;
-    _thread = std::thread([this] { serve(); });
+    _thread = std::thread([this] { server_os::nameThisThread("mb-metrics"); serve(); });
     return true;
 }
 

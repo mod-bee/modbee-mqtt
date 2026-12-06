@@ -217,7 +217,7 @@ bool AuthGate::begin(size_t shards, std::string& error) {
         _shards.push_back(std::move(shard));
     }
     _stopped = 0;
-    if (!_backups.joinable()) _backups = std::thread([this] { backupLoop(); });
+    if (!_backups.joinable()) _backups = std::thread([this] { server_os::nameThisThread("mb-auth-backup"); backupLoop(); });
     return true;
 }
 

@@ -940,7 +940,7 @@ bool SessionKeeper::begin(size_t shards, std::string& error) {
     }
     for (std::unique_ptr<Shard>& shard : _shards) {
         Shard* raw = shard.get();
-        raw->writer = std::thread([raw] { raw->run(); });
+        raw->writer = std::thread([raw] { server_os::nameThisThread("mb-sessions"); raw->run(); });
     }
     return true;
 }

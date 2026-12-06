@@ -16,18 +16,6 @@
 #include <map>
 
 
-struct GroupStore::Change {
-    enum Kind : uint8_t { PutGroup, DropGroup, PutMessage, DropMessage, Nothing } kind = PutGroup;
-    uint64_t id = 0;
-    std::string name, connection;
-    AppConsumeOptions options;
-    int64_t emptySinceMs = 0;
-    std::string message;          // encoded - as it is written
-    std::shared_ptr<const AppMessage> pending;    // PutMessage: until then
-    size_t bytes = 0;             // PutMessage: its payload, for behind()
-    std::chrono::steady_clock::time_point at;     // made
-    uint64_t number = 0;          // queue()'s answer
-};
 
 namespace {
 
@@ -282,7 +270,7 @@ bool GroupStore::open(std::vector<StoredGroup>& groups, uint64_t& nextId, std::f
     }
     _onCommit = std::move(committed);
     _quit = false;
-    _writer = std::thread([this] { write(); });
+    _writer = std::thread([this] { server_os::nameThisThread("mb-groups"); write(); });
     return true;
 }
 

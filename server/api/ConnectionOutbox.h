@@ -23,8 +23,13 @@
 
 #include "AppHub.h"
 
+#include <chrono>
 #include <cstdint>
+#include <deque>
+#include <map>
+#include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct sqlite3;
@@ -67,6 +72,27 @@ public:
     uint64_t dropAll(const std::string& connection);
     Totals totals(const std::string& connection);
 
+    // WRITTEN ONLY WHEN NEEDED, as EMQX's buffer and Ignition's store and
+    // forward do: a kept message is held in memory and written to the file
+    // only once it has waited `writeAfterMs` unacknowledged, its connection
+    // is down (down()), or what memory holds passes `maxMemoryBytes` (the
+    // oldest first). One acknowledged before then - every message, while
+    // the link is up and keeping up - never touches the disk; it was written
+    // and deleted again for each one. In order whichever: next() reads the
+    // file's, then memory's, and ids rise. A clean stop (close()) writes
+    // what memory holds. writeAfterMs 0 (sync full): every one at once.
+    void writeBehind(long long writeAfterMs, size_t maxMemoryBytes = (size_t)64 << 20) {
+        _writeAfterMs = _syncFullOpen || writeAfterMs < 0 ? 0 : writeAfterMs;
+        _maxMemoryBytes = maxMemoryBytes;
+    }
+    // A connection whose link is down: what it keeps is written now, and
+    // what it is given meanwhile at once.
+    void down(const std::string& connection, bool isDown);
+    // What has waited long enough, written: from the manager's loop.
+    void writeDue();
+    void writeAll();
+    size_t memoryBytes() const { return _memoryBytes; }
+
     // A SPARKPLUG EDGE NODE'S REPLAY WINDOW (MqttSparkplugNode::replayJournal):
     // what it published live and has not proven delivered, kept here so a
     // process killed, or a power cut, while the link was dead does not lose
@@ -92,4 +118,23 @@ public:
 
 private:
     sqlite3* _db = nullptr;
+    struct Held {
+        uint64_t id = 0;
+        AppMessage message;
+        size_t bytes = 0;
+        std::chrono::steady_clock::time_point at;
+    };
+    std::map<std::string, std::deque<Held>> _held;        // by connection, oldest first
+    std::unordered_map<uint64_t, std::string> _heldBy;    // id: its connection
+    std::set<std::string> _down;
+    size_t _memoryBytes = 0;
+    uint64_t _nextId = 1;
+    long long _writeAfterMs = 5000;
+    size_t _maxMemoryBytes = (size_t)64 << 20;
+    bool _syncFullOpen = false;
+    bool insert(const std::string& connection, uint64_t id, const AppMessage& message);
+    std::vector<Kept> nextOnDisk(const std::string& connection, uint64_t afterId, size_t limit,
+                                 std::vector<Kept>* lost);
+    // The first `count` of a connection's held messages, written in one transaction.
+    void writeHeld(const std::string& connection, size_t count);
 };

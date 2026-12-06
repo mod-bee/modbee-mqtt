@@ -1120,10 +1120,11 @@ message KafkaLinkStatus {
   uint64 room_waits = 10;          // times reading stopped so
 }
 
-// What a bridge does (EMQX's buffer, HiveMQ Edge, Mosquitto's bridge queue): every publish on the connection is
-// written to disk (connections' outbox.db) before it is answered, and leaves only when the other broker has
-// acknowledged it - so a connection that is down, a restart or a crash loses none, and they go in order, at QoS 1 or
-// more. A message whose Message Expiry Interval runs out while it waits is not sent. Delete drops what it holds.
+// What a bridge does (EMQX's buffer, HiveMQ Edge, Mosquitto's bridge queue): every publish on the connection is kept
+// until the other broker has acknowledged it, and they go in order, at QoS 1 or more. In memory while the link is up
+// and keeping up; on disk (outbox.db) once the link is down, one has waited sessions.write-after-ms unacknowledged, or
+// memory holds 64 MiB of them - so a link down or a restart loses none, a crash at most the last few seconds (sync
+// full: none). A message whose Message Expiry Interval runs out while it waits is not sent. Delete drops what it holds.
 message StoreAndForward {
   bool enabled = 1;
   uint64 max_messages = 2;         // default 100000

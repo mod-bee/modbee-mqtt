@@ -125,6 +125,11 @@ struct BrokerSection {
     // counted - until it is ten points under again, while acknowledgements
     // and deliveries go on and the queues drain. 0: off.
     long long memoryLimitPercent = 85;
+    // Woken from idle by a message, a shard waits this long (microseconds)
+    // before it works, so a pass takes what arrived meanwhile: half the CPU
+    // at moderate loads for a fraction of a millisecond. 0: every message
+    // the moment it arrives, the lowest latency and the most CPU.
+    long long batchUs = 200;
     // The longest a disconnected session (and its queued messages) is kept, in
     // seconds, whatever an MQTT 5 client asks for. 4294967295 = until the
     // broker restarts (sessions are held in memory).
@@ -291,10 +296,13 @@ enum class RetainedStore : uint8_t {
 
 struct RetainedSection {
     RetainedStore store = RetainedStore::Memory;
-    // store: file - the whole retained set is written this long after a
-    // change, and not again sooner however many follow. Longer writes less
-    // often; a kill loses the changes of this long.
-    long long saveAfterMs = 2000;
+    // Retained messages are always held in memory, and by default only there
+    // (store: memory - EMQX's default): nothing written, none after a restart.
+    // store: file - the topics changed since the last save are written this
+    // long after the first change (each once, however often it changed), and
+    // everything at a clean stop: 60 s, or 600000 (10 minutes), 1800000
+    // (Mosquitto's 30). A crash loses at most this much of the changes.
+    long long saveAfterMs = 60000;
     // store: kafka - how long the server waits at start to read the topic
     // back before it gives up (a large compacted topic takes a while).
     long long kafkaLoadSeconds = 300;

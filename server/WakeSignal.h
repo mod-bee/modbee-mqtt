@@ -32,10 +32,15 @@ public:
     void signal();
     // True when it had been signalled.
     bool drain();
+    // Something other than signal() writes the descriptor (librdkafka's
+    // queue events on Linux): drain() then always reads it, as the flag
+    // below cannot know of those writes.
+    void writtenOutside() { _outside.store(true, std::memory_order_relaxed); }
 
 private:
     int _handle = -1;
     std::atomic<bool> _pending{false};    // the descriptor holds a signal (signal(), drain())
+    std::atomic<bool> _outside{false};    // written by more than signal() (writtenOutside())
     void raise();                         // the write
     bool consume();                       // the read
 };

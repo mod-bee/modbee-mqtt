@@ -353,7 +353,10 @@ public:
     void linkKafka(AppKafkaLinks* links) { _links = links; }
     // An edge node's live value is written to outbox.db once it has waited
     // this long unproven (sessions.write-after-ms); 0: at once.
-    void journalAfterMs(long long ms) { _journalAfterMs = ms < 0 ? 0 : ms; }
+    void journalAfterMs(long long ms) {
+        _journalAfterMs = ms < 0 ? 0 : ms;
+        _outbox.writeBehind(_syncFull ? 0 : _journalAfterMs);
+    }
     bool kafkaLinks() const { return _links != nullptr; }
 
     // Opens what was kept, and starts the thread.

@@ -12,6 +12,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -597,6 +598,27 @@ bool deflate(const std::string& in, std::string& out) {
 
 bool isSparkplugTopic(const std::string& topic) { return topic.compare(0, 8, "spBv1.0/") == 0; }
 
+namespace {
+
+// The name a host gave `alias`. `names` lists the message's aliased metrics in
+// the order they came, so the i-th metric's is almost always names[i] (or near
+// it, past metrics with no alias): looked for there first, the whole list only
+// if not - a scan for every metric was 100 x 100 comparisons a DDATA.
+const AppSparkplugName* nameFor(const std::vector<AppSparkplugName>& names, size_t i, uint64_t alias) {
+    if (names.empty()) return nullptr;
+    const size_t from = i < names.size() ? i : names.size() - 1;
+    for (size_t k = from + 1; k-- > 0;) {
+        if (names[k].alias == alias) return &names[k];
+        if (from - k >= 4) break;
+    }
+    for (const AppSparkplugName& n : names) {
+        if (n.alias == alias) return &n;
+    }
+    return nullptr;
+}
+
+} // namespace
+
 bool decode(const std::string& topic, const std::string& payload, v1::SparkplugMessage& out,
             const std::vector<AppSparkplugName>* names) {
     DecodeScope scope;
@@ -656,7 +678,13 @@ bool decode(const std::string& topic, const std::string& payload, v1::SparkplugM
     out.set_node(parts[3]);
     if (device) out.set_device(parts[4]);
 
-    wire::Payload w;
+    // One payload per thread, parsed into again and again: its metrics, and
+    // their strings, are kept for the next - a parse made and freed every one,
+    // a hundred allocations a message. One that grew past a big birth's size
+    // is let go, so a thread does not hold the largest it ever saw.
+    thread_local std::unique_ptr<wire::Payload> tPayload;
+    if (!tPayload || tPayload->metrics_size() > 4096) tPayload.reset(new wire::Payload());
+    wire::Payload& w = *tPayload;
     if (!w.ParseFromString(payload)) {
         out.set_error("the payload is not a Sparkplug B payload");
         return false;
@@ -684,14 +712,15 @@ bool decode(const std::string& topic, const std::string& payload, v1::SparkplugM
     p.set_uuid(text(w.uuid()));
     p.set_body(w.body());
     std::string error;
-    for (wire::Payload::Metric& m : *w.mutable_metrics()) {
+    p.mutable_metrics()->Reserve(w.metrics_size());
+    for (int i = 0; i < w.metrics_size(); i++) {
+        wire::Payload::Metric& m = *w.mutable_metrics(i);
         // Alias only: the name and datatype the birth gave it, before its value is read at that datatype.
         if (names != nullptr && m.has_alias() && m.name().empty()) {
-            for (const AppSparkplugName& n : *names) {
-                if (n.alias != m.alias()) continue;
-                if (!n.name.empty()) m.set_name(n.name);
-                if (!m.has_datatype() && n.datatype != 0) m.set_datatype(n.datatype);
-                break;
+            const AppSparkplugName* n = nameFor(*names, (size_t)i, m.alias());
+            if (n != nullptr) {
+                if (!n->name.empty()) m.set_name(n->name);
+                if (!m.has_datatype() && n->datatype != 0) m.set_datatype(n->datatype);
             }
         }
         metricOf(m, *p.add_metrics(), error);

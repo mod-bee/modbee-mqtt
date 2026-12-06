@@ -54,7 +54,7 @@ flash. A board can still be a broker - that is `MqttBroker`, in the library
 | `modbee-mqtt sub` | Subscribe, print what the broker granted, then print what arrives |
 | `modbee-mqtt req` | MQTT 5 request/response: publish with a response topic and correlation data, wait for the matching reply |
 | `modbee-mqtt bench` | Load generator, Linux only: `conn`, `pub`, `sub` |
-| `modbee-mqtt serve` | The broker, Linux and Windows: one `MqttBroker` per core behind one port, with the Kafka pipe. `--data <folder>` keeps everything in that folder - logins, settings, retained messages, sessions, the diagnostics log - with no `modbee.yaml` |
+| `modbee-mqtt serve` | The broker, Linux and Windows: one `MqttBroker` per core behind one port, with the Kafka pipe. `--data <folder>` keeps everything in that folder - logins, settings, sessions, the diagnostics log - with no `modbee.yaml` |
 | `modbee-mqtt service` | `serve` as a service - systemd on Linux, a Windows service on Windows: `install` (and start), `start`, `stop`, `status`, `uninstall`. With nothing else, it keeps everything in one folder (`serve --data`) ([releases.md](releases.md#installing-it)) |
 | `modbee-mqtt admin` | The admin login, set on the server itself - added, or given a new password; it works at once, on a running server too |
 | `modbee-mqtt check` | Validate a `modbee.yaml` and report every problem with its line |
@@ -270,11 +270,17 @@ modbee-mqtt serve --data /var/lib/app/broker --api unix:/run/app/broker.sock --a
 - **`--username` and `--password`** require that login of every MQTT client.
   For a login per device, changed while the broker runs, use
   `authentication: database:` in the file ([logins.md](logins.md)).
-- **`--max-retained`** (10,000 by default) is how many retained topics the
+- **`--max-retained`** (100,000 by default) is how many retained topics the
   server keeps; every shard holds all of them.
-- **`--retained-file /var/lib/modbee/retained.db`** keeps them in a file as
-  well, so they survive a restart; `--retained-store kafka` keeps them in
-  Kafka (with a `kafka:` section in the file). Memory only is the default.
+- **Retained messages are kept in memory only by default** (as EMQX keeps
+  them): nothing is written for them, and a restart starts without them until
+  the devices publish again - `--data` included.
+  **`--retained-store file`** (or `--retained-file PATH`) keeps them in a file
+  as well, so they survive a restart: the topics that changed are written
+  `--retained-save-after-ms` after a change (60000; 600000 is ten minutes,
+  1800000 Mosquitto's thirty) and everything when the server stops - a crash
+  loses at most that much of the changes. `--retained-store kafka` keeps them
+  in Kafka (with a `kafka:` section in the file).
   [docker.md](docker.md#where-messages-are-kept) compares the three.
 - **`--sessions-directory /var/lib/modbee/sessions`** keeps persistent sessions
   and the messages queued for them on disk as well, so they survive a restart,

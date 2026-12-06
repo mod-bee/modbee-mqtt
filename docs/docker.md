@@ -543,7 +543,7 @@ retained:
 | `store` | Where | Used by |
 | --- | --- | --- |
 | `memory` | Nowhere else: a restart starts empty | the default |
-| `file` | `/var/lib/modbee/retained.db`, saved two seconds after a change and when modbee stops | `broker`, `traefik`, `npm` in `docker/examples/` |
+| `file` | `/var/lib/modbee/retained.db`, the topics that changed, saved `retained.save-after-ms` (60 s) after a change and when modbee stops | `broker`, `traefik`, `npm` in `docker/examples/` |
 | `kafka` | A compacted Kafka topic, `modbee-retained`, written as each change happens | the `*-kafka` examples and `docker/compose.yml` |
 
 When modbee starts, it puts the kept messages back before it accepts a single

@@ -302,7 +302,7 @@ public:
                                      "and were left out\n", unreadable, _path.c_str());
             }
         }
-        _writer = std::thread([this] { run(); });
+        _writer = std::thread([this] { server_os::nameThisThread("mb-retained"); run(); });
         return true;
     }
 

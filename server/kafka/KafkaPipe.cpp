@@ -4,6 +4,7 @@
 // ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
 
 #include "KafkaPipe.h"
+#include "ServerOs.h"
 #include "DiagnosticsLog.h"
 #include "KafkaCommon.h"
 #include "KafkaEnvelope.h"
@@ -41,6 +42,7 @@ void wakeOnEvents(rd_kafka_queue_t* queue, WakeSignal& wake) {
     rd_kafka_queue_cb_event_enable(queue, &signalShard, &wake);
 #else
     static const uint64_t kOne = 1;
+    wake.writtenOutside();
     rd_kafka_queue_io_event_enable(queue, wake.handle(), &kOne, sizeof kOne);
 #endif
 }
@@ -355,7 +357,7 @@ struct KafkaPipe::Watch {
     }
 
     void start() {
-        thread = std::thread([this] { run(); });
+        thread = std::thread([this] { server_os::nameThisThread("mb-kafka-watch"); run(); });
     }
     void stop() {
         {

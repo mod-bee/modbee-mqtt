@@ -70,4 +70,8 @@ unsigned long long usableMemoryBytes();
 // The memory this process holds now (resident). 0: unknown.
 unsigned long long residentBytes();
 
+// Names the calling thread (at most 15 characters; Linux and macOS), so top -H
+// and a profiler say which part of the server a thread's CPU is.
+void nameThisThread(const char* name);
+
 } // namespace server_os

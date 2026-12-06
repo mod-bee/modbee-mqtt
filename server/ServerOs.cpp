@@ -22,6 +22,7 @@
     #include <fcntl.h>
     #include <sys/stat.h>
     #include <unistd.h>
+    #include <pthread.h>
     #if defined(__linux__)
         #include <sched.h>
         #include <sys/random.h>
@@ -291,6 +292,16 @@ std::tm utcTime(std::time_t when) {
     gmtime_r(&when, &out);
 #endif
     return out;
+}
+
+void nameThisThread(const char* name) {
+#if defined(__linux__)
+    pthread_setname_np(pthread_self(), name);
+#elif defined(__APPLE__)
+    pthread_setname_np(name);
+#else
+    (void)name;
+#endif
 }
 
 } // namespace server_os

@@ -99,9 +99,14 @@ void WakeSignal::signal() {
     raise();
 }
 
+//
+// A descriptor written outside signal() is read every time: `_pending` knows
+// nothing of those writes, and one left unread keeps the shard from sleeping
+// while the work it announced waits for a timer.
 bool WakeSignal::drain() {
-    if (!_pending.load(std::memory_order_acquire)) return false;
-    consume();
-    _pending.exchange(false, std::memory_order_acq_rel);
-    return true;
+    const bool outside = _outside.load(std::memory_order_relaxed);
+    if (!outside && !_pending.load(std::memory_order_acquire)) return false;
+    const bool read = consume();
+    const bool wasPending = _pending.exchange(false, std::memory_order_acq_rel);
+    return wasPending || (outside && read);
 }

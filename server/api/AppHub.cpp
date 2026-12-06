@@ -4,6 +4,7 @@
 // ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
 
 #include "AppHub.h"
+#include "ServerOs.h"
 
 #include "Authority.h"
 #include "AppConnections.h"
@@ -202,7 +203,7 @@ bool AppHub::begin(size_t shards, std::string& error) {
             _groups[key] = std::move(group);
         }
     }
-    _timer = std::thread([this] { timers(); });
+    _timer = std::thread([this] { server_os::nameThisThread("mb-hub-timers"); timers(); });
     return true;
 }
 

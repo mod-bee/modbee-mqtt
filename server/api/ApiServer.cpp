@@ -1356,15 +1356,15 @@ public:
         {
             std::lock_guard<std::mutex> guard(_lock);
             if (_ending) return;
-            _queue.emplace_back();
-            deliveryTo(id, message, replay, redelivered, _queue.back());
+            _queue.push_back(newDown());
+            deliveryTo(id, message, replay, redelivered, *_queue.back().down);
             // What a host on the connection knew of its aliases, for dress().
             if (_sparkplug && (message.sparkplugNames || message.sparkplugFlags != 0)) {
                 _hosted[id] = std::make_pair(message.sparkplugNames, message.sparkplugFlags);
             }
             if (_writing || _holding) return;
             _writing = true;
-            next = &_queue.front();
+            next = _queue.front().down;
         }
         dress(next);
         StartWrite(next);
@@ -1393,12 +1393,14 @@ public:
     void OnWriteDone(bool ok) override {
         v1::ConsumeDown* next = nullptr;
         bool finish = false;
+        bool more = false;
         {
             std::lock_guard<std::mutex> guard(_lock);
             _queue.pop_front();
             if (!ok) _ending = true;
             if (!_ending && !_queue.empty()) {
-                next = &_queue.front();
+                next = _queue.front().down;
+                more = _queue.size() > 1;
             } else {
                 _writing = false;
                 if (_ending && !_finished) {
@@ -1410,7 +1412,10 @@ public:
         if (!ok) leave();
         if (next) {
             dress(next);
-            StartWrite(next);
+            // With more behind it, gRPC may hold this one for them: several
+            // deliveries a frame and a system call, not one each. The last
+            // of them goes without the hint, which sends what was held.
+            StartWrite(next, more ? grpc::WriteOptions().set_buffer_hint() : grpc::WriteOptions());
         }
         if (finish) Finish(_status);
     }
@@ -1460,8 +1465,8 @@ private:
         {
             std::lock_guard<std::mutex> guard(_lock);
             _holding = true;
-            _queue.emplace_back();
-            opened = &_queue.back();
+            _queue.push_back(newDown());
+            opened = _queue.back().down;
         }
         std::string error;
         uint32_t members = 0;
@@ -1476,7 +1481,7 @@ private:
                 opened->mutable_opened()->set_members(members);
                 opened->mutable_opened()->set_queued(queued);
                 _writing = true;
-                next = &_queue.front();
+                next = _queue.front().down;
             }
         }
         if (member == nullptr) {
@@ -1520,7 +1525,18 @@ private:
     AppHub::Member* _member = nullptr;
     v1::ConsumeUp _up;
     std::mutex _lock;
-    std::deque<v1::ConsumeDown> _queue;
+    // A delivery, freed when it has been written.
+    struct Down {
+        std::unique_ptr<v1::ConsumeDown> owned;
+        v1::ConsumeDown* down = nullptr;
+    };
+    static Down newDown() {
+        Down d;
+        d.owned.reset(new v1::ConsumeDown());
+        d.down = d.owned.get();
+        return d;
+    }
+    std::deque<Down> _queue;
     bool _writing = false;
     bool _holding = false;
     bool _ending = false;
