@@ -11,6 +11,92 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.18]
+
+Limits, safeguards and the disk. Every limit the server has can be set - a `serve` flag, a `modbee.yaml` key, the
+Application API where it changes live - with defaults sized for a server; hitting one is counted, logged and said,
+never silent. A memory guard keeps the server from being killed for its memory. A message the applications confirm
+promptly is no longer written to the disk at all. Measured on the stress rig: a durable consumer group at 2,500
+messages a second wrote 2.9 GB in 80 s, and now 1 MB; a birth storm of 410 Sparkplug nodes and about a million
+metrics comes up with nothing dropped.
+
+**Changed on upgrade** - defaults, each settable back: `max-packet` 64 KiB to 16 MiB; `queue-bytes` 1 MiB to 16 MiB;
+`queue-bytes-total` 64 MiB to a quarter of the memory the server may use; `subscriptions` 32 to 1024 per session;
+`max-retained` 10,000 to 100,000; a Consume stream's `max_in_flight` 100 to 1000; a Kafka link's `receive_maximum` 256
+to 4096 and retained 1,000 to 10,000. A durable consumer group (`--data`) acknowledges a device's QoS 1 message once
+the group has it, and writes it only if it waits 5 s unconfirmed (`sessions: sync: full` keeps writing every one
+before its acknowledgement); an edge node's live values likewise. `retained: store: file` is now a SQLite file of the
+topics, written as they change; the old snapshot is converted at the first start and kept as `.snapshot`.
+
+### Fixed
+
+- **A managed connection kept at most 32 subscriptions, and the rest vanished.** The broker's default of 32 a session
+  applied to the server's own connections too, so the 33rd filter of a Sparkplug host or consumer group on
+  `this_server` was refused - and the connection took it as subscribed anyway: no log, no counter, commands that never
+  arrived, a host that thought every node offline. A refused filter is now followed to its answer, never taken as
+  subscribed, said in `ConnectionInfo.refused_subscriptions` with why, counted, logged and asked for again; the broker
+  counts a refusal over the quota (`subscriptions_refused`) and says it as a `subscribe-refused` event; the server's
+  own connections have no subscription limit; and the default is 1024, the slots growing sixteen at a time.
+- **The disk was written for every message.** A durable consumer group wrote each message to `groups.db` and deleted
+  it a moment later when the application confirmed it (36 MB a second at 2,500 messages a second); an edge node did
+  the same with every live value in `outbox.db` (150 GB a day at 10,000 values a second, and most of a gateway's
+  CPU). Both now write only what waits unconfirmed (`sessions: write-after-ms`, 5 s), and a message confirmed before
+  then is never written. The retained store rewrote every retained message two seconds after any change; it now
+  writes only the topics that changed.
+- **A message larger than the other broker takes vanished.** A managed connection's message over the other broker's
+  Maximum Packet Size - a 1.9 MB Sparkplug birth against 1 MB - was dropped with no sign. It is counted
+  (`ConnectionInfo.dropped_too_large`), said in `last_error` and logged.
+- **The Application API refused any message over 4 MiB** (gRPC's default): an edge node of 50,000 metrics could not be
+  declared. 64 MiB, `api.max-message-mb`, gRPC and REST alike.
+- **Refused connections with no reason.** A CONNECT turned away by the login check (a password, the authority), for
+  an MQTT version, a client identifier or an invalid Will had no `connect-refused` event and, outside the login
+  check, no diagnostics entry. Every one now has both, with why.
+- **Loss counted nowhere.** A Sparkplug host's refused nodes and metrics (`SparkplugHostInfo.nodes_refused`,
+  `metrics_refused`), an edge node's live values its replay window let go (`replay_lost`) and births refused as too
+  large (`too_large_for_server`), Sparkplug Aware births a full retained store could not keep, and retained messages
+  a full store refused (`retained_refused`) - each is now counted and logged.
+- **Fixed sizes a server outgrew** (the library's host build): 16 QoS 1/2 publishes in flight per connection (256),
+  8 subscribes in flight (64), 16 filters in one SUBSCRIBE (128 - a client sending 17 was disconnected), 8 user
+  properties (32 - the ninth disconnected its sender), 4 subscription identifiers (32), a Sparkplug template's 8
+  parameters (64 - the ninth failed the whole birth, and its rebirth failed the same way, for ever), 4 properties kept
+  per metric (8). A board's sizes are unchanged.
+
+- **A quarter of the CPU went on system calls that did nothing.** Every shard called accept() on every pass whether
+  a connection waited or not, signalled the other shards on every pass whether they were asleep or not, and read its
+  own wake-up whether it had been woken or not: 860,000 system calls in 10 s at 20,000 messages a second, half of
+  them failing. A listener is now accepted from when the readiness set says a connection waits, a shard is signalled
+  only when it is going to sleep, and a wake-up is read only when it was given. Measured (1,000 publishers, 4
+  subscribers, 2 KB at QoS 1, 4 CPUs): 129 % CPU down to 96 % for the same messages, median latency 91 to 66 us.
+
+### Added
+
+- **The memory guard** (`broker.memory-limit-percent`, 85): past that share of the memory the server may use it takes
+  nothing new in - QoS 1/2 publishes refused 0x97 (at 3.1.1 the connection is closed), QoS 0 dropped, new connections
+  left in the kernel's backlog - while acknowledgements and deliveries go on, until ten points under. Counted
+  (`Stats.overloaded`, `overload_refused`, `modbee_overload_refused_total`) and logged.
+- **A setting for every limit**: `serve` flags `--internal-queue`, `--internal-queue-bytes`, `--mailbox`,
+  `--memory-limit-percent`, `--max-session-expiry`, `--connect-timeout`, `--max-sessions-per-login`,
+  `--group-queue`, `--write-after-ms`, `--write-behind-mb`, `--retained-save-after-ms`, and their keys; the API's
+  `ConnectionSpec.max_queued_operations`, `StoreAndForward.window`, a Kafka link's `max_message_bytes`,
+  `queue_messages`, `queue_bytes`, `receive_maximum` and `max_retained`, `SparkplugEdgeNodeSpec.replay_window`,
+  `SparkplugHostSpec.metric_limit`; `retained.kafka-load-seconds`. docs/kafka.md, "Sizes and safeguards".
+- **`StatsReply.bytes_in` and `bytes_out`**: the payload bytes of `messages_in` and `messages_out`, Sparkplug and the
+  Kafka pipe's included - so an application can count the data without a group on everything, and leave Sparkplug
+  out of its general group with `exclude_filters`. Metrics `modbee_messages_published_bytes_total`,
+  `..._delivered_bytes_total`.
+- **How far behind an application is, in time**: `GroupInfo.oldest_ms`. **A connection holding back says so**:
+  `ConnectionInfo.reading_held`, `read_holds`, `read_held_ms`.
+- `Hello` features `stats.bytes`, `groups.oldest`, `connections.reading-held`.
+- `modbee-mqtt bench`: `--session-expiry` (persistent sessions) and `--retain`; `bench conn --lean` takes a host name
+  as well as an address.
+
+Measured on the same 4-CPU, 2 GB container as other brokers, every one with the same load (`docker/testing/stress`,
+not shipped): at 20,000 messages a second in and 80,000 out, ModBee delivered every message with p99 0.4 ms, Mosquitto
+every message with p99 9.6 ms at half the CPU, EMQX 5.8 lost 0.08 % with p99 22 ms, HiveMQ CE lost 68 %. At 100,000
+in and 400,000 out, ModBee delivered 99.995 % with p99 1.4 ms; Mosquitto, on its one core, 48 %; EMQX refused nearly
+every publish. Two million Sparkplug tags (1,000 nodes) at a million values a second: none lost, 1 GB of memory, 2 MB
+written to disk. 100,000 connections held: 690 MB, idle.
+
 ## [0.1.17]
 
 Load and backpressure: what a platform does with this server - a Sparkplug host on a managed connection handing every
