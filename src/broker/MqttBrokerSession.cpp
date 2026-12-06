@@ -48,13 +48,13 @@ void MqttBrokerSession::configure(size_t maxSubscriptions, size_t maxQueued,
     _inbound.clear();
     _reservedUpFront = reserveNow;
     if (reserveNow) {
-        _subscriptions.resize(maxSubscriptions);
+        _subscriptions.growTo(maxSubscriptions);
         _queue.growTo(maxQueued);
         _inbound.reserve(maxQueued);
     } else {
         // Truly empty, not merely cleared: a reconfigure must give the memory
         // back, which is the point of not reserving.
-        std::vector<MqttBrokerSubscription>().swap(_subscriptions);
+        _subscriptions.clear();
         std::vector<uint16_t>().swap(_inbound);
     }
 }
@@ -264,8 +264,8 @@ void MqttBrokerSession::clearSubscriptions() {
         }
     }
 #endif
-    for (MqttBrokerSubscription& entry : _subscriptions) {
-        entry = MqttBrokerSubscription();
+    for (size_t index = 0; index < _subscriptions.size(); index++) {
+        _subscriptions[index] = MqttBrokerSubscription();
     }
     _subscriptionsUsed = 0;
     _retainedOwed = 0;

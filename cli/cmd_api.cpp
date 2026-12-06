@@ -547,7 +547,10 @@ int cmdApi(int argc, char** argv) {
         }
         credentials = grpc::SslCredentials(ssl);
     }
-    std::shared_ptr<grpc::Channel> channel = grpc::CreateChannel(target, credentials);
+    grpc::ChannelArguments arguments;
+    arguments.SetMaxReceiveMessageSize(1024 << 20);     // the server's limit is its own (api.max-message-mb)
+    arguments.SetMaxSendMessageSize(1024 << 20);
+    std::shared_ptr<grpc::Channel> channel = grpc::CreateCustomChannel(target, credentials, arguments);
     grpc::ClientContext context;
     if (!o.token.empty()) context.AddMetadata("authorization", "Bearer " + o.token);
     const bool stream = method->server_streaming() || method->client_streaming();

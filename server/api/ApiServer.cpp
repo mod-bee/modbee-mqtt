@@ -318,6 +318,7 @@ void groupTo(const AppGroupInfo& info, v1::GroupInfo& group) {
     group.set_queued(info.queued);
     group.set_in_flight(info.inFlight);
     group.set_refused(info.refused);
+    group.set_oldest_ms(info.oldestMs);
 }
 
 // A Put refused: a kafka connection in a build without Kafka is not the
@@ -362,6 +363,11 @@ AppConnectionSpec specOf(const v1::ConnectionSpec& wire) {
         s.link.key = k.key();
         s.link.consumerGroup = k.consumer_group();
         s.link.stateConnection = k.state_connection();
+        s.link.maxMessageBytes = k.max_message_bytes();
+        s.link.queueMessages = k.queue_messages();
+        s.link.queueBytes = k.queue_bytes();
+        s.link.receiveMaximum = k.receive_maximum();
+        s.link.maxRetained = k.max_retained();
     }
     s.willDelaySeconds = wire.will_delay_seconds();
     s.receiveMaximum = (uint16_t)std::min<uint32_t>(wire.receive_maximum(), 65535);
@@ -369,10 +375,12 @@ AppConnectionSpec specOf(const v1::ConnectionSpec& wire) {
     s.maximumPacketSize = wire.maximum_packet_size();
     s.connectTimeoutSeconds = wire.connect_timeout_seconds();
     s.ackTimeoutSeconds = wire.ack_timeout_seconds();
+    if (wire.max_queued_operations()) s.maxQueuedOperations = wire.max_queued_operations();
     if (wire.store_and_forward().enabled()) {
         const v1::StoreAndForward& k = wire.store_and_forward();
         s.storeAndForward = true;
         if (k.max_messages()) s.storeMaxMessages = k.max_messages();
+        if (k.window()) s.storeWindow = std::min<uint32_t>(k.window(), 256);
         if (k.max_bytes()) s.storeMaxBytes = k.max_bytes();
         s.storeDropOldest = k.when_full() == v1::WHEN_FULL_DROP_OLDEST;
     }
@@ -415,6 +423,11 @@ void infoTo(const AppConnectionInfo& info, v1::ConnectionInfo& wire) {
         k->set_key(info.spec.link.key);
         k->set_consumer_group(info.spec.link.consumerGroup);
         k->set_state_connection(info.spec.link.stateConnection);
+        k->set_max_message_bytes(info.spec.link.maxMessageBytes);
+        k->set_queue_messages(info.spec.link.queueMessages);
+        k->set_queue_bytes(info.spec.link.queueBytes);
+        k->set_receive_maximum(info.spec.link.receiveMaximum);
+        k->set_max_retained(info.spec.link.maxRetained);
         v1::KafkaLinkStatus* status = wire.mutable_kafka();
         status->set_reachable(info.link.reachable);
         status->set_records_out(info.link.recordsOut);
@@ -433,10 +446,12 @@ void infoTo(const AppConnectionInfo& info, v1::ConnectionInfo& wire) {
     s->set_maximum_packet_size(info.spec.maximumPacketSize);
     s->set_connect_timeout_seconds(info.spec.connectTimeoutSeconds);
     s->set_ack_timeout_seconds(info.spec.ackTimeoutSeconds);
+    s->set_max_queued_operations(info.spec.maxQueuedOperations);
     if (info.spec.storeAndForward) {
         v1::StoreAndForward* k = s->mutable_store_and_forward();
         k->set_enabled(true);
         k->set_max_messages(info.spec.storeMaxMessages);
+        k->set_window(info.spec.storeWindow);
         k->set_max_bytes(info.spec.storeMaxBytes);
         k->set_when_full(info.spec.storeDropOldest ? v1::WHEN_FULL_DROP_OLDEST : v1::WHEN_FULL_REFUSE);
     }
@@ -445,6 +460,16 @@ void infoTo(const AppConnectionInfo& info, v1::ConnectionInfo& wire) {
     wire.set_oldest_stored_ms(info.oldestStoredMs);
     wire.set_stored_dropped(info.storedDropped);
     wire.set_stored_expired(info.storedExpired);
+    wire.set_reading_held(info.readingHeld);
+    wire.set_read_holds(info.readHolds);
+    wire.set_read_held_ms(info.readHeldMs);
+    for (const auto& r : info.refusedSubscriptions) {
+        v1::RefusedSubscription* one = wire.add_refused_subscriptions();
+        one->set_filter(r.first);
+        one->set_reason(r.second);
+    }
+    wire.set_subscriptions_refused(info.subscriptionsRefused);
+    wire.set_dropped_too_large(info.droppedTooLarge);
     s->set_reconnect(info.spec.reconnectWhenAsked ? v1::RECONNECT_WHEN_ASKED : v1::RECONNECT_AUTOMATIC);
     s->set_primary_check_seconds(info.spec.primaryCheckSeconds);
     switch (info.state) {
@@ -1178,6 +1203,12 @@ public:
         reply->set_dropped_queue_full(status.total.droppedQueueFull);
         reply->set_dropped_expired(status.total.droppedExpired);
         reply->set_dropped_too_large(status.total.droppedTooLarge);
+        reply->set_bytes_in(status.total.publishedBytes);
+        reply->set_bytes_out(status.total.deliveredBytes);
+        reply->set_subscriptions_refused(status.total.subscriptionsRefused);
+        reply->set_retained_refused(status.total.retainedRefused);
+        reply->set_overloaded(_s.server->overloaded());
+        reply->set_overload_refused(status.total.overloadRefused);
         reply->set_refused_connects(status.total.refused);
         reply->set_shards((uint32_t)status.shards);
         reply->set_started_ms(_startedMs);
@@ -1418,7 +1449,7 @@ private:
         options.group = wire.group();
         subscriptionsOf(wire, options);
         options.connection = wire.connection();
-        options.maxInFlight = wire.max_in_flight() ? wire.max_in_flight() : 100;
+        options.maxInFlight = wire.max_in_flight() ? wire.max_in_flight() : 1000;
         options.pick = wire.pick() == v1::PICK_ROUND_ROBIN ? AppPick::RoundRobin : AppPick::Publisher;
         options.events = wire.events();
         options.expirySeconds = wire.expiry_seconds() ? wire.expiry_seconds() : 86400;
@@ -1800,6 +1831,9 @@ public:
         if (_admin) reply->add_features("admin.log");      // Admin.ListLog
         if (_messages) reply->add_features("messages.exclude-filters");   // ConsumeOpen.exclude_filters
         if (_admin) reply->add_features("stats.dropped-by-cause");        // StatsReply.dropped_*
+        if (_admin) reply->add_features("stats.bytes");                   // StatsReply.bytes_in, bytes_out
+        if (_messages) reply->add_features("groups.oldest");              // GroupInfo.oldest_ms
+        if (_connections) reply->add_features("connections.reading-held");   // ConnectionInfo.reading_held, ...
         if (_kafka) reply->add_features("kafka.wait-when-full");          // KafkaKafkaToMqtt.wait_when_full
         reactor->Finish(grpc::Status::OK);
         return reactor;
@@ -2511,6 +2545,7 @@ void edgeInfoTo(const AppSparkplugEdgeNodeInfo& info, v1::SparkplugEdgeNodeInfo&
     s->set_primary_host_id(info.spec.primaryHostId);
     for (const std::string& d : info.spec.devices) s->add_devices(d);
     s->set_history_max(info.spec.historyMax);
+    if (info.spec.replayWindow) s->set_replay_window(info.spec.replayWindow);
     s->set_history_max_bytes(info.spec.historyMaxBytes);
     s->set_history_max_age_ms(info.spec.historyMaxAgeMs);
     s->set_history_rate(info.spec.historyRate);
@@ -2528,6 +2563,8 @@ void edgeInfoTo(const AppSparkplugEdgeNodeInfo& info, v1::SparkplugEdgeNodeInfo&
     wire.set_births(info.births);
     wire.set_history(info.history);
     wire.set_history_lost(info.historyLost);
+    wire.set_replay_lost(info.replayLost);
+    wire.set_too_large_for_server(info.tooLargeForServer);
     for (const std::string& d : info.devicesOnline) wire.add_devices_online(d);
     wire.set_history_bytes(info.historyBytes);
     wire.set_history_dropping(info.historyDropping);
@@ -2568,6 +2605,7 @@ void hostSpecTo(const AppSparkplugHostSpec& spec, v1::SparkplugHostSpec& wire) {
     for (const std::string& g : spec.groups) wire.add_groups(g);
     wire.set_rebirth_on_gap(spec.rebirthOnGap);
     wire.set_reorder_timeout_ms(spec.reorderTimeoutMs);
+    wire.set_metric_limit(spec.metricLimit);
     wire.set_rebirth_min_interval_ms(spec.rebirthMinIntervalMs);
 }
 
@@ -2577,6 +2615,8 @@ void hostInfoTo(const AppSparkplugHostInfo& info, v1::SparkplugHostInfo& wire) {
     wire.set_nodes(info.nodes);
     wire.set_decode_failures(info.decodeFailures);
     wire.set_rebirths_requested(info.rebirthsRequested);
+    wire.set_nodes_refused(info.nodesRefused);
+    wire.set_metrics_refused(info.metricsRefused);
 }
 
 class SparkplugService final : public v1::Sparkplug::CallbackService {
@@ -2602,6 +2642,7 @@ public:
         if (request->has_history_max_bytes()) spec.historyMaxBytes = request->history_max_bytes();
         if (request->has_history_max_age_ms()) spec.historyMaxAgeMs = request->history_max_age_ms();
         if (request->has_history_rate()) spec.historyRate = request->history_rate();
+        if (request->has_replay_window()) spec.replayWindow = request->replay_window();
         spec.rebirthOnHostOnline = request->rebirth_on_host_online();
         std::string error;
         for (const v1::SparkplugMetricDeclaration& d : request->metrics()) {
@@ -2891,6 +2932,7 @@ public:
         spec.groups.assign(request->groups().begin(), request->groups().end());
         spec.rebirthOnGap = request->has_rebirth_on_gap() ? request->rebirth_on_gap() : true;
         if (request->has_reorder_timeout_ms()) spec.reorderTimeoutMs = request->reorder_timeout_ms();
+        if (request->has_metric_limit()) spec.metricLimit = request->metric_limit();
         if (request->has_rebirth_min_interval_ms()) spec.rebirthMinIntervalMs = request->rebirth_min_interval_ms();
         AppSparkplugHostInfo info;
         std::string error;
@@ -3306,6 +3348,8 @@ bool ApiServer::start(const ApiServerConfig& config, const Services& services, s
 
     grpc::EnableDefaultHealthCheckService(true);
     grpc::ServerBuilder builder;
+    builder.SetMaxReceiveMessageSize(config.maxMessageBytes);
+    builder.SetMaxSendMessageSize(config.maxMessageBytes);
     std::vector<std::unique_ptr<int>> ports;
     for (const std::string& address : config.addresses) {
         if (address.compare(0, 5, "unix:") == 0) {

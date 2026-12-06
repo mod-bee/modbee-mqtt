@@ -18,6 +18,7 @@
 #endif
 
 #include <algorithm>
+#include <list>
 #include <set>
 #include <chrono>
 #include <cstdio>
@@ -155,7 +156,6 @@ std::chrono::milliseconds jittered(uint32_t base) {
 // ever. Held only while a large packet needs it (kPacketStartBytes).
 const uint32_t kPacketBytes = 16777216;
 const uint32_t kPacketStartBytes = 65536;
-const uint32_t kLinkPacketBytes = 1114112;  // a Kafka link's: Kafka's 1 MiB record, and the packet around it
 const uint32_t kBackoffMaxMs = 60000;      // the library's reconnectMaximumMs
 // The most messages one poll of a connection hands its groups: room for this
 // many in each, or it is not read (MqttClient reads eight packets a poll).
@@ -242,6 +242,11 @@ std::string toJson(const AppConnectionSpec& s) {
         k.add("key", s.link.key);
         k.add("group", s.link.consumerGroup);
         k.add("stateConnection", s.link.stateConnection);
+        if (s.link.maxMessageBytes) k.add("maxMessageBytes", (long long)s.link.maxMessageBytes);
+        if (s.link.queueMessages) k.add("queueMessages", (long long)s.link.queueMessages);
+        if (s.link.queueBytes) k.add("queueBytes", (long long)s.link.queueBytes);
+        if (s.link.receiveMaximum) k.add("receiveMaximum", (long long)s.link.receiveMaximum);
+        if (s.link.maxRetained) k.add("maxRetained", (long long)s.link.maxRetained);
         o.raw("kafka", k.str());
     }
     o.add("primaryCheck", (long long)s.primaryCheckSeconds);
@@ -250,9 +255,11 @@ std::string toJson(const AppConnectionSpec& s) {
     o.add("maximumPacketSize", (long long)s.maximumPacketSize);
     if (s.connectTimeoutSeconds) o.add("connectTimeout", (long long)s.connectTimeoutSeconds);
     if (s.ackTimeoutSeconds) o.add("ackTimeout", (long long)s.ackTimeoutSeconds);
+    o.add("maxQueuedOperations", (long long)s.maxQueuedOperations);
     if (s.storeAndForward) {
         json::Object k;
         k.add("messages", (long long)s.storeMaxMessages);
+        k.add("window", (long long)s.storeWindow);
         k.add("bytes", (long long)s.storeMaxBytes);
         k.add("dropOldest", s.storeDropOldest);
         o.raw("store", k.str());
@@ -307,6 +314,11 @@ bool fromJson(const json::Value& v, AppConnectionSpec& s) {
         s.link.key = k.str("key");
         s.link.consumerGroup = k.str("group");
         s.link.stateConnection = k.str("stateConnection");
+        s.link.maxMessageBytes = (uint32_t)k.integer("maxMessageBytes");
+        s.link.queueMessages = (uint64_t)k.integer("queueMessages");
+        s.link.queueBytes = (uint64_t)k.integer("queueBytes");
+        s.link.receiveMaximum = (uint32_t)k.integer("receiveMaximum");
+        s.link.maxRetained = (uint32_t)k.integer("maxRetained");
     }
     s.primaryCheckSeconds = (uint32_t)v.integer("primaryCheck", 60);
     s.receiveMaximum = (uint16_t)v.integer("receiveMaximum");
@@ -314,11 +326,13 @@ bool fromJson(const json::Value& v, AppConnectionSpec& s) {
     s.maximumPacketSize = (uint32_t)v.integer("maximumPacketSize");
     s.connectTimeoutSeconds = (uint32_t)v.integer("connectTimeout");
     s.ackTimeoutSeconds = (uint32_t)v.integer("ackTimeout");
+    s.maxQueuedOperations = (uint32_t)v.integer("maxQueuedOperations", 4096);
     if (v.has("store")) {
         const json::Value& k = v["store"];
         s.storeAndForward = true;
         s.storeMaxMessages = (uint64_t)k.integer("messages", 100000);
         s.storeMaxBytes = (uint64_t)k.integer("bytes", 64ll << 20);
+        s.storeWindow = (uint32_t)k.integer("window", 256);
         s.storeDropOldest = k.flag("dropOldest");
     }
     return !s.id.empty() && (!s.servers.empty() || s.thisServer || s.kafka);
@@ -488,8 +502,17 @@ struct AppConnections::EdgeNode {
     // synchronous setting, before the SetValues that caused it is answered;
     // put back in the window when the node starts again, it goes after the
     // next birth as history, as it would have had the process lived.
-    std::vector<ConnectionOutbox::ReplayChange> journal;     // told, not yet written
+    std::vector<ConnectionOutbox::ReplayChange> journal;     // told, not yet looked at
     bool journalFailed = false;                              // said once
+    // WRITTEN ONLY IF IT WAITS (writeJournal(e, false)): a value held in the
+    // window is written to outbox.db only once it has been held
+    // write-after-ms unproven - delivered sooner, as nearly every one is,
+    // it never touches the disk. Every live value went to the disk and was
+    // deleted again a moment later: at 10,000 values a second, 150 GB a day
+    // of an SD card's or eMMC's wear, and most of the server's CPU. Kept
+    // here meanwhile; `written`, what outbox.db holds.
+    std::map<uint64_t, std::pair<ConnectionOutbox::ReplayChange, Clock::time_point>> unwritten;
+    std::set<uint64_t> written;
     static void journaled(void* context, const MqttSparkplugReplayChange& change) {
         EdgeNode& e = *static_cast<EdgeNode*>(context);
         ConnectionOutbox::ReplayChange c;
@@ -764,6 +787,10 @@ struct AppConnections::Connection {
     std::string lastError;
     int64_t sinceMs = 0;
     uint64_t messagesIn = 0, messagesOut = 0;
+    // Reading held for room in its groups (service()): now, times, how long before now.
+    bool held = false;
+    uint64_t holds = 0, heldMs = 0;
+    Clock::time_point heldSince;
 
     MqttState seen = MqttState::Idle;          // the client's state at the last look
     bool attempting = false;                   // a connect() is in progress
@@ -788,6 +815,26 @@ struct AppConnections::Connection {
     uint32_t quotaBackoffMs = 0;
 
     std::map<std::string, uint8_t> subscribed; // what the remote broker has been asked for, with its options
+    // Each SUBSCRIBE and UNSUBSCRIBE asked for a group, followed to its answer
+    // (filterAnswered): one the other broker refused - its subscription quota,
+    // a filter it does not allow - is kept here with why, counted, logged and
+    // said in ConnectionInfo, and asked again at the next change or session.
+    // It was sent and forgotten: the 33rd filter on a broker that takes 32
+    // was never subscribed, and nothing anywhere said so.
+    struct Ticket {
+        Connection* connection;
+        std::string filter;
+        bool unsubscribe;
+    };
+    std::list<Ticket> tickets;
+    std::map<std::string, std::string> refusedFilters;      // filter: why
+    uint64_t subscriptionsRefused = 0;
+    // Messages larger than the other broker takes (its Maximum Packet Size),
+    // never sent: the client's and an edge node's own refusals, as last seen.
+    uint64_t tooLargeSeen = 0;
+    // What a host or edge node on it lost or refused, as last logged (at most a minute apart).
+    uint64_t replayLostSaid = 0, nodesRefusedSaid = 0, metricsRefusedSaid = 0;
+    Clock::time_point lossSaidAt;
     bool filtersChanged = true;
     bool filtersThisSession = false;       // subscribed as this session began
 
@@ -1189,7 +1236,8 @@ void AppConnections::open(Connection& c) {
     // asks. Not saying it let the other broker send a packet the buffer could
     // not hold - the connection failed, and the message came again with the
     // next session, for ever. (MQTT 5 only: 3.1.1 cannot say it.)
-    const uint32_t buffer = c.spec.kafka ? kLinkPacketBytes : kPacketBytes;
+    // A Kafka link's: its largest record (max_message_bytes), and the packet around it.
+    const uint32_t buffer = c.spec.kafka ? c.spec.link.messageBytes() + 65536u : kPacketBytes;
     connection.maximumPacketSize =
         c.spec.maximumPacketSize != 0 ? std::min<uint32_t>(c.spec.maximumPacketSize, buffer) : buffer;
     const AppEndpoint& first = c.endpoint(c.serverIndex);
@@ -1238,7 +1286,9 @@ void AppConnections::open(Connection& c) {
     }
     behaviour.connectTimeoutMs = (mq_time_t)(c.spec.connectTimeoutSeconds ? c.spec.connectTimeoutSeconds : 30) * 1000;
     behaviour.autoReconnect = false;     // the manager decides: which server, and when
-    behaviour.queueCapacity = 256;       // room for store and forward's window as well
+    // What waits to be sent (max_queued_operations), with room for store and
+    // forward's window as well.
+    behaviour.queueCapacity = std::max<size_t>(c.spec.maxQueuedOperations, (size_t)c.spec.storeWindow + 64);
     behaviour.receiveBufferSize = buffer;
     behaviour.transmitBufferSize = buffer;
     behaviour.initialBufferSize = c.spec.kafka ? 0 : kPacketStartBytes;
@@ -1326,7 +1376,11 @@ void AppConnections::startEdgeNode(Connection& c) {
         // it (EdgeNode::journal). What it held when the process ended goes
         // back in first.
         // Nothing older than its history_max_age, as for what the outbox keeps.
-        node.replayWindow(4096, (uint32_t)std::min<uint64_t>(e->spec.historyMaxAgeMs, 0xFFFFFFFFu));
+        // replay_window, or twice its metrics (at least 4096): a 50,000-metric
+        // node changing its values overran a fixed 4,096 in under a second.
+        const size_t window = e->spec.replayWindow ? e->spec.replayWindow
+                                                   : std::max<size_t>(4096, 2 * node.pointCount());
+        node.replayWindow(window, (uint32_t)std::min<uint64_t>(e->spec.historyMaxAgeMs, 0xFFFFFFFFu));
         // Proven every second while it holds values, not every half
         // keep-alive: what was proven is never sent again, and what arrived
         // but was not proven yet goes twice after a link that died. A second
@@ -1377,13 +1431,42 @@ void AppConnections::serviceEdgeNode(Connection& c) {
         e.dropping = false;
         e.droppedSince = 0;
     }
-    writeJournal(e);
+    writeJournal(e, _syncFull);              // sync full: every value at once, as a power cut must lose none
     if (_edgeWatched) announceEdge(e, false);
 }
 
-void AppConnections::writeJournal(EdgeNode& e) {
-    if (e.journal.empty()) return;
-    if (_outbox.replayApply(e.spec.id, e.journal)) {
+void AppConnections::writeJournal(EdgeNode& e, bool now) {
+    const Clock::time_point at = Clock::now();
+    std::vector<ConnectionOutbox::ReplayChange> write;
+    for (ConnectionOutbox::ReplayChange& c : e.journal) {
+        switch (c.kind) {
+            case ConnectionOutbox::ReplayChange::Held:
+                e.unwritten[c.value.serial] = std::make_pair(std::move(c), at);
+                break;
+            case ConnectionOutbox::ReplayChange::Released:
+                // Proven before it was written: neither is.
+                if (e.unwritten.erase(c.value.serial)) break;
+                if (e.written.erase(c.value.serial)) write.push_back(std::move(c));
+                break;
+            case ConnectionOutbox::ReplayChange::Cleared:
+                e.unwritten.clear();
+                e.written.clear();
+                write.push_back(std::move(c));   // and whatever a run before this one left
+                break;
+        }
+    }
+    e.journal.clear();
+    for (auto it = e.unwritten.begin(); it != e.unwritten.end();) {
+        if (!now && at - it->second.second < std::chrono::milliseconds(_journalAfterMs)) {
+            ++it;
+            continue;
+        }
+        e.written.insert(it->first);
+        write.push_back(std::move(it->second.first));
+        it = e.unwritten.erase(it);
+    }
+    if (write.empty()) return;
+    if (_outbox.replayApply(e.spec.id, write)) {
         e.journalFailed = false;
     } else if (!e.journalFailed) {
         // Not kept for another try: told again and again, it grew without
@@ -1406,6 +1489,7 @@ void AppConnections::restoreReplay(EdgeNode& e) {
     MqttSparkplugNode& node = *e.library;
     size_t restored = 0, lost = 0;
     for (const ConnectionOutbox::Replay& r : _outbox.replayHeld(e.spec.id)) {
+        e.written.insert(r.serial);           // on the disk: its release must take it off
         MqttSparkplugValue value;
         value.type = (MqttSparkplugDataType)r.type;
         value.isNull = r.isNull;
@@ -1680,6 +1764,7 @@ void AppConnections::startHost(Connection& c) {
         std::unique_ptr<Host> h(new Host());
         h->spec = one.second;
         h->library.reset(new MqttSparkplugHost(c.client));
+        h->library->metricLimit(h->spec.metricLimit);
         h->library->hostId(h->spec.hostId.c_str());
         h->library->watch(h->spec.groups.empty() ? nullptr : h->spec.groups.front().c_str());
         for (size_t g = 1; g < h->spec.groups.size(); g++) h->library->watchAlso(h->spec.groups[g].c_str());
@@ -1841,23 +1926,134 @@ void AppConnections::subscribeFilters(Connection& c, bool fresh) {
         c.filtersThisSession = true;
     }
     const std::map<std::string, uint8_t> want = _hub.filtersFor(c.spec.id);
+    std::vector<std::string> failed;
     for (const auto& filter : want) {
         auto had = c.subscribed.find(filter.first);
         if (had == c.subscribed.end() || had->second != filter.second) {
-            c.client.subscribeWithOptions(filter.first.c_str(), filter.second);
+            c.tickets.push_back(Connection::Ticket{&c, filter.first, false});
+            const MqttResult r = c.client.subscribeWithOptions(filter.first.c_str(), filter.second,
+                                                               &AppConnections::filterAnswered, &c.tickets.back());
+            if (r != MqttResult::Ok && r != MqttResult::Queued) {
+                c.tickets.pop_back();
+                failed.push_back(filter.first);
+                refuseFilter(c, filter.first, mq_resultName(r), false);
+            }
         }
     }
     for (const auto& filter : c.subscribed) {
-        if (!want.count(filter.first)) c.client.unsubscribe(filter.first.c_str());
+        if (want.count(filter.first)) continue;
+        c.tickets.push_back(Connection::Ticket{&c, filter.first, true});
+        const MqttResult r = c.client.unsubscribe(filter.first.c_str(), &AppConnections::filterAnswered, &c.tickets.back());
+        if (r != MqttResult::Ok && r != MqttResult::Queued) {
+            c.tickets.pop_back();
+            refuseFilter(c, filter.first, mq_resultName(r), true);
+        }
     }
     c.subscribed = want;
+    for (const std::string& f : failed) c.subscribed.erase(f);      // asked again at the next change
+}
+
+// The other broker's answer to a SUBSCRIBE or UNSUBSCRIBE subscribeFilters()
+// sent, on the manager's thread (inside the client's poll()).
+void AppConnections::filterAnswered(void* context, MqttResult result, uint16_t) {
+    Connection::Ticket* ticket = static_cast<Connection::Ticket*>(context);
+    Connection& c = *ticket->connection;
+    const std::string filter = ticket->filter;
+    const bool unsubscribe = ticket->unsubscribe;
+    for (auto it = c.tickets.begin(); it != c.tickets.end(); ++it) {
+        if (&*it == ticket) {
+            c.tickets.erase(it);
+            break;
+        }
+    }
+    if (result == MqttResult::Ok) {
+        if (!unsubscribe) c.refusedFilters.erase(filter);
+        return;
+    }
+    // Asked again at the next change of filters, or session.
+    if (!unsubscribe) {
+        auto had = c.subscribed.find(filter);
+        if (had != c.subscribed.end()) c.subscribed.erase(had);
+    }
+    // The link went, not the broker's answer: the next session asks again.
+    switch (result) {
+        case MqttResult::ConnectionLost: case MqttResult::SessionLost: case MqttResult::NotConnected:
+        case MqttResult::Cancelled: case MqttResult::AckTimeout: case MqttResult::KeepAliveTimeout:
+        case MqttResult::SessionTakenOver:
+            return;
+        default:
+            break;
+    }
+    c.owner->refuseFilter(c, filter, mq_resultName(result), unsubscribe);
+}
+
+void AppConnections::refuseFilter(Connection& c, const std::string& filter, const char* why, bool unsubscribe) {
+    if (!unsubscribe) {
+        const bool said = c.refusedFilters.count(filter) != 0;
+        c.refusedFilters[filter] = why;
+        c.subscriptionsRefused++;
+        if (said) return;                     // once a filter, until it is granted
+    }
+    c.lastError = std::string(unsubscribe ? "unsubscribing from \"" : "a subscription to \"") + filter +
+                  "\" was refused by the other broker: " + why +
+                  (unsubscribe ? "" : " (a subscription quota on its side is the usual reason)");
+    diagnostics::warning("connections", "connection \"%s\": %s\n", c.spec.id.c_str(), c.lastError.c_str());
 }
 
 void AppConnections::service(Connection& c) {
     const Clock::time_point now = Clock::now();
+    // TOO LARGE FOR THE OTHER BROKER: never sent, and it used to vanish without
+    // a word - a 1.9 MB DBIRTH against a 1 MB limit, a gap and a rebirth every
+    // minute. Said in last_error and the log, counted in ConnectionInfo.
+    {
+        const uint64_t tooLarge = (uint64_t)c.client.status().publishTooLarge +
+                                  (c.edge ? (uint64_t)c.edge->library->tooLargeForServer() : 0);
+        if (tooLarge > c.tooLargeSeen) {
+            const uint32_t limit = c.client.capabilities().maximumPacketSize;
+            char why[256];
+            std::snprintf(why, sizeof why,
+                          "%llu message(s) larger than the other broker takes (its Maximum Packet Size: %s) were not sent",
+                          (unsigned long long)(tooLarge - c.tooLargeSeen),
+                          limit ? (std::to_string(limit) + " bytes").c_str() : "this client's buffer");
+            c.lastError = why;
+            diagnostics::warning("connections", "connection \"%s\": %s\n", c.spec.id.c_str(), why);
+            c.tooLargeSeen = tooLarge;
+        }
+        // Counted inside the library, and nowhere else until now.
+        if (now - c.lossSaidAt >= std::chrono::minutes(1)) {
+            bool said = false;
+            if (c.edge && c.edge->library->replayLost() > c.replayLostSaid) {
+                diagnostics::warning("connections", "sparkplug edge node \"%s\": %llu live value(s) its replay window could not "
+                                     "keep - not sent again if the link died unnoticed (replay_window)\n",
+                                     c.edge->spec.id.c_str(),
+                                     (unsigned long long)(c.edge->library->replayLost() - c.replayLostSaid));
+                c.replayLostSaid = c.edge->library->replayLost();
+                said = true;
+            }
+            if (c.host && (c.host->library->nodesRefused() > c.nodesRefusedSaid ||
+                           c.host->library->metricsRefused() > c.metricsRefusedSaid)) {
+                diagnostics::warning("connections", "sparkplug host \"%s\": %llu node(s) it could not follow, %llu message(s) "
+                                     "with more metrics than it takes - refused\n", c.host->spec.id.c_str(),
+                                     (unsigned long long)(c.host->library->nodesRefused() - c.nodesRefusedSaid),
+                                     (unsigned long long)(c.host->library->metricsRefused() - c.metricsRefusedSaid));
+                c.nodesRefusedSaid = c.host->library->nodesRefused();
+                c.metricsRefusedSaid = c.host->library->metricsRefused();
+                said = true;
+            }
+            if (said) c.lossSaidAt = now;
+        }
+    }
     // A group on it that refuses when full, full: nothing more is read until
     // it has room (AppHub::roomFor) - one poll's worth, at the least.
-    c.client.holdReceive(!_hub.roomFor(c.spec.id, kRoomPerPoll));
+    const bool hold = !_hub.roomFor(c.spec.id, kRoomPerPoll);
+    if (hold && !c.held) {
+        c.holds++;
+        c.heldSince = now;
+    } else if (!hold && c.held) {
+        c.heldMs += (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(now - c.heldSince).count();
+    }
+    c.held = hold;
+    c.client.holdReceive(hold);
     c.client.poll();
     if (c.stateReleasing && now >= c.stateReleaseAt) {
         c.stateReleasing = false;
@@ -2064,6 +2260,15 @@ AppConnectionInfo AppConnections::infoOf(const Connection& c) const {
     info.storedDropped = c.storedDropped;
     info.storedExpired = c.storedExpired;
     info.link = c.link;
+    info.readingHeld = c.held;
+    for (const auto& r : c.refusedFilters) info.refusedSubscriptions.push_back(r);
+    info.subscriptionsRefused = c.subscriptionsRefused;
+    info.droppedTooLarge = c.tooLargeSeen;
+    info.readHolds = c.holds;
+    info.readHeldMs = c.heldMs;
+    if (c.held) {
+        info.readHeldMs += (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - c.heldSince).count();
+    }
     if (c.stored != 0) info.oldestStoredMs = const_cast<ConnectionOutbox&>(_outbox).totals(c.spec.id).oldestMs;
     return info;
 }
@@ -2412,7 +2617,7 @@ void AppConnections::store(Connection& c, const AppPublish& message,
 void AppConnections::forward(Connection& c) {
     // A window of kept messages with the client at once, oldest first; the
     // rest wait their turn, in order.
-    const size_t kWindow = 64;
+    const size_t kWindow = c.spec.storeWindow ? c.spec.storeWindow : 256;
     if (c.stored <= c.inClient.size() || c.inClient.size() >= kWindow) return;
     if (Clock::now() < c.forwardAfter) return;          // the other broker's quota, waited out
     const int64_t now = utcNowMs();
@@ -2512,6 +2717,8 @@ AppSparkplugHostInfo hostInfoOf(const AppSparkplugHostSpec& spec, const AppConne
     info.nodes = host->library->nodeCount();
     info.decodeFailures = host->library->decodeFailures();
     info.rebirthsRequested = host->rebirths;
+    info.nodesRefused = host->library->nodesRefused();
+    info.metricsRefused = host->library->metricsRefused();
     return info;
 }
 
@@ -2840,6 +3047,8 @@ AppSparkplugEdgeNodeInfo edgeInfoOf(const AppSparkplugEdgeNodeSpec& spec, const 
     info.births = node.birthCount();
     info.historyLost = e->historyLost;
     info.historyDropping = e->dropping;
+    info.replayLost = node.replayLost();
+    info.tooLargeForServer = node.tooLargeForServer();
     for (const std::string& d : spec.devices) {
         if (node.deviceIsOnline(d.c_str())) info.devicesOnline.push_back(d);
     }
@@ -3360,8 +3569,9 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
             }
         }
         if (!last.empty()) node.publishChanged();
-        // What went live is on the disk before the application hears it went.
-        writeJournal(*e);
+        // What went live and is not proven within write-after-ms goes to the
+        // disk then (serviceEdgeNode): a power cut loses at most that much.
+        writeJournal(*e, _syncFull);
     });
     return found;
 }
@@ -3494,6 +3704,7 @@ void AppConnections::saveHosts() {
         o.raw("groups", json::array(h.groups));
         o.add("rebirthOnGap", h.rebirthOnGap).add("reorderTimeoutMs", (long long)h.reorderTimeoutMs);
         o.add("rebirthMinIntervalMs", (long long)h.rebirthMinIntervalMs);
+        o.add("metricLimit", (long long)h.metricLimit);
         text += (first ? "\n" : ",\n") + o.str();
         first = false;
     }
@@ -3507,6 +3718,7 @@ void AppConnections::saveHosts() {
         o.add("primaryHostId", n.primaryHostId).add("historyMax", (long long)n.historyMax);
         o.add("historyMaxBytes", (long long)n.historyMaxBytes).add("historyMaxAgeMs", (long long)n.historyMaxAgeMs);
         o.add("historyRate", (long long)n.historyRate);
+        if (n.replayWindow) o.add("replayWindow", (long long)n.replayWindow);
         if (n.rebirthOnHostOnline) o.add("rebirthOnHostOnline", true);
         o.raw("devices", json::array(n.devices));
         std::string metrics = "[";
@@ -3556,6 +3768,7 @@ bool AppConnections::loadHosts(std::string& error) {
             n.historyMaxBytes = (uint64_t)v.integer("historyMaxBytes", 0);
             n.historyMaxAgeMs = (uint64_t)v.integer("historyMaxAgeMs", 0);
             n.historyRate = (uint32_t)v.integer("historyRate", 1000);
+            n.replayWindow = (uint32_t)v.integer("replayWindow", 0);
             n.rebirthOnHostOnline = v.flag("rebirthOnHostOnline", false);
             v.strings("devices", n.devices);
             for (const json::Value& d : v["metrics"].items) {
@@ -3603,6 +3816,7 @@ bool AppConnections::loadHosts(std::string& error) {
         h.rebirthOnGap = v.has("rebirthOnGap") ? v.flag("rebirthOnGap") : true;
         h.reorderTimeoutMs = (uint32_t)v.integer("reorderTimeoutMs", 2000);
         h.rebirthMinIntervalMs = (uint32_t)v.integer("rebirthMinIntervalMs", 60000);
+        h.metricLimit = (uint32_t)v.integer("metricLimit", 1048576);
         if (!h.id.empty()) _hosts[h.id] = h;
     }
     return true;

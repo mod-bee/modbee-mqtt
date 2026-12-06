@@ -28,8 +28,8 @@ const int kFlushTimeoutMs = 5000;
 
 class RetainedKafka : public RetainedBackend {
 public:
-    RetainedKafka(const KafkaClusterConfig& cluster, const std::string& topic)
-        : _cluster(cluster), _topic(topic) {}
+    RetainedKafka(const KafkaClusterConfig& cluster, const std::string& topic, long long loadSeconds)
+        : _cluster(cluster), _topic(topic), _loadMs(loadSeconds * 1000) {}
 
     ~RetainedKafka() override {
         _quit = true;
@@ -284,7 +284,7 @@ private:
         bool complete = true;
         if (waiting > 0) {
             rd_kafka_assign(consumer, assignment);
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kLoadTimeoutMs);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(_loadMs);
             // EACH PARTITION ONCE. librdkafka reports the end of a partition
             // every time it reaches it again, so while another server writes
             // to the topic one partition could count twice and the load end
@@ -365,6 +365,7 @@ private:
 
     const KafkaClusterConfig _cluster;
     const std::string _topic;
+    long long _loadMs = 300000;
     rd_kafka_t* _producer = nullptr;
     std::thread _poller;
     std::atomic<bool> _quit{false};
@@ -374,6 +375,6 @@ private:
 } // namespace
 
 std::unique_ptr<RetainedBackend> makeRetainedKafka(const KafkaClusterConfig& cluster,
-                                                   const std::string& topic) {
-    return std::unique_ptr<RetainedBackend>(new RetainedKafka(cluster, topic));
+                                                   const std::string& topic, long long loadSeconds) {
+    return std::unique_ptr<RetainedBackend>(new RetainedKafka(cluster, topic, loadSeconds));
 }

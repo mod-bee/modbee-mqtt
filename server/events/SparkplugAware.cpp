@@ -4,6 +4,7 @@
 // ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
 
 #include "SparkplugAware.h"
+#include "DiagnosticsLog.h"
 
 #include <cstring>
 
@@ -122,7 +123,20 @@ void SparkplugAware::service(uint32_t shard, MqttBroker& broker) {
         routed.payload = spanOf(out.payload);
         routed.qos = MQ_QOS_0;
         routed.retain = true;
-        broker.publishMessage(routed);
-        if (!out.payload.empty()) _kept++;
+        // false: the retained store is full (a delete never is). Counted and
+        // logged, at most once a minute: it used to count as kept.
+        if (broker.publishMessage(routed)) {
+            if (!out.payload.empty()) _kept++;
+        } else if (!out.payload.empty()) {
+            _refused++;
+            const int64_t now = (int64_t)mq_millis();
+            const int64_t said = _refusedSaidAt.load();
+            if (said == 0 || now - said >= 60000) {
+                _refusedSaidAt = now;
+                diagnostics::warning("sparkplug", "sparkplug aware: the retained store is full - %s and %llu other "
+                                     "birth(s) not kept on $sparkplug/certificates (raise broker.max-retained)\n",
+                                     out.topic.c_str(), (unsigned long long)(_refused.load() - 1));
+            }
+        }
     }
 }

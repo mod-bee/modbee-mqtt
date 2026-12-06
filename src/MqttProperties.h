@@ -30,6 +30,7 @@
 // 3.1.1 has no properties at all. That is why this file is reached only from
 // the 5.0 codec and why nothing here is shared.
 
+#include "MqttFeatures.h"   // the host's MQTT_MAX_USER_PROPERTIES, before the default below
 #include "MqttWire.h"
 
 // --- Identifiers, Table 2-4 ---

@@ -29,6 +29,7 @@
 #include "AppHub.h"
 
 #include <atomic>
+#include <deque>
 #include <unordered_map>
 #include <condition_variable>
 #include <cstdint>
@@ -55,6 +56,14 @@ struct GroupStoreConfig {
     // roomFor). Without a bound, a writer slower than the messages arriving
     // held them all in memory until the process was killed for it.
     size_t maxPendingBytes = (size_t)64 << 20;
+    // WRITTEN ONLY IF IT WAITS. A message is written once it has waited this
+    // long unacknowledged; one acknowledged sooner - nearly every one, while
+    // the application keeps up - never touches the disk. Every message used
+    // to be written and deleted a moment later: 36 MB a second at 2,500
+    // messages a second, a disk's wear for nothing. A power cut loses at
+    // most this much of what was not acknowledged. 0: every message at
+    // once (syncFull's, where a power cut must lose nothing).
+    uint32_t writeAfterMs = 5000;
 };
 
 // A group as it was kept, and its messages, oldest first.
@@ -87,14 +96,17 @@ public:
     uint64_t putGroup(const std::string& name, const std::string& connection, const AppConsumeOptions& options,
                       int64_t emptySinceMs);
     uint64_t dropGroup(const std::string& name, const std::string& connection);
+    // The message is shared, not copied: encoded only if it is written.
     uint64_t putMessage(uint64_t id, const std::string& name, const std::string& connection,
-                        const AppMessage& message);
+                        const std::shared_ptr<const AppMessage>& message);
     uint64_t dropMessage(uint64_t id);
 
     // Every change up to this number is on disk.
     uint64_t committed() const { return _committed.load(); }
-    // More waits for the writer than maxPendingBytes.
-    bool behind() const { return _pendingBytes.load(std::memory_order_relaxed) > _config.maxPendingBytes; }
+    // More waits for the writer than maxPendingBytes, past writeAfterMs: it
+    // is not keeping up (what waits writeAfterMs on purpose does not count).
+    bool behind() const { return _overdueBytes.load(std::memory_order_relaxed) > _config.maxPendingBytes; }
+    uint32_t writeAfterMs() const { return _config.writeAfterMs; }
     // Waits, at most `ms`, for every change queued so far.
     bool flush(uint32_t ms);
 
@@ -110,12 +122,16 @@ private:
 
     mutable std::mutex _lock;
     std::condition_variable _wake, _done;
-    std::vector<Change> _queue;
+    // In the order made; _queueBase is the absolute position of its front.
+    std::deque<Change> _queue;
+    uint64_t _queueBase = 0;
     uint64_t _queued = 0;
-    // A message put, not yet written: by id, where it is in _queue - so one
-    // acknowledged before the writer got to it is never written at all.
-    std::unordered_map<uint64_t, size_t> _pendingPut;
-    std::atomic<size_t> _pendingBytes{0};
+    // A message put, not yet written: by id, its absolute position in
+    // _queue - so one acknowledged before the writer took it is never
+    // written at all.
+    std::unordered_map<uint64_t, uint64_t> _pendingPut;
+    std::atomic<size_t> _overdueBytes{0};
+    bool _flushing = false;               // flush(): everything, now
     bool _quit = false;
     std::thread _writer;
     std::atomic<uint64_t> _committed{0};

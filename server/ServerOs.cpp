@@ -11,6 +11,7 @@
 
 #if defined(_WIN32)
     #include <windows.h>
+    #include <psapi.h>
     #include <bcrypt.h>
     #include <direct.h>
     #include <fcntl.h>
@@ -194,6 +195,59 @@ unsigned quotaCpus() {
 }
 } // namespace
 #endif
+
+unsigned long long usableMemoryBytes() {
+    unsigned long long machine = 0;
+#if defined(__linux__)
+    {
+        std::ifstream info("/proc/meminfo");
+        std::string key;
+        unsigned long long kb = 0;
+        std::string unit;
+        while (info >> key >> kb >> unit) {
+            if (key == "MemTotal:") {
+                machine = kb * 1024ull;
+                break;
+            }
+        }
+    }
+    unsigned long long limit = 0;
+    {
+        std::ifstream v2("/sys/fs/cgroup/memory.max");
+        std::string text;
+        if (v2 >> text && text != "max") limit = std::strtoull(text.c_str(), nullptr, 10);
+    }
+    if (limit == 0) {
+        std::ifstream v1("/sys/fs/cgroup/memory/memory.limit_in_bytes");
+        unsigned long long n = 0;
+        if (v1 >> n) limit = n;
+    }
+    if (limit != 0 && (machine == 0 || limit < machine)) return limit;
+    return machine;
+#elif defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof status;
+    if (GlobalMemoryStatusEx(&status)) machine = status.ullTotalPhys;
+    return machine;
+#else
+    return machine;
+#endif
+}
+
+unsigned long long residentBytes() {
+#if defined(__linux__)
+    std::ifstream statm("/proc/self/statm");
+    unsigned long long size = 0, resident = 0;
+    if (statm >> size >> resident) return resident * (unsigned long long)sysconf(_SC_PAGESIZE);
+    return 0;
+#elif defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS counters;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof counters)) return counters.WorkingSetSize;
+    return 0;
+#else
+    return 0;
+#endif
+}
 
 unsigned usableCpus() {
     unsigned count = std::thread::hardware_concurrency();

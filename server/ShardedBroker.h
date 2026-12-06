@@ -221,6 +221,7 @@ struct ShardedBrokerStatus {
 };
 
 class ShardedBroker {
+    std::atomic<bool> _overloaded{false};
 public:
     ShardedBroker();
     ~ShardedBroker();
@@ -246,6 +247,11 @@ public:
 
     // A snapshot, refreshed by each shard about ten times a second.
     ShardedBrokerStatus status() const;
+
+    // OVERLOAD: every shard takes nothing new in while it is set - see
+    // MqttBroker::watchOverload. Set by the server's memory guard.
+    void overloaded(bool on) { _overloaded.store(on, std::memory_order_relaxed); }
+    bool overloaded() const { return _overloaded.load(std::memory_order_relaxed); }
 
     // --- The TLS material, while running ---
 

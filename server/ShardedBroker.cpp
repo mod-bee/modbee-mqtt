@@ -256,6 +256,9 @@ struct ShardedBroker::Shard {
 #endif
     MqttPollSet readiness;
     WakeSignal wake;
+    // Waiting, or about to (run()): only then is it signalled (flushWakes()).
+    std::atomic<bool> sleeping{false};
+    bool sleptLastPass = true;               // its signal was given: read it (drain())
     std::thread thread;
 
     // A TLS context waiting to be swapped in (ShardedBroker::replaceTls), and
@@ -484,11 +487,22 @@ struct ShardedBroker::Shard {
     // One eventfd write per destination per pass, however many envelopes
     // went to it - a write per message would be a system call per message
     // per shard.
+    // ...and only to a shard that is going to sleep, or asleep (`sleeping`,
+    // set just before it waits): one in its pass reads its inbox at the next
+    // pass anyway. A signal to every destination every pass was two
+    // eventfd writes for every message a busy server took in. The fence
+    // pairs with run()'s, so either this sees `sleeping`, or that shard
+    // sees what was posted before it sleeps.
     void flushWakes() {
+        bool any = false;
+        for (size_t to = 0; to < wakePending.size(); to++) any = any || wakePending[to];
+        if (!any) return;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         for (size_t to = 0; to < wakePending.size(); to++) {
             if (!wakePending[to]) continue;
             wakePending[to] = 0;
-            server->_shards[to]->wake.signal();
+            Shard& target = *server->_shards[to];
+            if (target.sleeping.load(std::memory_order_relaxed)) target.wake.signal();
         }
     }
 
@@ -724,7 +738,10 @@ uint32_t ShardedBroker::Shard::forwardToShards(const MqttBrokerRouted& routed, u
 }
 
 void ShardedBroker::Shard::drain(bool stopping) {
-    wake.drain();
+    // Read only when the readiness set said it was signalled (run()), not
+    // every pass - a failed read() 20,000 times a second, otherwise.
+    if (stopping || sleptLastPass) wake.drain();
+    sleptLastPass = false;
     retryOverflow();
 
     size_t handled = 0;
@@ -904,7 +921,21 @@ void ShardedBroker::run(Shard& shard) {
                           (!shard.inboxEmpty() && !shard.inboxWaiting) ||
                           (!shard.overflow.empty() && shard.overflowMoved) ||
                           (_extension && _extension->hasPendingWork(shard.index));
-        shard.readiness.wait(busy ? 0 : 20);
+        if (busy) {
+            shard.readiness.wait(0);
+        } else {
+            // About to sleep: said first, then the inbox looked at again - a
+            // message posted after that look sees `sleeping` and signals.
+            shard.sleeping.store(true, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (shard.inboxEmpty() || shard.inboxWaiting) shard.readiness.wait(20);
+            shard.sleeping.store(false, std::memory_order_relaxed);
+        }
+        // Its signal is read when the set says it was given (level-triggered:
+        // one not read now is said again at the next wait).
+        for (size_t i = 0; i < shard.readiness.readyCount(); i++) {
+            if (shard.readiness.readyToken(i) == kWakeToken) shard.sleptLastPass = true;
+        }
     }
 
     // SHUTTING DOWN, in an order that loses nothing. Stop accepting; end the
@@ -1166,6 +1197,7 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
 #endif
 
         s.broker.begin(s.config);
+        s.broker.watchOverload(&_overloaded);
         s.broker.setAcceptLimit(_connectRate.get());
         if (config.plain && listens) s.broker.addListener(s.listener);
 #if MQTT_TLS_SOCKETS
@@ -1839,10 +1871,15 @@ ShardedBrokerStatus ShardedBroker::status() const {
         t.takeovers += s.takeovers;
         t.published += s.published;
         t.delivered += s.delivered;
+        t.publishedBytes += s.publishedBytes;
+        t.deliveredBytes += s.deliveredBytes;
         t.dropped += s.dropped;
         t.droppedQueueFull += s.droppedQueueFull;
         t.droppedExpired += s.droppedExpired;
         t.droppedTooLarge += s.droppedTooLarge;
+        t.subscriptionsRefused += s.subscriptionsRefused;
+        t.retainedRefused += s.retainedRefused;
+        t.overloadRefused += s.overloadRefused;
         t.protocolErrors += s.protocolErrors;
         t.keepAliveTimeouts += s.keepAliveTimeouts;
         t.willsPublished += s.willsPublished;

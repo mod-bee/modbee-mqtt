@@ -4,6 +4,7 @@
 // ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
 
 #include "BrokerEvents.h"
+#include <cstring>
 
 #include <chrono>
 #include <cstdio>
@@ -147,7 +148,12 @@ DiagnosticsEntry BrokerEvents::entryFor(const MqttBrokerClientEvent& e) {
         break;
     case MqttBrokerClientEventKind::ConnectRefused:
         out.reasonCode = e.reasonCode;
-        if (e.reasonCode == MQ_REASON_CLIENT_IDENTIFIER_NOT_VALID) {
+        // The broker's own reason, given with the event ("why:..."; "gate:...":
+        // the login gate's, which logs it itself, with more).
+        if (detail.compare(0, 4, "why:") == 0 || detail.compare(0, 5, "gate:") == 0) {
+            out.reason = named(e.reasonCode, MQ_PKT_CONNACK, detail.substr(detail.find(':') + 1).c_str());
+            if (!listener.empty()) out.detail = "through listener " + listener;
+        } else if (e.reasonCode == MQ_REASON_CLIENT_IDENTIFIER_NOT_VALID) {
             out.reason = named(e.reasonCode, MQ_PKT_CONNACK,
                                "the client id is held - a session of another login has it");
             out.detail = "held by login \"" + detail + "\"";
@@ -194,7 +200,12 @@ void BrokerEvents::prepare(uint32_t shard, MqttBroker& broker) {
 
 void BrokerEvents::onEvent(void* context, const MqttBrokerClientEvent& event) {
     Shard& shard = *static_cast<Shard*>(context);
-    if (DiagnosticsLog* log = shard.owner->_diagnostics.load(std::memory_order_acquire)) log->record(entryFor(event));
+    // A login the gate refused is in the log already, from the gate, with its reason in full.
+    const bool gateLogged = event.kind == MqttBrokerClientEventKind::ConnectRefused && event.detail.length >= 5 &&
+                            std::memcmp(event.detail.data, "gate:", 5) == 0;
+    if (DiagnosticsLog* log = shard.owner->_diagnostics.load(std::memory_order_acquire)) {
+        if (!gateLogged) log->record(entryFor(event));
+    }
     if (!shard.owner->enabled()) return;
     // A connection refused before it had a session has no client to speak of - except one whose TLS handshake
     // failed, which never had a client id to give: its address is what there is.

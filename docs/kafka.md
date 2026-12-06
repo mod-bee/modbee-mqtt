@@ -693,12 +693,12 @@ modbee-mqtt kafka status
 
 | Section | Keys |
 | --- | --- |
-| `broker:` | `address`, `plain`, `port`, `tls: {port, cert, key, client-ca, client-certificates, cert-pem, key-pem, client-ca-pem}` ([below](#tls-for-mqtt)), `shards`, `max-connections`, `max-connect-rate`, `receive-maximum`, `topic-alias-maximum`, `max-sessions`, `max-listener-connections`, `listeners: [{name, port, cert, key, client-ca, cert-pem, key-pem, client-ca-pem, client-certificates, max-connections}]` ([below](#named-listeners)), `max-session-expiry`, `connect-timeout`, `max-keepalive`, `max-packet`, `queue-bytes`, `queue-bytes-total`, `queue`, `subscriptions`, `max-retained`, `pin-threads`, `status-every` |
+| `broker:` | `address`, `plain`, `port`, `tls: {port, cert, key, client-ca, client-certificates, cert-pem, key-pem, client-ca-pem}` ([below](#tls-for-mqtt)), `shards`, `max-connections`, `max-connect-rate`, `receive-maximum`, `topic-alias-maximum`, `max-sessions`, `max-listener-connections`, `listeners: [{name, port, cert, key, client-ca, cert-pem, key-pem, client-ca-pem, client-certificates, max-connections}]` ([below](#named-listeners)), `max-session-expiry`, `connect-timeout`, `max-keepalive`, `max-packet`, `queue-bytes`, `queue-bytes-total`, `queue`, `subscriptions`, `internal-queue`, `internal-queue-bytes`, `mailbox`, `memory-limit-percent`, `max-retained`, `pin-threads`, `status-every` ([sizes and safeguards](#sizes-and-safeguards)) |
 | `authentication:` | `database`: device logins in SQLite, managed live ([logins.md](logins.md)), with `username`/`password` (or `password-file`) as the admin. Without `database`: `username`/`password` and `users:` are a fixed set of logins. Any login makes logging in required. `certificate-login`: a verified client certificate logs in as the login its CN names ([logins.md](logins.md#logging-in-with-a-certificate)). `default-topics`: `all` (default) or `none` - what a database login with no rules may use ([logins.md](logins.md#what-a-device-may-do)) |
 | `authentication: authority:` | Logins decided by your application over the Application API: `timeout-ms` (2000), `stale-for` (86400 s), `cache-size`, `max-pending` ([app-api.md](app-api.md#logins-decided-by-your-application)) |
-| `api:` | The Application API: `grpc` (`unix:<path>`, `tcp://<host>:<port>`), `tls: {cert, key, client-ca}`, `token` or `token-file`, `plain` (TCP without TLS where only this machine or a private network reaches it, the token still required), `max-queued` (100000 per consumer group), `state-directory` (`/var/lib/modbee`, where managed connections, and Kafka changes made live, are kept), `rest` (the Admin calls as JSON on the metrics listener; off loopback only with a token) ([app-api.md](app-api.md)) |
-| `retained:` | `store` (`memory`, `file` or `kafka`), `file` (default `/var/lib/modbee/retained.db`), `topic` (default `modbee-retained`), `cluster` |
-| `sessions:` | `store` (`memory` or `file`), `directory` (default `/var/lib/modbee/sessions`), `sync` (`normal` or `full`) ([docker.md](docker.md#sessions)) |
+| `api:` | The Application API: `grpc` (`unix:<path>`, `tcp://<host>:<port>`), `tls: {cert, key, client-ca}`, `token` or `token-file`, `plain` (TCP without TLS where only this machine or a private network reaches it, the token still required), `max-queued` (100000 per consumer group), `max-message-mb` (64: the largest call either way, gRPC and REST), `state-directory` (`/var/lib/modbee`, where managed connections, and Kafka changes made live, are kept), `rest` (the Admin calls as JSON on the metrics listener; off loopback only with a token) ([app-api.md](app-api.md)) |
+| `retained:` | `store` (`memory`, `file` or `kafka`), `file` (default `/var/lib/modbee/retained.db`), `save-after-ms` (2000: `file` writes the topics changed since the last save, each once, this long after the first change), `topic` (default `modbee-retained`), `cluster`, `kafka-load-seconds` (300: how long the start waits to read the topic back) |
+| `sessions:` | `store` (`memory` or `file`), `directory` (default `/var/lib/modbee/sessions`), `sync` (`normal` or `full`) ([docker.md](docker.md#sessions)), `write-after-ms` (5000), `write-behind-mb` (256) - see [what is written to the disk](#what-is-written-to-the-disk) |
 | `metrics:` | `enabled`, `address`, `port` (default 9464) |
 | `events:` | `enabled`: publish what clients do on `$modbee/events/...` ([events.md](events.md)) |
 | `diagnostics:` | The diagnostics log: `enabled` (`true`), `keep-days` (`7`), `max-size-mb` (`100`), `max-rows` (`1000000`), `file` (`""`: in the data folder) ([diagnostics.md](diagnostics.md)) |
@@ -804,6 +804,53 @@ the same from the command line ([cli.md](cli.md#serving)), and
   ([settings.md](settings.md)).
 
 ---
+
+## Sizes and safeguards
+
+Every limit has a setting - a `serve` flag, the same key in `broker:`, and
+the Application API where it can change while the server runs - and a
+default sized for a server, not a device:
+
+| Setting (flag / `broker:` key) | Default | What it is |
+| --- | --- | --- |
+| `max-packet` | 16 MiB | The largest packet taken - a Sparkplug birth of tens of thousands of metrics is megabytes. Buffers start small and grow only for a packet that needs one |
+| `subscriptions` | 1024 | Per session. Slots grow sixteen at a time as a session subscribes |
+| `queue`, `queue-bytes` | 1000, 16 MiB | What one session holds |
+| `queue-bytes-total` | a quarter of the memory it may use | What every session holds together (`-1`, the default; `0`: no cap) |
+| `internal-queue`, `internal-queue-bytes` | 1,000,000, a quarter of memory (at least 256 MB) | Each of the server's own connections to itself - a Sparkplug host on `this_server`, a consumer group's connection held back - with no subscription limit |
+| `mailbox` | 262144 | Messages one shard holds for the others |
+| `max-retained` | 100000 | Retained topics, the whole server |
+| `memory-limit-percent` | 85 | THE MEMORY GUARD, below |
+| `max-sessions-per-login`, `max-session-expiry`, `connect-timeout`, `group-queue`, `write-after-ms`, `write-behind-mb`, `retained-save-after-ms` | | As their keys in `authentication:`, `broker:`, `api: max-queued`, `sessions:` and `retained:` |
+
+"The memory it may use" is the container's memory limit when it has one,
+else the machine's; shards default to the CPUs it may use the same way.
+
+**The memory guard.** Past `memory-limit-percent` of the memory the server
+may use, it takes nothing new in: new connections wait in the kernel's
+backlog, a QoS 1 or 2 publish is refused with 0x97 (Quota exceeded - the
+client keeps it and sends it again; at MQTT 3.1.1, which has no reason code,
+the connection is closed and the client sends it again when it is back) and
+a QoS 0 publish is dropped. Acknowledgements and deliveries go on, so the
+queues drain; ten points under, it takes everything again. Every refusal is
+counted (`Admin.Stats` `overloaded`, `overload_refused`;
+`modbee_overload_refused_total`) and both changes are in the diagnostics log.
+A server is slowed at its limit, never killed for its memory. `0` turns it
+off.
+
+### What is written to the disk
+
+Nothing for a message that is delivered and acknowledged promptly. A
+consumer group's message (`--data`, or `sessions: store: file`) and an edge
+node's live value are written only once they have waited `write-after-ms`
+(5 s) unconfirmed - a backlog, an application that has stopped - so a server
+whose applications keep up writes almost nothing however many messages it
+carries, and a power cut loses at most that much of what was unconfirmed.
+`sessions: sync: full` writes everything at once instead, before it is
+acknowledged. Retained messages (`retained: store: file`) are written as
+they change, each changed topic once every `save-after-ms`, never the whole
+set. Store and forward (a connection's `store_and_forward`) writes every
+message it holds - that is what it is for.
 
 ## Metrics
 

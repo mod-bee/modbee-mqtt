@@ -1570,7 +1570,10 @@ void MqttClient::serviceQueue() {
                 _session.releaseControlId(packetId);   // no-op unless it was one
                 _session.releasePacketId(packetId);
             }
-            if (op->kind == MqttOpKind::Publish) _status.publishFailures++;
+            if (op->kind == MqttOpKind::Publish) {
+                _status.publishFailures++;
+                _status.publishTooLarge++;
+            }
             _operations.concludeByOpId(op->opId, MqttResult::PacketTooLarge);
             continue;
         }
@@ -1627,7 +1630,10 @@ void MqttClient::serviceQueue() {
             // holds the queue's head for ever. It is OUR limit rather than the
             // peer's, which is what PacketTooLarge means: raise bufferSize().
             if (needed > _link.transmitLimit()) {
-                if (op->kind == MqttOpKind::Publish) _status.publishFailures++;
+                if (op->kind == MqttOpKind::Publish) {
+                    _status.publishFailures++;
+                    _status.publishTooLarge++;
+                }
                 _operations.concludeByOpId(op->opId, MqttResult::PacketTooLarge);
                 continue;
             }

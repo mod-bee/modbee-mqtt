@@ -73,6 +73,7 @@
 #include <vector>
 
 #if defined(MQTT_PLATFORM_HOST)
+#include <atomic>
 #include <memory>
 #include "../transport/MqttPollSet.h"
 #endif
@@ -407,6 +408,16 @@ struct MqttBrokerStatus {
     uint32_t droppedQueueFull = 0;   //   a session's queue (messages or bytes) was full
     uint32_t droppedExpired = 0;     //   its Message Expiry Interval ran out while it waited
     uint32_t droppedTooLarge = 0;    //   larger than the client's Maximum Packet Size, or our buffer
+    uint32_t subscriptionsRefused = 0;  // past a session's subscription quota (SUBACK 0x97), or not restored
+    uint64_t overloadRefused = 0;       // publishes refused (0x97) or dropped (QoS 0) while overloaded
+    uint32_t retainedRefused = 0;       // a retained message (or a Will's) the full retained store did not keep
+#if defined(MQTT_PLATFORM_HOST)
+    // Payload bytes of what `published` and `delivered` count: data in and
+    // out, Sparkplug and all, for an application that would otherwise have to
+    // subscribe to everything to add it up.
+    uint64_t publishedBytes = 0;
+    uint64_t deliveredBytes = 0;
+#endif
     uint32_t protocolErrors = 0;
     uint32_t keepAliveTimeouts = 0;
     uint32_t willsPublished = 0;
@@ -715,6 +726,13 @@ public:
     void onMessage(MqttBrokerTapFn handler, void* context);
     void onConnection(MqttBrokerConnectionFn handler, void* context);
     void onClientEvent(MqttBrokerClientEventFn handler, void* context);
+#if defined(MQTT_PLATFORM_HOST)
+    // While *flag is true the broker takes nothing new in - no connection, no
+    // publish (QoS 1/2 refused 0x97, QoS 0 dropped) - and goes on sending and
+    // reading acknowledgements. Set by whoever watches the memory: a server
+    // near the memory it may use. Null: never.
+    void watchOverload(const std::atomic<bool>* flag) { _overload = flag; }
+#endif
 
 #if defined(MQTT_PLATFORM_HOST)
     // --- One broker per core; see the hook types above ---
@@ -872,6 +890,10 @@ private:
     MqttBrokerConnectionFn _onConnection = nullptr;
     void* _connectionContext = nullptr;
     MqttBrokerClientEventFn _onClientEvent = nullptr;
+#if defined(MQTT_PLATFORM_HOST)
+    const std::atomic<bool>* _overload = nullptr;
+    bool _listenerReady = true;      // the readiness set said a listener has a connection waiting
+#endif
     void* _clientEventContext = nullptr;
     void clientEvent(MqttBrokerClientEventKind kind, const MqttBrokerSession& session,
                      const MqttSpan& filter, uint8_t qos, uint8_t reasonCode,

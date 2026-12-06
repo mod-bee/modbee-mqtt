@@ -15,6 +15,8 @@
 // signal() from any thread; drain() on the thread that waits, before it
 // looks for the work, so a signal that arrives after the drain wakes it again.
 
+#include <atomic>
+
 class WakeSignal {
 public:
     WakeSignal() = default;
@@ -33,4 +35,7 @@ public:
 
 private:
     int _handle = -1;
+    std::atomic<bool> _pending{false};    // the descriptor holds a signal (signal(), drain())
+    void raise();                         // the write
+    bool consume();                       // the read
 };

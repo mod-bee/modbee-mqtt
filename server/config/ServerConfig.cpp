@@ -558,12 +558,16 @@ void readBroker(Loader& loader, Section broker, BrokerSection& out) {
     if (broker.integer("max-packet", n, 64, 268435455)) out.maxPacket = (uint32_t)n;
     if (broker.integer("queue", n, 1, 1000000)) out.queue = (size_t)n;
     broker.integer("queue-bytes", out.queueBytes, 0, 1LL << 40);
-    broker.integer("queue-bytes-total", out.queueBytesTotal, 0, 1LL << 44);
-    if (broker.integer("subscriptions", n, 1, 100000)) out.subscriptions = (size_t)n;
+    broker.integer("queue-bytes-total", out.queueBytesTotal, -1, 1LL << 44);
+    if (broker.integer("subscriptions", n, 1, 1000000)) out.subscriptions = (size_t)n;
+    broker.integer("internal-queue", out.internalQueue, 1000, 100000000);
+    broker.integer("internal-queue-bytes", out.internalQueueBytes, -1, 1LL << 44);
+    broker.integer("mailbox", out.mailbox, 4096, 1LL << 28);
+    broker.integer("memory-limit-percent", out.memoryLimitPercent, 0, 99);
     broker.integer("max-session-expiry", out.maxSessionExpiry, 0, 4294967295LL);
     broker.integer("connect-timeout", out.connectTimeout, 1, 300);
     broker.integer("max-keepalive", out.maxKeepAlive, 0, 65535);
-    if (broker.integer("max-retained", n, 0, 10000000)) out.maxRetained = (size_t)n;
+    if (broker.integer("max-retained", n, 0, 100000000)) out.maxRetained = (size_t)n;
     broker.flag("pin-threads", out.pinThreads);
     broker.integer("status-every", out.statusEvery, 0, 86400);
     broker.finish();
@@ -1088,6 +1092,7 @@ bool loadServerConfig(const std::string& yamlText, const ConfigSource& source,
     api.secret("token", out.api.token);
     api.flag("plain", out.api.plain);
     api.integer("max-queued", out.api.maxQueued, 1, 100000000);
+    api.integer("max-message-mb", out.api.maxMessageMb, 4, 1024);
     api.text("state-directory", out.api.stateDirectory);
     api.flag("rest", out.api.rest);
     if (api.present()) api.finish();
@@ -1183,6 +1188,8 @@ bool loadServerConfig(const std::string& yamlText, const ConfigSource& source,
     retained.text("file", out.retained.file);
     retained.text("topic", out.retained.topic);
     retained.text("cluster", out.retained.cluster);
+    retained.integer("save-after-ms", out.retained.saveAfterMs, 0, 3600000);
+    retained.integer("kafka-load-seconds", out.retained.kafkaLoadSeconds, 5, 86400);
     retained.finish();
 
     // Read whether or not the section is there, so MODBEE_SESSIONS_STORE=file
@@ -1197,6 +1204,8 @@ bool loadServerConfig(const std::string& yamlText, const ConfigSource& source,
     static const char* const kSyncs[] = {"normal", "full", nullptr};
     std::string sync;
     if (sessions.choice("sync", sync, kSyncs)) out.sessions.syncFull = sync == "full";
+    sessions.integer("write-after-ms", out.sessions.writeAfterMs, 0, 3600000);
+    sessions.integer("write-behind-mb", out.sessions.writeBehindMb, 1, 1LL << 20);
     sessions.finish();
 
     Section kafka = top.child("kafka");

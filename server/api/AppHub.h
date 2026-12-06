@@ -169,6 +169,10 @@ struct AppGroupInfo {
     std::vector<uint8_t> subscribeOptions;       // one per filter
     uint32_t members = 0;
     uint64_t queued = 0, inFlight = 0, refused = 0;
+    // When the broker took the oldest message it holds - waiting for a
+    // member, assigned to one, or sent and not acknowledged (ms since 1970
+    // UTC); 0 when it holds none. How far behind its application is, in time.
+    int64_t oldestMs = 0;
 };
 
 struct AppHubConfig {
@@ -177,6 +181,11 @@ struct AppHubConfig {
     std::string directory;                       // set: named groups are kept in <directory>/groups.db
     bool syncFull = false;                       // and every commit reaches the disk first
     size_t maxPendingBytes = (size_t)64 << 20;   // waiting for the writer, past which the kept groups take no more
+    // A kept group's message is written once it has waited this long
+    // unacknowledged (GroupStore::writeAfterMs), and a QoS 1/2 publisher's
+    // PUBACK no longer waits for the disk. syncFull: 0 - every one written
+    // at once, the PUBACK after it, as a power cut must lose nothing.
+    uint32_t writeAfterMs = 5000;
 };
 
 struct AppHubStatus {

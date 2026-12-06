@@ -66,8 +66,6 @@ void MetricsEndpoint::stop() {
 
 namespace {
 
-// A REST body is a login, a key, a connection or a message: well under this.
-const size_t kMaxBody = 1024 * 1024;
 
 std::string lowered(std::string text) {
     for (char& c : text) c = (char)std::tolower((unsigned char)c);
@@ -80,7 +78,7 @@ struct Request {
 };
 
 // The request line, the two headers wanted and the body, or false.
-bool readRequest(int client, Request& request) {
+bool readRequest(int client, Request& request, size_t maxBody) {
     std::string data;
     char chunk[4096];
     size_t headEnd = std::string::npos;
@@ -115,7 +113,7 @@ bool readRequest(int client, Request& request) {
         }
         at = end + 2;
     }
-    if (length > kMaxBody) {
+    if (length > maxBody) {
         request.tooLarge = true;
         return true;
     }
@@ -152,7 +150,7 @@ void MetricsEndpoint::serve() {
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof timeout);
         setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof timeout);
         Request request;
-        const bool got = readRequest(client, request);
+        const bool got = readRequest(client, request, _maxBody);
         const std::string& target = request.target;
         auto is = [&](const char* method, const char* path) {
             const size_t n = std::strlen(path);
@@ -235,6 +233,11 @@ void renderBrokerMetrics(const ShardedBrokerStatus& s, std::string& out) {
     metric(out, "modbee_takeovers_total", "counter", "Sessions taken over by a new connection.", t.takeovers);
     metric(out, "modbee_messages_published_total", "counter", "PUBLISHes accepted from clients.", t.published);
     metric(out, "modbee_messages_delivered_total", "counter", "PUBLISHes sent to clients.", t.delivered);
+    metric(out, "modbee_messages_published_bytes_total", "counter", "Payload bytes of the PUBLISHes accepted.", t.publishedBytes);
+    metric(out, "modbee_messages_delivered_bytes_total", "counter", "Payload bytes of the PUBLISHes sent.", t.deliveredBytes);
+    metric(out, "modbee_subscriptions_refused_total", "counter", "Subscriptions past a session's quota (SUBACK 0x97).", t.subscriptionsRefused);
+    metric(out, "modbee_retained_refused_total", "counter", "Retained messages the full retained store did not keep.", t.retainedRefused);
+    metric(out, "modbee_overload_refused_total", "counter", "Publishes refused or dropped while the memory guard held.", t.overloadRefused);
     metric(out, "modbee_messages_dropped_total", "counter", "Deliveries dropped, every cause.", t.dropped);
     metric(out, "modbee_messages_dropped_queue_full_total", "counter", "Deliveries a full session queue could not take.", t.droppedQueueFull);
     metric(out, "modbee_messages_dropped_expired_total", "counter", "Deliveries whose Message Expiry Interval ran out while they waited.", t.droppedExpired);

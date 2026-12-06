@@ -218,7 +218,7 @@ message ConsumeOpen {
   string group = 1;
   repeated string filters = 2;     // MQTT filters; a $ topic only when named ("$modbee/events/#")
   string connection = 3;           // "" the broker's own clients; else a managed connection's id
-  uint32 max_in_flight = 4;        // unacknowledged deliveries this member holds at once (default 100)
+  uint32 max_in_flight = 4;        // unacknowledged deliveries this member holds at once (default 1000)
   Pick pick = 5;
   bool events = 6;                 // also the client events of the clients whose messages it gets
   uint32 expiry_seconds = 7;       // a named group with no member is kept this long (default 86400)
@@ -415,6 +415,13 @@ message GroupInfo {
   uint64 in_flight = 6;
   uint64 refused = 7;              // publishers refused because it was full
   repeated Subscription subscriptions = 8; // every filter, with how it is subscribed (a managed connection's)
+  // When the broker took the oldest message the group holds - waiting, assigned or not yet acknowledged (ms since
+  // 1970 UTC); 0 when it holds none. How far behind its application is, in time.
+  int64 oldest_ms = 9;
+}
+message RefusedSubscription {
+  string filter = 1;
+  string reason = 2;
 }
 message DeleteGroupRequest {
   string group = 1;
@@ -518,6 +525,9 @@ message SparkplugEdgeNodeSpec {
   // this birth - at most once a second, hosts arriving together sharing it - so a node serving several hosts, none of
   // them its primary, is learnt by one that comes online later. Off: born once a session, as Sparkplug says.
   bool rebirth_on_host_online = 13;
+  // Live values kept until their delivery is proven, to go again as history if the link died unnoticed (default:
+  // twice its metrics, at least 4096). Past it the oldest is let go, counted in replay_lost.
+  optional uint32 replay_window = 14;
 }
 // A Template definition the edge node publishes in its NBIRTH: the type of a PLC struct or UDT - its members (name,
 // datatype, default value; a member may itself be a Template instance, an array or a DataSet) and its parameters.
@@ -559,6 +569,10 @@ message SparkplugEdgeNodeInfo {
   uint64 history_bytes = 9;        // what `history` takes on disk
   bool history_dropping = 10;      // a limit has dropped the oldest since what it kept was last empty
   bool deleted = 11;               // WatchEdgeNodes: it was deleted (only spec.id is set)
+  // Live values its replay window could not keep (replay_window full, or a text value): not sent again if the link
+  // died unnoticed. And births or data refused for being larger than the server takes.
+  uint64 replay_lost = 12;
+  uint64 too_large_for_server = 13;
 }
 message SparkplugEdgeNodeList {
   repeated SparkplugEdgeNodeInfo edge_nodes = 1;
@@ -620,6 +634,8 @@ message SparkplugHostSpec {
   optional bool rebirth_on_gap = 5; // ask for rebirths as above; absent: true
   optional uint32 reorder_timeout_ms = 6;        // how long a gap waits for the missing message (default 2000; 0: none)
   optional uint32 rebirth_min_interval_ms = 7;   // per node (default 60000)
+  // Metrics it follows per node (default 1048576): a message carrying more is refused, counted in metrics_refused.
+  optional uint32 metric_limit = 8;
 }
 message SparkplugHostRef {
   string id = 1;
@@ -630,6 +646,9 @@ message SparkplugHostInfo {
   uint64 nodes = 3;
   uint64 decode_failures = 4;
   uint64 rebirths_requested = 5;
+  // Nodes it could not follow (its node limit), and messages refused for carrying more metrics than it takes.
+  uint64 nodes_refused = 6;
+  uint64 metrics_refused = 7;
 }
 message SparkplugHostList {
   repeated SparkplugHostInfo hosts = 1;
@@ -1058,6 +1077,9 @@ message ConnectionSpec {
   // 120): on a slow link a message waits behind others, and giving up early sends it again on a link only busy.
   uint32 connect_timeout_seconds = 21;
   uint32 ack_timeout_seconds = 22;
+  // Publishes, subscribes and unsubscribes the connection holds waiting to be sent (default 4096): past it Publish
+  // is refused (queue full) rather than held without bound.
+  uint32 max_queued_operations = 23;
 }
 
 message KafkaLink {
@@ -1071,6 +1093,15 @@ message KafkaLink {
   // so the host's online STATE is published there and its Will is the offline one. The STATE topic is then not
   // written to Kafka.
   string state_connection = 7;
+  // Its sizes (0: the default). max_message_bytes: the largest message either way (1048576 - Kafka's own default
+  // record size; more needs the topic's max.message.bytes raised too). queue_messages and queue_bytes: what its broker
+  // holds for the connection before the link stops reading Kafka (50000, 67108864). receive_maximum: publishes on it
+  // in flight, each waiting for Kafka (4096). max_retained: retained messages its records may keep (10000).
+  uint32 max_message_bytes = 8;
+  uint64 queue_messages = 9;
+  uint64 queue_bytes = 10;
+  uint32 receive_maximum = 11;
+  uint32 max_retained = 12;
 }
 
 // What a Kafka link is doing.
@@ -1098,6 +1129,8 @@ message StoreAndForward {
   uint64 max_messages = 2;         // default 100000
   uint64 max_bytes = 3;            // topics and payloads; default 67108864
   WhenFull when_full = 4;
+  // Kept messages in flight to the other broker at once, waiting for its acknowledgement (default 256, at most 256).
+  uint32 window = 5;
 }
 
 enum WhenFull {
@@ -1149,6 +1182,19 @@ message ConnectionInfo {
   uint64 stored_dropped = 12;      // given up to make room (WHEN_FULL_DROP_OLDEST)
   uint64 stored_expired = 13;      // their Message Expiry Interval ran out while they waited
   KafkaLinkStatus kafka = 14;      // spec.kafka: its link
+  // Reading held back: a group on it that refuses when full is full - the application is behind - and what it is
+  // behind by waits in the other broker's queue for the session, or in Kafka. Now; times since the connection was
+  // made; milliseconds held in all.
+  bool reading_held = 15;
+  uint64 read_holds = 16;
+  uint64 read_held_ms = 17;
+  // Filters of its groups the other broker refused (its subscription quota, a filter it does not allow), with why;
+  // asked for again at the next change of filters or session. And refusals in all since it was made.
+  repeated RefusedSubscription refused_subscriptions = 18;
+  uint64 subscriptions_refused = 19;
+  // Messages larger than the other broker takes (its Maximum Packet Size), never sent - a Sparkplug birth among them;
+  // last_error says so too.
+  uint64 dropped_too_large = 20;
 }
 
 enum ConnectionState {
@@ -1503,4 +1549,12 @@ message StatsReply {
   uint64 dropped_queue_full = 16;  // a session's queue (messages or bytes) was full
   uint64 dropped_expired = 17;     // its Message Expiry Interval ran out while it waited
   uint64 dropped_too_large = 18;   // larger than the client's Maximum Packet Size
+  uint64 bytes_in = 19;            // payload bytes of messages_in: every publish, Sparkplug and all
+  uint64 bytes_out = 20;           // payload bytes of messages_out
+  uint64 subscriptions_refused = 21;  // past a session's subscription quota (SUBACK 0x97), or not restored over it
+  uint64 retained_refused = 22;    // retained messages (Wills' too) the full retained store did not keep
+  // The memory guard (broker.memory-limit-percent): whether it is taking nothing new in now, and the publishes it
+  // refused (0x97) or dropped (QoS 0) while it was.
+  bool overloaded = 23;
+  uint64 overload_refused = 24;
 }

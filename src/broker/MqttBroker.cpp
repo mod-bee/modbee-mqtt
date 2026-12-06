@@ -35,7 +35,13 @@ const size_t kDeliveriesPerPass = 256;
 // How many waiting connections one poll may accept, per listener. See
 // acceptNew(): one at a time made a connection storm O(N squared), a drain
 // would starve the devices already connected, and a bound is neither.
+// A host takes more a pass: a reconnect storm of thousands is otherwise
+// sixteen a pass, each pass a full loop of every connection.
+#if defined(MQTT_PLATFORM_HOST)
+const size_t kAcceptsPerPoll = 64;
+#else
 const size_t kAcceptsPerPoll = 16;
+#endif
 
 // Where a connection's buffers start when slots are not reserved up front:
 // enough for a CONNECT, the acknowledgements and most telemetry, which is
@@ -770,7 +776,13 @@ void MqttBroker::pollEvents(mq_time_t now) {
     const size_t slots = _connections.size();
     for (size_t index = 0; index < _readiness->readyCount(); index++) {
         const uint64_t token = _readiness->readyToken(index);
-        if (token == kListenerToken) continue;   // acceptNew() looks every poll
+        // A plain listener is accepted from only when this says a connection
+        // waits (acceptNew()); the set is level-triggered, so one left in the
+        // backlog is said again next time.
+        if (token == kListenerToken) {
+            _listenerReady = true;
+            continue;
+        }
         const uint32_t slot = (uint32_t)token;
         if (slot >= slots) continue;
         MqttBrokerConnection& connection = _connections[slot];
@@ -953,8 +965,10 @@ size_t MqttBroker::publishForwarded(const MqttBrokerRouted& message, size_t* dro
     if (message.retain && _config.retainAvailable) {
         // Its publisher's, so every shard counts the same topics against the
         // same login; the limit was applied where it was published.
-        _retained.store(message.topic, message.payload, message.qos, properties, mq_millis(),
-                        message.userName);
+        if (!_retained.store(message.topic, message.payload, message.qos, properties, mq_millis(),
+                             message.userName)) {
+            _status.retainedRefused++;
+        }
     }
     size_t dropped = 0;
     _routingConfirm = message.confirm;
@@ -1276,8 +1290,11 @@ bool MqttBroker::restoreSession(const MqttBrokerSessionImage& image) {
 
     for (const MqttBrokerSubscription& subscription : image.subscriptions) {
         bool replaced = false;
-        session->addSubscription(asSpan(subscription.filter), subscription.options,
-                                 subscription.subscriptionId, replaced);
+        // Past the limit (lowered since it was kept): counted, not silent.
+        if (!session->addSubscription(asSpan(subscription.filter), subscription.options,
+                                      subscription.subscriptionId, replaced)) {
+            _status.subscriptionsRefused++;
+        }
     }
     for (const MqttBrokerRestoredDelivery& restored : image.deliveries) {
         MqttBrokerDelivery message = restored.message;
@@ -1603,15 +1620,33 @@ MqttBrokerConnection* MqttBroker::refusingSlot() {
 
 void MqttBroker::acceptNew() {
 #if defined(MQTT_PLATFORM_HOST)
+    // Overloaded: new connections wait in the kernel's backlog until it passes.
+    if (_overload != nullptr && _overload->load(std::memory_order_relaxed)) return;
     if (_acceptHeld) {
         if (mq_isFuture(mq_millis(), _acceptHeldUntil)) return;
         _acceptHeld = false;
         pauseListeners(false);
     }
 #endif
+#if defined(MQTT_PLATFORM_HOST)
+    // ONLY WHEN ONE WAITS: with a readiness set, a plain listener is asked only
+    // when the set said a connection is there. It was asked every pass - an
+    // accept() failing EAGAIN 20,000 times a second on a busy server. A TLS
+    // listener is still asked every pass: its accept() also moves the
+    // handshakes it holds along.
+    const bool gated = _eventDriven && _readiness != nullptr;
+    const bool listenerReady = _listenerReady;
+    if (gated) _listenerReady = false;
+#endif
     for (size_t listenerIndex = 0; listenerIndex < _listeners.size(); listenerIndex++) {
         MqttListener* const listener = _listeners[listenerIndex];
         if (listener == nullptr || !listener->isListening()) continue;
+#if defined(MQTT_PLATFORM_HOST)
+        if (gated && !listenerReady && !listener->isSecure() && listener->connectionPool() == nullptr &&
+            listener->waitHandle() >= 0) {
+            continue;
+        }
+#endif
 #if defined(MQTT_PLATFORM_HOST)
         // A listener with its own pool: looked at again every poll, since its
         // pool is shared with other brokers and frees without telling this one.
@@ -1901,6 +1936,10 @@ void MqttBroker::serviceConnection(MqttBrokerConnection& connection) {
                 connection.connectSeen = true;
                 sendConnAck(connection, MQ_RETURN_UNACCEPTABLE_PROTOCOL, false, nullptr);
                 _status.refused++;
+                #if defined(MQTT_PLATFORM_HOST)
+                // Every refusal said, with its reason: the diagnostics log and connect-refused.
+                refusalEvent(MqttBrokerClientEventKind::ConnectRefused, MqttSpan(), MqttSpan(), MqttSpan(), MQ_RETURN_UNACCEPTABLE_PROTOCOL, &connection, mq_topicSpan("why:an MQTT version this broker does not speak"));
+                #endif
                 closeConnection(connection, (uint8_t)(MQ_RETURN_UNACCEPTABLE_PROTOCOL), false, false);
                 return;
             }
@@ -2441,8 +2480,10 @@ void MqttBroker::publishWill(MqttBrokerSession& session) {
     restoreProperties(will.properties, properties);
 
     if (will.retain && _config.retainAvailable) {
-        _retained.store(asSpan(will.topic), asSpan(will.payload), will.qos,
-                        properties, mq_millis(), asSpan(session.userName), session.retainedLimit);
+        if (!_retained.store(asSpan(will.topic), asSpan(will.payload), will.qos,
+                             properties, mq_millis(), asSpan(session.userName), session.retainedLimit)) {
+            _status.retainedRefused++;
+        }
     }
 
     size_t dropped = 0;
@@ -2723,6 +2764,10 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
     if (isV5 && MQ_PROPERTIES(packet, request).has(MQ_PROP_AUTHENTICATION_METHOD)) {
         sendConnAck(connection, MQ_REASON_BAD_AUTHENTICATION_METHOD, false, nullptr);
         _status.refused++;
+        #if defined(MQTT_PLATFORM_HOST)
+        // Every refusal said, with its reason: the diagnostics log and connect-refused.
+        refusalEvent(MqttBrokerClientEventKind::ConnectRefused, request.clientId, request.hasUserName ? request.userName : MqttSpan(), MqttSpan(), MQ_REASON_BAD_AUTHENTICATION_METHOD, &connection, mq_topicSpan("why:an enhanced authentication method, and none is offered"));
+        #endif
         closeConnection(connection, (uint8_t)(MQ_REASON_BAD_AUTHENTICATION_METHOD), false, false);
         return;
     }
@@ -2786,6 +2831,10 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
                              : MQ_RETURN_IDENTIFIER_REJECTED,
                         false, nullptr);
             _status.refused++;
+            #if defined(MQTT_PLATFORM_HOST)
+            // Every refusal said, with its reason: the diagnostics log and connect-refused.
+            refusalEvent(MqttBrokerClientEventKind::ConnectRefused, request.clientId, request.hasUserName ? request.userName : MqttSpan(), MqttSpan(), (uint8_t)(isV5 ? MQ_REASON_CLIENT_IDENTIFIER_NOT_VALID : MQ_RETURN_IDENTIFIER_REJECTED), &connection, mq_topicSpan("why:no client identifier, and none is assigned here"));
+            #endif
             closeConnection(connection, (uint8_t)(isV5 ? MQ_REASON_CLIENT_IDENTIFIER_NOT_VALID : MQ_RETURN_IDENTIFIER_REJECTED), false, false);
             return;
         }
@@ -2798,6 +2847,10 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
         if (!isV5 && !request.cleanStart) {
             sendConnAck(connection, MQ_RETURN_IDENTIFIER_REJECTED, false, nullptr);
             _status.refused++;
+            #if defined(MQTT_PLATFORM_HOST)
+            // Every refusal said, with its reason: the diagnostics log and connect-refused.
+            refusalEvent(MqttBrokerClientEventKind::ConnectRefused, request.clientId, request.hasUserName ? request.userName : MqttSpan(), MqttSpan(), MQ_RETURN_IDENTIFIER_REJECTED, &connection, mq_topicSpan("why:no client identifier with Clean Session 0 (MQTT 3.1.1)"));
+            #endif
             closeConnection(connection, (uint8_t)(MQ_RETURN_IDENTIFIER_REJECTED), false, false);
             return;
         }
@@ -2876,6 +2929,10 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
         }
         sendConnAck(connection, refusal, false, nullptr);
         _status.refused++;
+        #if defined(MQTT_PLATFORM_HOST)
+        // Every refusal said, with its reason: the diagnostics log and connect-refused.
+        refusalEvent(MqttBrokerClientEventKind::ConnectRefused, request.clientId, request.hasUserName ? request.userName : MqttSpan(), MqttSpan(), refusal, &connection, mq_topicSpan("gate:its login was refused"));
+        #endif
         closeConnection(connection, (uint8_t)(refusal), false, false);
         return;
     }
@@ -2897,6 +2954,10 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
         _status.protocolErrors++;
         if (isV5) sendConnAck(connection, MQ_REASON_TOPIC_NAME_INVALID, false, nullptr);
         _status.refused++;
+        #if defined(MQTT_PLATFORM_HOST)
+        // Every refusal said, with its reason: the diagnostics log and connect-refused.
+        refusalEvent(MqttBrokerClientEventKind::ConnectRefused, request.clientId, request.hasUserName ? request.userName : MqttSpan(), MqttSpan(), MQ_REASON_TOPIC_NAME_INVALID, &connection, mq_topicSpan("why:its Will's topic is not a valid topic name"));
+        #endif
         closeConnection(connection, MQ_REASON_TOPIC_NAME_INVALID, false, false);
         return;
     }
@@ -2906,6 +2967,10 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
         mq_validateUtf8(request.will.payload.data, request.will.payload.length) != MqttError::None) {
         sendConnAck(connection, MQ_REASON_PAYLOAD_FORMAT_INVALID, false, nullptr);
         _status.refused++;
+        #if defined(MQTT_PLATFORM_HOST)
+        // Every refusal said, with its reason: the diagnostics log and connect-refused.
+        refusalEvent(MqttBrokerClientEventKind::ConnectRefused, request.clientId, request.hasUserName ? request.userName : MqttSpan(), MqttSpan(), MQ_REASON_PAYLOAD_FORMAT_INVALID, &connection, mq_topicSpan("why:its Will says it is UTF-8 text and is not"));
+        #endif
         closeConnection(connection, MQ_REASON_PAYLOAD_FORMAT_INVALID, false, false);
         return;
     }
@@ -3059,6 +3124,10 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
                              : MQ_RETURN_SERVER_UNAVAILABLE,
                         false, nullptr);
             _status.refused++;
+            #if defined(MQTT_PLATFORM_HOST)
+            // Every refusal said, with its reason: the diagnostics log and connect-refused.
+            refusalEvent(MqttBrokerClientEventKind::ConnectRefused, request.clientId, request.hasUserName ? request.userName : MqttSpan(), MqttSpan(), (uint8_t)(isV5 ? MQ_REASON_RETAIN_NOT_SUPPORTED : MQ_RETURN_SERVER_UNAVAILABLE), &connection, mq_topicSpan("why:a retained Will, and retain is off"));
+            #endif
             closeConnection(connection, (uint8_t)(isV5 ? MQ_REASON_RETAIN_NOT_SUPPORTED : MQ_RETURN_SERVER_UNAVAILABLE), false, false);
             return;
         }
@@ -3069,6 +3138,10 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
                              : MQ_RETURN_SERVER_UNAVAILABLE,
                         false, nullptr);
             _status.refused++;
+            #if defined(MQTT_PLATFORM_HOST)
+            // Every refusal said, with its reason: the diagnostics log and connect-refused.
+            refusalEvent(MqttBrokerClientEventKind::ConnectRefused, request.clientId, request.hasUserName ? request.userName : MqttSpan(), MqttSpan(), (uint8_t)(isV5 ? MQ_REASON_QOS_NOT_SUPPORTED : MQ_RETURN_SERVER_UNAVAILABLE), &connection, mq_topicSpan("why:a Will at a QoS above the broker's maximum"));
+            #endif
             closeConnection(connection, (uint8_t)(isV5 ? MQ_REASON_QOS_NOT_SUPPORTED : MQ_RETURN_SERVER_UNAVAILABLE), false, false);
             return;
         }
@@ -3154,12 +3227,16 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
     // holds none: what it holds was counted one way and must leave that way.)
     if (deep && (!session->deepQueue || session->queuedBytes() == 0)) {
         session->deepQueue = true;
+        if (_config.deepQueueSubscriptions > _config.maxSubscriptionsPerSession) {
+            session->setSubscriptionLimit(_config.deepQueueSubscriptions);
+        }
         session->setQueueLimit(_config.maxQueuedPerSession > _config.deepQueueMessages ? _config.maxQueuedPerSession
                                                                                        : _config.deepQueueMessages);
         if (session->queuedBytes() == 0) session->limitQueueBytes(_config.deepQueueBytes, nullptr, 0);   // not in the shared total
     } else if (!deep && session->deepQueue && session->queuedBytes() == 0) {
         // A session another login's - a deep one taken over: the usual limits again.
         session->deepQueue = false;
+        session->setSubscriptionLimit(_config.maxSubscriptionsPerSession);
         session->setQueueLimit(_config.maxQueuedPerSession);
         session->limitQueueBytes(_config.maxQueuedBytesPerSession, &_queuedBytes, _config.maxQueuedBytesTotal);
     }
@@ -3965,6 +4042,9 @@ void MqttBroker::deliverQueued(MqttBrokerConnection& connection) {
         }
 
         _status.delivered++;
+        #if defined(MQTT_PLATFORM_HOST)
+        _status.deliveredBytes += packet.publish.payload.length;
+        #endif
         session->messagesDelivered++;
 #if defined(MQTT_PLATFORM_HOST)
         session->traffic.messagesOut++;
@@ -4148,6 +4228,27 @@ void MqttBroker::handlePublish(MqttBrokerConnection& connection,
 
     const uint8_t ackType = message.qos == MQ_QOS_1 ? MQ_PKT_PUBACK : MQ_PKT_PUBREC;
 
+#if defined(MQTT_PLATFORM_HOST)
+    // OVERLOAD (watchOverload()): the server is near the memory it may use,
+    // so nothing new is taken in until it is not - refused at the door rather
+    // than held until the process is killed for it. Acknowledgements and
+    // deliveries go on, so the queues drain and the memory comes back. QoS 1
+    // and 2 at 5.0: 0x97, the client keeps the message and sends it again;
+    // at 3.1.1, which has no reason code, the connection is closed and the
+    // client sends it again when it is back (no Will: it did nothing wrong).
+    // QoS 0: dropped. Every one counted.
+    if (_overload != nullptr && _overload->load(std::memory_order_relaxed)) {
+        _status.overloadRefused++;
+        if (message.qos == MQ_QOS_0) return;
+        if (isV5) {
+            sendSimpleAck(connection, ackType, message.packetId, MQ_REASON_QUOTA_EXCEEDED);
+            return;
+        }
+        closeConnection(connection, MQ_RETURN_SERVER_UNAVAILABLE, false, false);
+        return;
+    }
+#endif
+
     // [V5:3.3.2.3.2] "The Server MAY validate that the Payload is of the form
     // indicated ... If the Payload is not [valid UTF-8] it can send a PUBACK
     // or PUBREC with Reason Code 0x99." It does validate: a payload that
@@ -4196,6 +4297,9 @@ void MqttBroker::handlePublish(MqttBrokerConnection& connection,
     }
 
     _status.published++;
+    #if defined(MQTT_PLATFORM_HOST)
+    _status.publishedBytes += message.payload.length;
+    #endif
 
     // --- QoS 2, method A [V5:4.3.3] ---
     //
@@ -4257,6 +4361,7 @@ void MqttBroker::handlePublish(MqttBrokerConnection& connection,
                                                  message.qos, MQ_PROPERTIES(packet, message),
                                                  mq_millis(), asSpan(session->userName),
                                                  session->retainedLimit);
+            if (retainedStoreFull) _status.retainedRefused++;
         }
 
         matched = route(topic, message.payload, message.qos, message.retain,
@@ -4711,7 +4816,14 @@ void MqttBroker::handleSubscribe(MqttBrokerConnection& connection,
                     // not receive retained messages".
                     if (isShared) sendRetained[index] = false;
                 } else {
+                    // Past its subscription quota: counted and said, as a
+                    // refusal by the permission hook is - it was neither.
                     granted = isV5 ? MQ_REASON_QUOTA_EXCEEDED : 0x80;
+                    _status.subscriptionsRefused++;
+#if defined(MQTT_PLATFORM_HOST)
+                    refusalEvent(MqttBrokerClientEventKind::SubscribeRefused, asSpan(session->clientId()),
+                                 asSpan(session->userName), filter.filter, MQ_REASON_QUOTA_EXCEEDED);
+#endif
                 }
             }
         }
@@ -4848,6 +4960,7 @@ bool MqttBroker::publishMessage(const MqttBrokerRouted& message) {
     if (message.retain && _config.retainAvailable) {
         kept = _retained.store(message.topic, message.payload, message.qos, properties, mq_millis(),
                                message.userName);
+        if (!kept) _status.retainedRefused++;
     }
     size_t refusedByQueue = 0;
     _routingConfirm = message.confirm;
@@ -4857,6 +4970,7 @@ bool MqttBroker::publishMessage(const MqttBrokerRouted& message) {
            message.clientId, matched, refusedByQueue, 0, message.origin, message.userName);
     _routingConfirm = 0;
     _status.published++;
+    _status.publishedBytes += message.payload.length;
     if (message.queuesFull) *message.queuesFull = matched > 0 && refusedByQueue == matched;
     // The same answer as publish(), for the same reasons.
     if (!kept) return false;
@@ -4969,6 +5083,7 @@ bool MqttBroker::publish(const char* topic, const uint8_t* payload, size_t lengt
     bool kept = true;
     if (retain && _config.retainAvailable) {
         kept = _retained.store(topicSpan, payloadSpan, qos, properties, mq_millis());
+        if (!kept) _status.retainedRefused++;
     }
 
     // No originating session, so No Local matches nothing and every subscriber
@@ -4981,6 +5096,9 @@ bool MqttBroker::publish(const char* topic, const uint8_t* payload, size_t lengt
            refusedByQueue, 0);
 #endif
     _status.published++;
+    #if defined(MQTT_PLATFORM_HOST)
+    _status.publishedBytes += payloadSpan.length;
+    #endif
 
     // WHAT false MEANS HERE, AND WHY IT IS NOT "nobody was subscribed".
     //

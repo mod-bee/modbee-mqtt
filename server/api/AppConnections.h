@@ -67,6 +67,11 @@ struct AppKafkaLinkSpec {
     // An MQTT connection carrying a Sparkplug host's STATE on this one -
     // Kafka has no Will. spBv1.0/STATE/# is then not written to Kafka.
     std::string stateConnection;
+    // Its sizes; 0: the default (KafkaLinks.cpp).
+    uint32_t maxMessageBytes = 0;
+    uint64_t queueMessages = 0, queueBytes = 0;
+    uint32_t receiveMaximum = 0, maxRetained = 0;
+    uint32_t messageBytes() const { return maxMessageBytes ? maxMessageBytes : 1048576u; }
 };
 
 struct AppKafkaLinkStatus {
@@ -124,6 +129,8 @@ struct AppConnectionSpec {
     // until the other broker has acknowledged it, whether it is up or not.
     bool storeAndForward = false;
     uint64_t storeMaxMessages = 100000;
+    uint32_t storeWindow = 256;            // kept messages in flight to the other broker at once
+    uint32_t maxQueuedOperations = 4096;   // the client's queue of what waits to be sent
     uint64_t storeMaxBytes = 64ull << 20;
     bool storeDropOldest = false;           // full: give up the oldest; otherwise refuse the new one (0x97)
 };
@@ -143,6 +150,17 @@ struct AppConnectionInfo {
     uint64_t storedDropped = 0;             // given up to make room (store_and_forward.when_full)
     uint64_t storedExpired = 0;             // their Message Expiry Interval ran out while they waited
     AppKafkaLinkStatus link;                // spec.kafka: what its link is doing
+    // Reading held back because a group on it that refuses when full is full
+    // (AppHub::roomFor): the application is behind, and what it is behind by
+    // waits at the other end. Now; times since it was made; for how long.
+    bool readingHeld = false;
+    uint64_t readHolds = 0, readHeldMs = 0;
+    // Filters the other broker refused for a group on it, with why; and how
+    // many refusals in all since the connection was made.
+    std::vector<std::pair<std::string, std::string>> refusedSubscriptions;
+    uint64_t subscriptionsRefused = 0;
+    // Messages larger than the other broker's Maximum Packet Size: not sent.
+    uint64_t droppedTooLarge = 0;
 };
 
 // "" when `id` is a Sparkplug id (group, node, device or host); else the
@@ -165,6 +183,7 @@ struct AppSparkplugHostSpec {
     bool rebirthOnGap = true;
     uint32_t reorderTimeoutMs = 2000;      // how long a gap waits for the missing message
     uint32_t rebirthMinIntervalMs = 60000;
+    uint32_t metricLimit = 1048576;        // metrics followed per node
 };
 
 struct AppSparkplugHostInfo {
@@ -173,6 +192,7 @@ struct AppSparkplugHostInfo {
     size_t nodes = 0;
     uint32_t decodeFailures = 0;
     uint64_t rebirthsRequested = 0;
+    uint64_t nodesRefused = 0, metricsRefused = 0;
 };
 
 // One metric a node's births declared, with the last value of a number or a
@@ -247,6 +267,7 @@ struct AppSparkplugEdgeNodeSpec {
     std::string id, connection, group, node;
     std::string primaryHostId;             // "": born whenever connected
     bool rebirthOnHostOnline = false;      // born again for each host whose STATE comes online
+    uint32_t replayWindow = 0;             // live values kept until proven delivered; 0: twice its metrics, at least 4096
     std::vector<std::string> devices;
     std::vector<AppSparkplugMetricDeclaration> metrics;
     // What it keeps while not born - values, bytes, age; 0: no limit of that
@@ -270,6 +291,7 @@ struct AppSparkplugEdgeNodeInfo {
     bool historyDropping = false;          // a limit is dropping the oldest, since the history last emptied
     std::vector<std::string> devicesOnline;
     bool deleted = false;                  // a watcher's: DeleteEdgeNode
+    uint64_t replayLost = 0, tooLargeForServer = 0;
 };
 
 // A value the application sets: `value` at the metric's datatype, `text` the
@@ -329,6 +351,9 @@ public:
     void reachThisServer(std::function<bool(ThisServer&)> where) { _thisServer = std::move(where); }
     // What makes Kafka links (not owned; outlives stop()). Set before start().
     void linkKafka(AppKafkaLinks* links) { _links = links; }
+    // An edge node's live value is written to outbox.db once it has waited
+    // this long unproven (sessions.write-after-ms); 0: at once.
+    void journalAfterMs(long long ms) { _journalAfterMs = ms < 0 ? 0 : ms; }
     bool kafkaLinks() const { return _links != nullptr; }
 
     // Opens what was kept, and starts the thread.
@@ -409,6 +434,7 @@ private:
     AppHub& _hub;
     std::string _directory;
     bool _syncFull = false;
+    long long _journalAfterMs = 5000;
     std::function<bool(ThisServer&)> _thisServer;
     AppKafkaLinks* _links = nullptr;
     ConnectionOutbox _outbox;                 // the manager's thread only
@@ -439,6 +465,8 @@ private:
     void close(Connection& connection);
     void service(Connection& connection);
     void subscribeFilters(Connection& connection, bool fresh);
+    static void filterAnswered(void* context, MqttResult result, uint16_t packetId);
+    void refuseFilter(Connection& connection, const std::string& filter, const char* why, bool unsubscribe);
     void forward(Connection& connection);     // what store and forward holds, to the other broker
     void store(Connection& connection, const AppPublish& message,
                std::function<void(const AppPublishResult&)> done);
@@ -460,7 +488,9 @@ private:
     // Its replay window on the disk (EdgeNode::journal): written before a
     // SetValues is answered and after each service; put back in the window
     // when it starts; proven delivered, or kept, before a goodbye.
-    void writeJournal(EdgeNode& edge);
+    // `now` false: what has waited write-after-ms unproven, and every release
+    // and clear; true: everything held, as the node stops or is replaced.
+    void writeJournal(EdgeNode& edge, bool now = true);
     void restoreReplay(EdgeNode& edge);
     void settleReplay(Connection& connection);
     // A spec stored and applied: where it runs, born anew when its session

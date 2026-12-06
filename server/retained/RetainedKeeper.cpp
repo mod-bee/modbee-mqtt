@@ -5,6 +5,7 @@
 
 #include "RetainedKeeper.h"
 #include "DiagnosticsLog.h"
+#include "sqlite3.h"
 
 #include <cerrno>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -120,8 +122,6 @@ namespace {
 const char kMagic[4] = {'M', 'B', 'R', 'T'};
 const uint8_t kVersion = 1;
 
-// Written this long after the first unsaved change.
-const auto kSaveAfter = std::chrono::seconds(2);
 
 void put8(std::string& out, uint8_t v) { out.push_back((char)v); }
 void put16(std::string& out, uint16_t v) { for (int i = 0; i < 2; i++) out.push_back((char)(v >> (8 * i))); }
@@ -195,73 +195,144 @@ bool decode(Reader& in, RetainedRecord& r) {
     return in.ok && !r.topic.empty() && !r.payload.empty() && r.qos <= 2;
 }
 
+// THE FILE, KEPT AS IT CHANGES. A SQLite file of one row per retained topic,
+// written only where something changed: each topic changed since the last
+// save is written once - however often it changed meanwhile - saveAfterMs
+// after the first unsaved change (retained.save-after-ms). It was a snapshot
+// of every retained message, rewritten whole two seconds after any change: a
+// fleet of 5,000 retained topics updated once a second wrote 58 GB a day,
+// and the cost grew with every topic kept, changed or not. A file in the old
+// snapshot format is read once, written as rows, and kept beside it
+// (.snapshot) - in case of a downgrade.
 class RetainedFile : public RetainedBackend {
 public:
-    explicit RetainedFile(const std::string& path) : _path(path) {}
+    RetainedFile(const std::string& path, long long saveAfterMs)
+        : _path(path), _saveAfter(std::chrono::milliseconds(saveAfterMs)) {}
 
     ~RetainedFile() override {
         {
             std::unique_lock<std::mutex> lock(_mutex);
-            if (_writer.joinable() && _dirty) save(lock);
+            if (_writer.joinable() && !_changes.empty()) save(lock);
             _quit = true;
         }
         _wake.notify_all();
         if (_writer.joinable()) _writer.join();
+        if (_db) sqlite3_close(_db);
     }
 
     bool load(RetainedSet& into, std::string& error) override {
-        // Writable first: a store that cannot be written is one that would
-        // fail silently at the first change and lose everything at restart.
         std::string why;
         if (!server_os::canWrite(_path + ".new", why)) {
             error = "cannot write retained messages to " + _path + ": " + why +
                     " (in Docker, mount a volume at its folder - docs/docker.md)";
             return false;
         }
-
-        std::ifstream file(_path, std::ios::binary);
-        if (file) {
-            std::ostringstream contents;
-            contents << file.rdbuf();
-            const std::string data = contents.str();
-            if (!read(data, into)) {
-                // Kept, not deleted: whatever is wrong with it, somebody may
-                // want to look. The server starts with an empty store rather
-                // than not at all.
-                const std::string aside = _path + ".unreadable";
-                server_os::replaceFile(_path, aside);
-                diagnostics::error("retained", "modbee-mqtt serve: %s is not a retained-message file this "
-                                     "version can read; moved it to %s and starting empty\n",
-                             _path.c_str(), aside.c_str());
-                into.clear();
+        // The old snapshot format: read, then moved aside, its messages written as rows below.
+        bool migrate = false;
+        {
+            std::ifstream file(_path, std::ios::binary);
+            if (file) {
+                char head[16] = {0};
+                file.read(head, sizeof head);
+                const std::streamsize got = file.gcount();
+                if (got >= 4 && std::memcmp(head, kMagic, 4) == 0) {
+                    file.clear();
+                    file.seekg(0);
+                    std::ostringstream contents;
+                    contents << file.rdbuf();
+                    if (readSnapshot(contents.str(), into)) {
+                        migrate = true;
+                    } else {
+                        into.clear();
+                    }
+                    file.close();
+                    const std::string aside = _path + (migrate ? ".snapshot" : ".unreadable");
+                    server_os::replaceFile(_path, aside);
+                    if (!migrate) {
+                        diagnostics::error("retained", "modbee-mqtt serve: %s is not a retained-message file this "
+                                           "version can read; moved it to %s and starting empty\n",
+                                           _path.c_str(), aside.c_str());
+                    }
+                } else if (got > 0 && std::memcmp(head, "SQLite format 3", 15) != 0) {
+                    file.close();
+                    const std::string aside = _path + ".unreadable";
+                    server_os::replaceFile(_path, aside);
+                    diagnostics::error("retained", "modbee-mqtt serve: %s is not a retained-message file this "
+                                       "version can read; moved it to %s and starting empty\n",
+                                       _path.c_str(), aside.c_str());
+                }
             }
         }
-        _set = into;
+        if (sqlite3_open(_path.c_str(), &_db) != SQLITE_OK) {
+            error = "cannot open " + _path + ": " + (_db ? sqlite3_errmsg(_db) : "out of memory");
+            return false;
+        }
+        sqlite3_busy_timeout(_db, 5000);
+        if (!exec("PRAGMA journal_mode=WAL") || !exec("PRAGMA synchronous=NORMAL") ||
+            !exec("CREATE TABLE IF NOT EXISTS retained(topic BLOB PRIMARY KEY, record BLOB) WITHOUT ROWID")) {
+            error = _path + ": " + sqlite3_errmsg(_db);
+            return false;
+        }
+        if (migrate) {
+            for (const auto& entry : into) _changes[entry.first] = Change{true, entry.second};
+            std::unique_lock<std::mutex> lock(_mutex);
+            save(lock);
+            diagnostics::warning("retained", "modbee-mqtt serve: %s converted to the file kept as it changes "
+                                 "(%zu retained messages); the old snapshot kept as %s.snapshot\n",
+                                 _path.c_str(), into.size(), _path.c_str());
+        } else {
+            sqlite3_stmt* all = nullptr;
+            if (sqlite3_prepare_v2(_db, "SELECT record FROM retained", -1, &all, nullptr) != SQLITE_OK) {
+                error = _path + ": " + sqlite3_errmsg(_db);
+                return false;
+            }
+            size_t unreadable = 0;
+            while (sqlite3_step(all) == SQLITE_ROW) {
+                const void* blob = sqlite3_column_blob(all, 0);
+                const int size = sqlite3_column_bytes(all, 0);
+                const std::string bytes((const char*)blob, (size_t)size);   // the Reader keeps a reference
+                Reader in(bytes);
+                RetainedRecord record;
+                if (decode(in, record)) into[record.topic] = std::move(record);
+                else unreadable++;
+            }
+            sqlite3_finalize(all);
+            if (unreadable) {
+                diagnostics::warning("retained", "modbee-mqtt serve: %zu retained message(s) in %s could not be read "
+                                     "and were left out\n", unreadable, _path.c_str());
+            }
+        }
         _writer = std::thread([this] { run(); });
         return true;
     }
 
     void stored(const RetainedRecord& record) override {
         std::lock_guard<std::mutex> lock(_mutex);
-        _set[record.topic] = record;
+        _changes[record.topic] = Change{true, record};
         changed();
     }
 
     void cleared(const std::string& topic) override {
         std::lock_guard<std::mutex> lock(_mutex);
-        if (_set.erase(topic) != 0) changed();
+        _changes[topic] = Change{false, RetainedRecord()};
+        changed();
     }
 
     void flush() override {
         std::unique_lock<std::mutex> lock(_mutex);
-        if (_dirty) save(lock);
+        if (!_changes.empty()) save(lock);
     }
 
     std::string where() const override { return "file " + _path; }
     uint64_t failures() const override { return _failures.load(); }
 
 private:
-    static bool read(const std::string& data, RetainedSet& into) {
+    struct Change {
+        bool stored = false;          // false: cleared
+        RetainedRecord record;
+    };
+
+    static bool readSnapshot(const std::string& data, RetainedSet& into) {
         if (data.size() < 9 || std::memcmp(data.data(), kMagic, 4) != 0) return false;
         Reader in(data);
         in.at = 4;
@@ -275,11 +346,12 @@ private:
         return in.ok && in.at == data.size();
     }
 
-    // With the mutex held.
+    bool exec(const char* sql) { return sqlite3_exec(_db, sql, nullptr, nullptr, nullptr) == SQLITE_OK; }
+
     void changed() {
-        if (!_dirty) {
-            _dirty = true;
-            _dirtySince = std::chrono::steady_clock::now();
+        if (!_pending) {
+            _pending = true;
+            _pendingSince = std::chrono::steady_clock::now();
             _wake.notify_all();
         }
     }
@@ -287,11 +359,12 @@ private:
     void run() {
         std::unique_lock<std::mutex> lock(_mutex);
         while (!_quit) {
-            if (!_dirty) {
+            if (_changes.empty()) {
+                _pending = false;
                 _wake.wait(lock);
                 continue;
             }
-            const auto due = _dirtySince + kSaveAfter;
+            const auto due = _pendingSince + _saveAfter;
             if (std::chrono::steady_clock::now() < due) {
                 _wake.wait_until(lock, due);
                 continue;
@@ -300,48 +373,65 @@ private:
         }
     }
 
-    // Encodes under the lock (a copy of the set would cost as much), writes
-    // without it.
+    // Under `lock`; writes outside it. A failed write keeps the changes for the next.
     void save(std::unique_lock<std::mutex>& lock) {
-        std::string data(kMagic, 4);
-        put8(data, kVersion);
-        put32(data, (uint32_t)_set.size());
-        for (const auto& entry : _set) encode(entry.second, data);
-        _dirty = false;
+        std::map<std::string, Change> batch;
+        batch.swap(_changes);
+        _pending = false;
         lock.unlock();
-
-        std::string why;
-        const bool ok = server_os::writeFileAtomically(_path, data, why);
+        bool ok = exec("BEGIN");
+        sqlite3_stmt* put = nullptr;
+        sqlite3_stmt* drop = nullptr;
+        ok = ok && sqlite3_prepare_v2(_db, "INSERT OR REPLACE INTO retained(topic, record) VALUES(?,?)", -1, &put,
+                                      nullptr) == SQLITE_OK &&
+             sqlite3_prepare_v2(_db, "DELETE FROM retained WHERE topic=?", -1, &drop, nullptr) == SQLITE_OK;
+        std::string blob;
+        for (const auto& one : batch) {
+            if (!ok) break;
+            sqlite3_stmt* s = one.second.stored ? put : drop;
+            sqlite3_reset(s);
+            sqlite3_bind_blob(s, 1, one.first.data(), (int)one.first.size(), SQLITE_TRANSIENT);
+            if (one.second.stored) {
+                blob.clear();
+                encode(one.second.record, blob);
+                sqlite3_bind_blob(s, 2, blob.data(), (int)blob.size(), SQLITE_TRANSIENT);
+            }
+            ok = sqlite3_step(s) == SQLITE_DONE;
+        }
+        sqlite3_finalize(put);
+        sqlite3_finalize(drop);
+        ok = ok && exec("COMMIT");
+        if (!ok) exec("ROLLBACK");
         lock.lock();
         if (!ok) {
+            const std::string why = sqlite3_errmsg(_db);
             if (_failures.fetch_add(1) == 0) {
                 diagnostics::error("retained", "modbee-mqtt serve: could not save retained messages to %s: %s "
-                                     "(retrying; counted in the status line)\n",
-                             _path.c_str(), why.c_str());
+                                   "(retrying; counted in the status line)\n", _path.c_str(), why.c_str());
             }
-            // Try again after the usual delay rather than spinning.
-            if (!_dirty) {
-                _dirty = true;
-                _dirtySince = std::chrono::steady_clock::now();
-            }
+            // Kept for the next try: what changed since wins over what this held.
+            for (auto& one : batch) _changes.insert(std::move(one));
+            changed();
         }
     }
 
     const std::string _path;
+    std::chrono::steady_clock::duration _saveAfter;
+    sqlite3* _db = nullptr;
     std::mutex _mutex;
     std::condition_variable _wake;
     std::thread _writer;
-    RetainedSet _set;
-    bool _dirty = false;
+    std::map<std::string, Change> _changes;   // since the last save, by topic
+    bool _pending = false;
     bool _quit = false;
-    std::chrono::steady_clock::time_point _dirtySince;
+    std::chrono::steady_clock::time_point _pendingSince;
     std::atomic<uint64_t> _failures{0};
 };
 
 } // namespace
 
-std::unique_ptr<RetainedBackend> makeRetainedFile(const std::string& path) {
-    return std::unique_ptr<RetainedBackend>(new RetainedFile(path));
+std::unique_ptr<RetainedBackend> makeRetainedFile(const std::string& path, long long saveAfterMs) {
+    return std::unique_ptr<RetainedBackend>(new RetainedFile(path, saveAfterMs));
 }
 
 // =============================================================================

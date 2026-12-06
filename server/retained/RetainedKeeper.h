@@ -93,7 +93,7 @@ public:
 };
 
 // The snapshot file. Its directory must exist and be writable.
-std::unique_ptr<RetainedBackend> makeRetainedFile(const std::string& path);
+std::unique_ptr<RetainedBackend> makeRetainedFile(const std::string& path, long long saveAfterMs = 2000);
 
 class RetainedKeeper : public ShardExtension {
 public:

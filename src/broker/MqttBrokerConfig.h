@@ -88,7 +88,6 @@ struct MqttBrokerConfig {
     // login every new device shares. Names, compared exactly.
     std::vector<std::string> unlimitedLogins;
 
-#if defined(MQTT_PLATFORM_HOST)
     // DEEPER QUEUES for these logins' sessions (names, compared exactly):
     // `deepQueueMessages` instead of maxQueuedPerSession (when more), and
     // `deepQueueBytes` of their own (0: no cap) apart from maxQueuedBytesTotal,
@@ -96,11 +95,14 @@ struct MqttBrokerConfig {
     // own connections to itself - a Sparkplug host taking every node's data
     // has to ride out a birth storm, or an application that fell behind, where
     // a device's 1000 messages or 1 MB were a fifth of a second of it. Slots
-    // are reserved as they are used unless reserveUpFront.
+    // are reserved as they are used unless reserveUpFront. A board's broker
+    // uses none of it.
     std::vector<std::string> deepQueueLogins;
     size_t deepQueueMessages = 0;
     size_t deepQueueBytes = 0;
-#endif
+    // And their subscriptions, when more than maxSubscriptionsPerSession: a
+    // server's own connection carries every consumer group's filters.
+    size_t deepQueueSubscriptions = 0;
 
     size_t maxRetained = 256;
 

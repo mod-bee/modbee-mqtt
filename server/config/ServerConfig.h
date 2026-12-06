@@ -94,13 +94,37 @@ struct BrokerSection {
     // connections and the sessions their clients make, apart from the above.
     long long maxListenerConnections = 10000;
     std::vector<NamedListenerSection> listeners;
-    uint32_t maxPacket = 65536;
+    // The largest packet taken: a Sparkplug birth of tens of thousands of
+    // metrics is megabytes. Buffers start small and grow only for a packet
+    // that needs it (reserve-up-front off), so the ceiling costs nothing idle.
+    uint32_t maxPacket = 16777216;
     size_t queue = 1000;               // messages held per session (its slots grow as a backlog needs)
     // And the bytes they may hold: one session's queue, and every session's
-    // together (the whole server; split evenly between shards). 0 = no cap.
-    long long queueBytes = 1048576;
-    long long queueBytesTotal = 67108864;
-    size_t subscriptions = 32;         // per session
+    // together (the whole server; split evenly between shards). 0 = no cap;
+    // -1 (queue-bytes-total's default) = a quarter of the memory the server
+    // may use (its container's limit, else the machine's).
+    long long queueBytes = 16777216;
+    long long queueBytesTotal = -1;
+    // Subscriptions per session. Slots grow sixteen at a time as a session
+    // subscribes, so the ceiling costs a device with three filters nothing.
+    size_t subscriptions = 1024;
+    // The server's own connections to itself (a Sparkplug host on this_server,
+    // a consumer group's connection held back while its application is
+    // behind) queue deeper than any device, on a budget of their own:
+    // messages, and bytes (-1: a quarter of the memory the server may use, at
+    // least 256 MB). Their subscriptions are not limited.
+    long long internalQueue = 1000000;
+    long long internalQueueBytes = -1;
+    // Messages one shard may hold for the others at once (each ring between
+    // two shards gets its share); full, a shard stops reading publishes until
+    // there is room - counted as ring-full.
+    long long mailbox = 262144;
+    // THE MEMORY GUARD: past this percent of the memory the server may use
+    // (its container's limit, else the machine's) it takes nothing new in -
+    // no connection, no publish (QoS 1/2 refused 0x97, QoS 0 dropped), all
+    // counted - until it is ten points under again, while acknowledgements
+    // and deliveries go on and the queues drain. 0: off.
+    long long memoryLimitPercent = 85;
     // The longest a disconnected session (and its queued messages) is kept, in
     // seconds, whatever an MQTT 5 client asks for. 4294967295 = until the
     // broker restarts (sessions are held in memory).
@@ -115,7 +139,7 @@ struct BrokerSection {
     // retained message must reach a subscriber on any shard), so the memory
     // is this times the shard count: about 216 bytes a slot, reserved at
     // start, plus each message's topic and payload once stored.
-    size_t maxRetained = 10000;
+    size_t maxRetained = 100000;
     bool pinThreads = false;
     long long statusEvery = 5;         // seconds between status lines; 0 off
 };
@@ -267,6 +291,13 @@ enum class RetainedStore : uint8_t {
 
 struct RetainedSection {
     RetainedStore store = RetainedStore::Memory;
+    // store: file - the whole retained set is written this long after a
+    // change, and not again sooner however many follow. Longer writes less
+    // often; a kill loses the changes of this long.
+    long long saveAfterMs = 2000;
+    // store: kafka - how long the server waits at start to read the topic
+    // back before it gives up (a large compacted topic takes a while).
+    long long kafkaLoadSeconds = 300;
     std::string file = "/var/lib/modbee/retained.db";
     std::string topic = "modbee-retained";
     std::string cluster;               // empty: the only cluster
@@ -290,6 +321,15 @@ struct SessionsSection {
     // survives the power going; normal (the default) survives the process
     // being killed.
     bool syncFull = false;
+    // WRITTEN ONLY IF IT WAITS: a consumer group's message, or an edge node's
+    // live value, goes to the disk once it has waited this long unconfirmed -
+    // one confirmed sooner, as nearly every one is, never does. A power cut
+    // loses at most this much of what was unconfirmed. sync: full writes
+    // everything at once instead.
+    long long writeAfterMs = 5000;
+    // A kept group's messages waiting for the disk, past which the groups
+    // take no more until it catches up (MB).
+    long long writeBehindMb = 256;
 };
 
 // --- authentication: ---------------------------------------------------------
@@ -375,6 +415,7 @@ struct ApiSection {
     // network (a Docker network beside the platform).
     bool plain = false;
     long long maxQueued = 100000;        // per consumer group: past it, the group refuses
+    long long maxMessageMb = 64;         // the largest gRPC message a call sends or receives, MiB
     std::string stateDirectory = "/var/lib/modbee";   // managed connections are kept here
     // The REST surface, /v1/..., on the metrics listener: off a loopback
     // address only with the token.

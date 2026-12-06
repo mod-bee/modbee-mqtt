@@ -263,6 +263,49 @@
     #endif
 #endif
 
+// A SERVER'S SIZES on a host, where a board's were the default - each a
+// fixed array a board cannot afford to grow, and each a limit a server hit:
+//   MQTT_SESSION_MAX_INFLIGHT     QoS 1/2 publishes in flight from one client:
+//                                 16 held store and forward to 16 round trips'
+//                                 worth (about 320 a second at 50 ms)
+//   MQTT_SESSION_MAX_CONTROL_IDS  SUBSCRIBEs and UNSUBSCRIBEs in flight: 8 made
+//                                 hundreds of filters take hundreds of round
+//                                 trips, holding every publish behind them
+//   MQTT_MAX_FILTERS_PER_PACKET   filters in one SUBSCRIBE: a client sending 17
+//                                 in one was disconnected (0x97)
+//   MQTT_MAX_USER_PROPERTIES      user properties in one packet: the ninth
+//                                 disconnected its sender
+//   MQTT_MAX_SUBSCRIPTION_IDS     subscription identifiers in one PUBLISH
+//   MQ_SP_MAX_PARAMETERS          a Sparkplug template's parameters: the ninth
+//                                 failed the whole birth, and the rebirth asked
+//                                 for failed the same way, for ever
+//   MQ_SP_MAX_PROPERTIES          properties kept per metric (Ignition sends
+//                                 engUnit, engLow, engHigh, Quality, Tooltip...)
+// Define any yourself to override.
+#if defined(MQTT_PLATFORM_HOST) && !MQTT_LEAN
+    #ifndef MQTT_SESSION_MAX_INFLIGHT
+        #define MQTT_SESSION_MAX_INFLIGHT 256
+    #endif
+    #ifndef MQTT_SESSION_MAX_CONTROL_IDS
+        #define MQTT_SESSION_MAX_CONTROL_IDS 64
+    #endif
+    #ifndef MQTT_MAX_FILTERS_PER_PACKET
+        #define MQTT_MAX_FILTERS_PER_PACKET 128
+    #endif
+    #ifndef MQTT_MAX_USER_PROPERTIES
+        #define MQTT_MAX_USER_PROPERTIES 32
+    #endif
+    #ifndef MQTT_MAX_SUBSCRIPTION_IDS
+        #define MQTT_MAX_SUBSCRIPTION_IDS 32
+    #endif
+    #ifndef MQ_SP_MAX_PARAMETERS
+        #define MQ_SP_MAX_PARAMETERS 64
+    #endif
+    #ifndef MQ_SP_MAX_PROPERTIES
+        #define MQ_SP_MAX_PROPERTIES 8
+    #endif
+#endif
+
 // THE INBOUND QoS 2 TABLE on a host (MqttSession.h, MQTT_SESSION_MAX_INBOUND_QOS2):
 // 255, stated as the client's Receive Maximum at 5.0 - a consumer on a WAN link
 // with only a board's 16 in flight is held to 16 round trips' worth.

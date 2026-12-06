@@ -63,6 +63,11 @@
 #define MQTT_SESSION_MAX_INFLIGHT 16
 #endif
 
+// SUBSCRIBEs and UNSUBSCRIBEs in flight at once (a host's: MqttFeatures.h).
+#ifndef MQTT_SESSION_MAX_CONTROL_IDS
+#define MQTT_SESSION_MAX_CONTROL_IDS 8
+#endif
+
 // Subscriptions the session holds and re-establishes: no fixed number, on a
 // host or a board. The table grows with the program's subscriptions, each
 // filter in its own allocation, until memory runs out (outOfMemory()). (It was
@@ -290,9 +295,9 @@ private:
     // matches the PUBLISH, and its replay bytes are discarded while the peer
     // still owes an acknowledgement for it.
     //
-    // Small and fixed: a client with more than eight subscribes in flight at
-    // once is not a shape this library is for, and the ninth simply waits.
-    static const size_t kMaxControlIds = 8;
+    // Fixed: eight on a board, MQTT_SESSION_MAX_CONTROL_IDS (64) on a host,
+    // where a connection may carry hundreds of filters; the next simply waits.
+    static const size_t kMaxControlIds = MQTT_SESSION_MAX_CONTROL_IDS;
     uint16_t _controlIds[kMaxControlIds];
 
     MqttGrowList<MqttStoredSubscription> _subscriptions;

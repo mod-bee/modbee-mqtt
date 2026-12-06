@@ -62,4 +62,12 @@ unsigned usableCpus();
 // The CPU the i-th of usableCpus() is, to pin a thread to (Linux; i itself elsewhere).
 unsigned usableCpu(unsigned index);
 
+// HOW MUCH MEMORY THIS PROCESS MAY USE: a container's limit (cgroup v2
+// memory.max, v1 memory.limit_in_bytes) when there is one, else the
+// machine's. What the server's "auto" budgets are a share of. 0: unknown.
+unsigned long long usableMemoryBytes();
+
+// The memory this process holds now (resident). 0: unknown.
+unsigned long long residentBytes();
+
 } // namespace server_os

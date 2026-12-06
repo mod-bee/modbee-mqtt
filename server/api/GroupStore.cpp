@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <map>
 
 
@@ -21,7 +22,11 @@ struct GroupStore::Change {
     std::string name, connection;
     AppConsumeOptions options;
     int64_t emptySinceMs = 0;
-    std::string message;          // encoded
+    std::string message;          // encoded - as it is written
+    std::shared_ptr<const AppMessage> pending;    // PutMessage: until then
+    size_t bytes = 0;             // PutMessage: its payload, for behind()
+    std::chrono::steady_clock::time_point at;     // made
+    uint64_t number = 0;          // queue()'s answer
 };
 
 namespace {
@@ -353,22 +358,20 @@ uint64_t GroupStore::queue(Change change) {
             auto put = _pendingPut.find(change.id);
             if (put != _pendingPut.end()) {
                 // ACKNOWLEDGED BEFORE IT WAS WRITTEN: neither is. The put
-                // stays in the queue as Nothing, so the writer still wakes and
-                // still says committed past it.
-                Change& gone = _queue[put->second];
-                _pendingBytes.fetch_sub(gone.message.size(), std::memory_order_relaxed);
+                // stays in the queue as Nothing, so the writer still says
+                // committed past it.
+                Change& gone = _queue[(size_t)(put->second - _queueBase)];
                 gone.kind = Change::Nothing;
+                gone.pending.reset();
                 std::string().swap(gone.message);
                 _pendingPut.erase(put);
-                return ++_queued;
+                return _queued;
             }
         }
-        if (change.kind == Change::PutMessage) {
-            _pendingPut[change.id] = _queue.size();
-            _pendingBytes.fetch_add(change.message.size(), std::memory_order_relaxed);
-        }
+        change.at = std::chrono::steady_clock::now();
+        change.number = number = ++_queued;
+        if (change.kind == Change::PutMessage) _pendingPut[change.id] = _queueBase + _queue.size();
         _queue.push_back(std::move(change));
-        number = ++_queued;
     }
     _wake.notify_one();
     return number;
@@ -394,13 +397,15 @@ uint64_t GroupStore::dropGroup(const std::string& name, const std::string& conne
 }
 
 uint64_t GroupStore::putMessage(uint64_t id, const std::string& name, const std::string& connection,
-                                const AppMessage& message) {
+                                const std::shared_ptr<const AppMessage>& message) {
     Change change;
     change.kind = Change::PutMessage;
     change.id = id;
     change.name = name;
     change.connection = connection;
-    change.message = encodeMessage(message);
+    change.pending = message;
+    change.bytes = message ? message->payload.size() + message->topic.size() : 0;
+    if (_config.writeAfterMs == 0 && message) change.message = encodeMessage(*message);
     return queue(std::move(change));
 }
 
@@ -414,25 +419,58 @@ uint64_t GroupStore::dropMessage(uint64_t id) {
 bool GroupStore::flush(uint32_t ms) {
     std::unique_lock<std::mutex> guard(_lock);
     const uint64_t wanted = _queued;
-    return _done.wait_for(guard, std::chrono::milliseconds(ms), [&] { return _committed.load() >= wanted; });
+    _flushing = true;
+    _wake.notify_one();
+    const bool done = _done.wait_for(guard, std::chrono::milliseconds(ms), [&] { return _committed.load() >= wanted; });
+    _flushing = false;
+    return done;
 }
 
 void GroupStore::write() {
+    const auto after = std::chrono::milliseconds(_config.writeAfterMs);
     std::unique_lock<std::mutex> guard(_lock);
     while (true) {
         _wake.wait(guard, [&] { return _quit || !_queue.empty(); });
         if (_queue.empty() && _quit) break;
+        // WHAT IS DUE: the queue's front, up to the first message put less
+        // than writeAfterMs ago - everything behind that is younger still.
+        // Stopping (_quit) or flush(): all of it.
+        const auto now = std::chrono::steady_clock::now();
+        const bool all = _quit || _flushing || _config.writeAfterMs == 0;
+        size_t due = 0;
+        size_t overdue = 0;
+        while (due < _queue.size()) {
+            const Change& c = _queue[due];
+            if (!all && c.kind == Change::PutMessage && now - c.at < after) break;
+            if (c.kind == Change::PutMessage) overdue += c.bytes;
+            due++;
+        }
+        _overdueBytes.store(overdue, std::memory_order_relaxed);
+        if (due == 0) {
+            // The front is a message still inside its wait: wake when it is
+            // due, or at a new change, a flush or the end.
+            _wake.wait_until(guard, _queue.front().at + after);
+            continue;
+        }
         std::vector<Change> batch;
-        batch.swap(_queue);
-        _pendingPut.clear();
-        size_t bytes = 0;
-        for (const Change& c : batch) bytes += c.kind == Change::PutMessage ? c.message.size() : 0;
-        _pendingBytes.fetch_sub(bytes, std::memory_order_relaxed);
-        const uint64_t last = _queued;
+        batch.reserve(due);
+        for (size_t n = 0; n < due; n++) {
+            Change& c = _queue.front();
+            if (c.kind == Change::PutMessage) _pendingPut.erase(c.id);
+            batch.push_back(std::move(c));
+            _queue.pop_front();
+            _queueBase++;
+        }
+        const uint64_t last = batch.back().number;
         guard.unlock();
+        for (Change& c : batch) {
+            if (c.kind == Change::PutMessage && c.message.empty() && c.pending) c.message = encodeMessage(*c.pending);
+            c.pending.reset();
+        }
         if (!apply(batch)) _failures++;
         _commits++;
         _changes += batch.size();
+        _overdueBytes.store(0, std::memory_order_relaxed);
         // Whether or not it reached the disk: a writer that cannot write
         // must not hold every publisher's PUBACK for ever.
         _committed.store(last);

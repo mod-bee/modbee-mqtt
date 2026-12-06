@@ -29,5 +29,6 @@
 #include <memory>
 #include <string>
 
+// loadSeconds: how long the start waits to read the topic back (retained.kafka-load-seconds).
 std::unique_ptr<RetainedBackend> makeRetainedKafka(const KafkaClusterConfig& cluster,
-                                                   const std::string& topic);
+                                                   const std::string& topic, long long loadSeconds = 300);

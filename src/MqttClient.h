@@ -186,6 +186,9 @@ struct MqttStatus {
     uint32_t published = 0;
     uint32_t received = 0;
     uint32_t publishFailures = 0;
+    // Of those, publishes larger than the server's Maximum Packet Size (or
+    // than this client's transmit buffer): never sent.
+    uint32_t publishTooLarge = 0;
     uint32_t reconnects = 0;
     uint32_t protocolErrors = 0;
 

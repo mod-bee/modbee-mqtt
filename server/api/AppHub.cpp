@@ -166,6 +166,7 @@ bool AppHub::begin(size_t shards, std::string& error) {
         c.directory = _config.directory;
         c.syncFull = _config.syncFull;
         c.maxPendingBytes = _config.maxPendingBytes;
+        c.writeAfterMs = _config.syncFull ? 0 : _config.writeAfterMs;
         _store.reset(new GroupStore(c));
         std::vector<StoredGroup> kept;
         // After each commit the shards look at the PUBACKs they hold.
@@ -306,8 +307,10 @@ uint32_t AppHub::offer(uint32_t index, MqttBroker& broker, const MqttBrokerRoute
     // A group took it, so it has somewhere to go: not 0x10 No matching
     // subscribers, as with a Kafka mapping that took it.
     if (taken) {
-        // Kept by a group: the PUBACK waits for the disk (service()).
-        if (kept != 0) shard.holds.emplace_back(kept, deferral);
+        // Kept by a group: with every message written at once (sync full),
+        // the PUBACK waits for the disk (service()); written only if it
+        // waits, it goes now - the group has it.
+        if (kept != 0 && _store && _store->writeAfterMs() == 0) shard.holds.emplace_back(kept, deferral);
         else broker.concludeDeferred(deferral, 1, 0);
         return 1;
     }
@@ -329,7 +332,7 @@ bool AppHub::take(Group& group, const std::shared_ptr<const AppMessage>& message
     entry->message = message;
     if (_store && group.durable) {
         entry->stored = _nextStored++;
-        const uint64_t n = _store->putMessage(entry->stored, group.name, group.connection, *message);
+        const uint64_t n = _store->putMessage(entry->stored, group.name, group.connection, message);
         if (change) *change = n;
     }
     group.queued++;
@@ -826,6 +829,16 @@ std::vector<AppGroupInfo> AppHub::groups() const {
         info.members = (uint32_t)group.members.size();
         info.queued = group.queued;
         for (const Member* member : group.members) info.inFlight += member->inFlight.size();
+        // Each queue is in the order it was taken: its first is its oldest.
+        const auto older = [&info](const std::shared_ptr<Entry>& e) {
+            const int64_t at = e && e->message ? e->message->brokerTimeMs : 0;
+            if (at > 0 && (info.oldestMs == 0 || at < info.oldestMs)) info.oldestMs = at;
+        };
+        if (!group.waiting.empty()) older(group.waiting.front());
+        for (const Member* member : group.members) {
+            if (!member->pending.empty()) older(member->pending.front());
+            if (!member->inFlight.empty()) older(member->inFlight.begin()->second);
+        }
         info.refused = group.refused;
         out.push_back(info);
     }

@@ -39,6 +39,9 @@ public:
     MetricsEndpoint() = default;
     ~MetricsEndpoint() { stop(); }
     MetricsEndpoint(const MetricsEndpoint&) = delete;
+private:
+    size_t _maxBody = (size_t)64 << 20;
+public:
     MetricsEndpoint& operator=(const MetricsEndpoint&) = delete;
 
     // Binds now (so a busy port is an error here, not later) and serves on a
@@ -52,6 +55,9 @@ public:
     void setHealth(HealthFn health, void* context) { _health = health; _healthContext = context; }
     // Before start().
     void setRest(RestFn rest, void* context) { _rest = rest; _restContext = context; }
+    // The largest REST body taken (api.max-message-mb, as gRPC's): a
+    // PutEdgeNode declaring tens of thousands of metrics is megabytes.
+    void maxBody(size_t bytes) { _maxBody = bytes; }
     uint16_t port() const { return _port; }
 
 private:

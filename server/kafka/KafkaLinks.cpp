@@ -12,14 +12,11 @@
 #include "ShardAccounts.h"
 #include "ShardedBroker.h"
 
+#include <algorithm>
 #include <cstdio>
 
 namespace {
 
-// The largest message a link carries either way: Kafka's own default
-// record size, and room for the MQTT packet around it.
-const size_t kMaxRecordBytes = 1048576;
-const uint32_t kMaxPacket = (uint32_t)kMaxRecordBytes + 65536;
 
 // Kafka's rule: 1 to 249 of [A-Za-z0-9._-], and not "." or "..".
 bool kafkaTopicOk(const std::string& topic) {
@@ -72,6 +69,7 @@ std::string signatureOf(const ServerConfig& section) {
 // One link: its broker, the pipe and the login in front of it.
 struct KafkaLinks::Link {
     std::string signature;
+    std::string sizes;                     // its KafkaLink sizes, part of the signature
     ServerConfig section;                  // what its pipe runs
     std::string cluster;
     std::string user, password;
@@ -141,7 +139,7 @@ bool KafkaLinks::sectionFor(const std::string& id, const AppKafkaLinkSpec& link,
         m.cluster = cluster->id;
         m.filters.push_back("#");
         m.kafkaTopic = link.outTopic;
-        m.maxRecordBytes = kMaxRecordBytes;
+        m.maxRecordBytes = link.messageBytes();
         m.allHeaders = true;
         m.acknowledgeOnKafka = true;
         m.messageTimeoutMs = 0;              // until Kafka has it
@@ -197,13 +195,17 @@ bool KafkaLinks::open(const std::string& id, const AppKafkaLinkSpec& link, AppLo
     std::lock_guard<std::mutex> hold(_lock);
     ServerConfig section;
     if (!sectionFor(id, link, section, error)) return false;
-    const std::string signature = signatureOf(section);
+    const std::string sizes = std::to_string(link.maxMessageBytes) + '/' + std::to_string(link.queueMessages) + '/' +
+                              std::to_string(link.queueBytes) + '/' + std::to_string(link.receiveMaximum) + '/' +
+                              std::to_string(link.maxRetained);
+    const std::string signature = signatureOf(section) + sizes;
     std::unique_ptr<Link>& slot = _links[id];
     if (!slot || slot->signature != signature) {
         // Made again: what the old one holds for Kafka is given a few seconds.
         if (slot) reap(std::move(slot));
         std::unique_ptr<Link> made(new Link());
         made->signature = signature;
+        made->sizes = sizes;
         made->section = section;
         made->cluster = section.clusters[0].id;
         made->user = id;
@@ -220,17 +222,20 @@ bool KafkaLinks::open(const std::string& id, const AppKafkaLinkSpec& link, AppLo
         c.broker.maxConnections = 4;
         c.broker.maxSessions = 4;
         c.broker.connectionCapacity = 4;
-        c.broker.receiveBufferSize = kMaxPacket;
-        c.broker.transmitBufferSize = kMaxPacket;
-        c.broker.maximumPacketSize = kMaxPacket;
-        c.broker.receiveMaximum = 256;
+        // Its sizes: the spec's (KafkaLink), or these. The largest message
+        // either way, and room for the MQTT packet around it.
+        const uint32_t packet = link.messageBytes() + 65536u;
+        c.broker.receiveBufferSize = packet;
+        c.broker.transmitBufferSize = packet;
+        c.broker.maximumPacketSize = packet;
+        c.broker.receiveMaximum = (uint16_t)(link.receiveMaximum ? std::min<uint32_t>(link.receiveMaximum, 65535) : 4096);
         c.broker.maxSubscriptionsPerSession = 4096;
         // What Kafka hands the connection faster than it takes it waits here.
-        c.broker.maxQueuedPerSession = _queueLimit.load();
-        c.broker.maxQueuedBytesPerSession = 64u << 20;
+        c.broker.maxQueuedPerSession = link.queueMessages ? (size_t)link.queueMessages : _queueLimit.load();
+        c.broker.maxQueuedBytesPerSession = link.queueBytes ? (size_t)link.queueBytes : (size_t)64 << 20;
         // Retained messages Kafka's records ask it to keep - each costs room
         // whether used or not, and a producer could ask for many.
-        c.broker.maxRetained = 1000;
+        c.broker.maxRetained = link.maxRetained ? link.maxRetained : 10000;
         c.broker.maximumSessionExpiry = 0xFFFFFFFFu;
         c.broker.allowAnonymous = false;
         // Grown as used: the limits above are what it may reach, not what an
@@ -333,7 +338,7 @@ void KafkaLinks::clustersChanged(const ServerConfig& section) {
         // The mappings as they run, on the cluster as it is now.
         ServerConfig next = link.section;
         next.clusters.assign(1, *now);
-        const std::string signature = signatureOf(next);
+        const std::string signature = signatureOf(next) + link.sizes;
         if (signature == link.signature) continue;
         std::string why;
         if (!link.pipe->apply(next, why)) {

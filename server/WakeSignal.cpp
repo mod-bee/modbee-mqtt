@@ -21,15 +21,16 @@ bool WakeSignal::open() {
 void WakeSignal::close() {
     if (_handle >= 0) ::close(_handle);
     _handle = -1;
+    _pending.store(false);
 }
 
-void WakeSignal::signal() {
+void WakeSignal::raise() {
     const uint64_t one = 1;
     const ssize_t ignored = ::write(_handle, &one, sizeof one);
     (void)ignored;
 }
 
-bool WakeSignal::drain() {
+bool WakeSignal::consume() {
     uint64_t counter = 0;
     return ::read(_handle, &counter, sizeof counter) == (ssize_t)sizeof counter;   // non-blocking
 }
@@ -65,14 +66,15 @@ bool WakeSignal::open() {
 void WakeSignal::close() {
     if (_handle >= 0) MQ_CLOSE(_handle);
     _handle = -1;
+    _pending.store(false);
 }
 
-void WakeSignal::signal() {
+void WakeSignal::raise() {
     const char one = 1;
     ::send(_handle, &one, 1, 0);
 }
 
-bool WakeSignal::drain() {
+bool WakeSignal::consume() {
     char discard[64];
     bool signalled = false;
     while (::recv(_handle, discard, (int)sizeof discard, 0) > 0) signalled = true;
@@ -80,3 +82,26 @@ bool WakeSignal::drain() {
 }
 
 #endif
+
+// A SYSTEM CALL ONLY WHEN IT CHANGES SOMETHING. Every shard, and every part of
+// the server with work for one, signals and drains its descriptor each pass;
+// a write to one already signalled, and a read of one not, were two system
+// calls in three on a busy server - a failed read() each pass of every shard.
+// `_pending` says whether the descriptor holds a signal: signal() writes only
+// if it did not, drain() reads only if it does.
+//
+// No signal is lost. drain() reads the descriptor and then clears `_pending`
+// with an exchange: one signal() racing it either finds `_pending` still set
+// (and its work was posted before - the exchange reading its write makes that
+// work visible to whoever drained) or finds it clear and writes again.
+void WakeSignal::signal() {
+    if (_pending.exchange(true, std::memory_order_acq_rel)) return;
+    raise();
+}
+
+bool WakeSignal::drain() {
+    if (!_pending.load(std::memory_order_acquire)) return false;
+    consume();
+    _pending.exchange(false, std::memory_order_acq_rel);
+    return true;
+}

@@ -42,6 +42,9 @@ public:
     void enable(bool on);
     bool enabled() const { return _enabled.load(); }
     uint64_t kept() const { return _kept.load(); }
+    // Births the retained store had no room for (broker.max-retained): not
+    // kept on $sparkplug/certificates/..., counted and logged.
+    uint64_t refused() const { return _refused.load(); }
 
     // "$sparkplug/certificates/..." - a topic only the server writes.
     static bool isCertificate(const std::string& topic);
@@ -58,5 +61,7 @@ public:
 private:
     std::atomic<bool> _enabled;
     std::atomic<uint64_t> _kept{0};
+    std::atomic<uint64_t> _refused{0};
+    std::atomic<int64_t> _refusedSaidAt{0};
     std::vector<std::unique_ptr<Shard>> _shards;
 };

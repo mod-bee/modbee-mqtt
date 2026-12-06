@@ -301,6 +301,51 @@ public:
     bool empty() const { return size() == 0; }
 };
 
+// A session's subscription slots: in blocks that never move, so a pointer to
+// one stays good however many more are added (the broker holds them while it
+// routes). growFor() adds blocks to hold `needed`, never past `most`.
+class MqttSubscriptionSlots {
+public:
+    static const size_t kBlock = 16;
+    MqttSubscriptionSlots() = default;
+    // Copied whole - a session is copied as the broker sizes its tables - and
+    // the copy's blocks are its own.
+    MqttSubscriptionSlots(const MqttSubscriptionSlots& other) { copyFrom(other); }
+    MqttSubscriptionSlots& operator=(const MqttSubscriptionSlots& other) {
+        if (this != &other) {
+            clear();
+            copyFrom(other);
+        }
+        return *this;
+    }
+    size_t size() const { return _capacity; }
+    bool empty() const { return _capacity == 0; }
+    void clear() {
+        _blocks.clear();
+        _capacity = 0;
+    }
+    void growTo(size_t slots) {
+        while (_capacity < slots) {
+            _blocks.emplace_back(new MqttBrokerSubscription[kBlock]);
+            _capacity += kBlock;
+        }
+    }
+    void growFor(size_t needed, size_t most) {
+        if (needed <= _capacity) return;
+        growTo(needed < most ? needed : most);
+    }
+    MqttBrokerSubscription& operator[](size_t index) { return _blocks[index / kBlock][index % kBlock]; }
+    const MqttBrokerSubscription& operator[](size_t index) const { return _blocks[index / kBlock][index % kBlock]; }
+
+private:
+    void copyFrom(const MqttSubscriptionSlots& other) {
+        growTo(other._capacity);
+        for (size_t i = 0; i < other._capacity; i++) (*this)[i] = other[i];
+    }
+    std::vector<std::unique_ptr<MqttBrokerSubscription[]>> _blocks;
+    size_t _capacity = 0;
+};
+
 class MqttBrokerSession {
 public:
     // Sized once, at startup. A broker that grew these per client would do its
@@ -308,6 +353,11 @@ public:
     // `reserveNow` false defers reserving the slots until first use; see
     // MqttBrokerConfig::reserveUpFront.
     void configure(size_t maxSubscriptions, size_t maxQueued, bool reserveNow = true);
+    // Its own subscription limit (a deep-queue login's): slots grow to it as
+    // it subscribes; never below what it holds.
+    void setSubscriptionLimit(size_t most) {
+        _maxSubscriptions = most > _subscriptionsUsed ? most : _subscriptionsUsed;
+    }
 
     // A counter the session bumps whenever its SUBSCRIPTIONS change.
     //
@@ -643,7 +693,11 @@ private:
     // array that moved under them would leave those pointing at freed memory.
     // The queue the same on a board; on a host, its first block, and more as
     // freeSlot() needs them - blocks never move (MqttDeliverySlots).
-    void reserveSubscriptions() { if (_subscriptions.empty()) _subscriptions.resize(_maxSubscriptions); }
+    // A host's grow a block at a time instead (MqttSubscriptionSlots): blocks
+    // never move either, so the pointers stay good, and a session pays for
+    // the subscriptions it has, not for the most it may have - all of them
+    // at once was 128 bytes a slot, 13 GB for 100,000 sessions allowed 1,024.
+    void reserveSubscriptions() { _subscriptions.growFor(_subscriptionsUsed + 1, _maxSubscriptions); }
     void reserveQueue() {
 #if defined(MQTT_PLATFORM_HOST)
         if (_queue.empty()) _queue.growTo(_maxQueued < MqttDeliverySlots::kBlock ? _maxQueued : MqttDeliverySlots::kBlock);
@@ -655,7 +709,7 @@ private:
     // and the queue is under its limit - and its index. Null when full.
     MqttBrokerDelivery* freeSlot(size_t& index);
     bool _reservedUpFront = false;
-    std::vector<MqttBrokerSubscription> _subscriptions;
+    MqttSubscriptionSlots _subscriptions;
     size_t _subscriptionsUsed = 0;
     uint32_t* _revision = nullptr;
 #if defined(MQTT_PLATFORM_HOST)

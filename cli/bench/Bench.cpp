@@ -41,6 +41,7 @@
 #include <vector>
 
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <sys/epoll.h>
 #include <unistd.h>
 
@@ -88,6 +89,8 @@ struct Options {
     long long connectRate = 5000;        // new connections per second, all threads
     long long duration = 30;             // seconds to hold or run, after connecting
     long long keepAlive = 60;
+    long long sessionExpiry = 0;      // > 0: persistent sessions (Clean Start 0), kept this long
+    bool retain = false;              // pub: every message retained (each publisher its own topic)
     long long sweepMs = 1000;
     long long probes = 4;
     long long probeIntervalMs = 100;
@@ -343,7 +346,7 @@ void service(Worker& worker, BenchClient& bench, uint64_t now) {
             putU64(p + 16, wallNs());
             const MqttResult queued = bench.client.publishSeries(
                 bench.topic.c_str(), p, bench.payload.size(), (uint8_t)worker.options->qos,
-                false, &onPublishDone, &bench);
+                worker.options->retain, &onPublishDone, &bench);
             if (queued == MqttResult::Queued) {
                 bench.sequence++;
                 shared.sent++;
@@ -414,6 +417,11 @@ void runWorker(Worker& worker, long long firstId, long long count, long long pro
             connection.clientId = options.idPrefix + "-" + std::to_string(id);
             connection.version = options.version;
             connection.keepAlive = (uint16_t)options.keepAlive;
+            if (options.sessionExpiry > 0) {
+                connection.cleanStart = false;
+                connection.hasSessionExpiry = true;
+                connection.sessionExpiryInterval = (uint32_t)options.sessionExpiry;
+            }
             MqttClientConfig behaviour;
             behaviour.autoReconnect = false;
             const size_t buffer = std::max<size_t>(256, payloadSize + 128);
@@ -560,7 +568,21 @@ void runLeanWorker(Worker& worker, long long firstId, long long count) {
     std::memset(&broker, 0, sizeof broker);
     broker.sin_family = AF_INET;
     broker.sin_port = htons(options.port);
-    inet_pton(AF_INET, options.host.c_str(), &broker.sin_addr);
+    // An address, or a name looked up once (it took only an address, and a
+    // name failed every connection without saying why).
+    if (inet_pton(AF_INET, options.host.c_str(), &broker.sin_addr) != 1) {
+        struct addrinfo hints;
+        std::memset(&hints, 0, sizeof hints);
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        struct addrinfo* found = nullptr;
+        if (getaddrinfo(options.host.c_str(), nullptr, &hints, &found) != 0 || found == nullptr) {
+            std::fprintf(stderr, "modbee-mqtt bench: cannot resolve %s\n", options.host.c_str());
+            return;
+        }
+        broker.sin_addr = ((struct sockaddr_in*)found->ai_addr)->sin_addr;
+        freeaddrinfo(found);
+    }
 
     std::vector<LeanConn> conns((size_t)count);
     const long long perThreadRate = std::max<long long>(1, options.connectRate / options.threads);
@@ -713,6 +735,8 @@ const std::vector<ArgSpec>& benchSpecs() {
         {"size", 's', true, "pub: payload bytes, at least 24 (default 64)"},
         {"qos", 'q', true, "pub/sub: 0, 1 or 2 (default 0)"},
         {"topic", 't', true, "topic prefix (default bench)"},
+        {"session-expiry", 0, true, "persistent sessions (Clean Start 0) kept this many seconds (default 0: clean)"},
+        {"retain", 0, false, "pub: every message retained, each publisher on its own topic"},
         {"id-prefix", 0, true, "client identifier prefix (default bench)"},
         {"bind", 'b', true, "source addresses: 127.0.0.2-127.0.0.12 or a,b,c"},
         {"rss-pid", 0, true, "broker process id, to report its resident memory"},
@@ -756,6 +780,7 @@ int cmdBench(int argc, char** argv) {
         !args.getInt("connect-rate", 5000, 1, 10000000, options.connectRate) ||
         !args.getInt("duration", 30, 1, 86400 * 7, options.duration) ||
         !args.getInt("keepalive", 60, 0, 65535, options.keepAlive) ||
+        !args.getInt("session-expiry", 0, 0, 4294967295LL, options.sessionExpiry) ||
         !args.getInt("sweep-ms", 1000, 1, 600000, options.sweepMs) ||
         !args.getInt("probes", options.mode == "conn" ? 4 : 0, 0, 1000, options.probes) ||
         !args.getInt("probe-interval", 100, 1, 600000, options.probeIntervalMs) ||
@@ -769,6 +794,7 @@ int cmdBench(int argc, char** argv) {
     options.port = (uint16_t)port;
     options.host = args.get("host", "127.0.0.1");
     options.topic = args.get("topic", "bench");
+    options.retain = args.has("retain");
     options.idPrefix = args.get("id-prefix", ("bench-" + options.mode).c_str());
     options.json = args.has("json");
     options.lean = args.has("lean");

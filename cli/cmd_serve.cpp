@@ -137,12 +137,23 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"listener", 0, true, "a named TLS listener with its own client CA and cap, apart from the others (repeatable): "
                               "name=NAME,port=N,cert=FILE,key=FILE[,client-ca=FILE][,client-cert=required|optional][,max=N]"},
         {"max-listener-connections", 0, true, "room kept for every named listener together, whole server (default 10000)"},
-        {"max-packet", 0, true, "largest packet accepted, bytes (default 65536)"},
+        {"max-packet", 0, true, "largest packet accepted, bytes (default 16777216)"},
         {"queue", 0, true, "messages held per session (default 1000)"},
-        {"queue-bytes", 0, true, "bytes held per session (default 1048576, 0 no cap)"},
-        {"queue-bytes-total", 0, true, "bytes held in every session together, whole server (default 67108864, 0 no cap)"},
-        {"subscriptions", 0, true, "subscriptions per session (default 32)"},
-        {"max-retained", 0, true, "retained topics kept, whole server (default 10000)"},
+        {"queue-bytes", 0, true, "bytes held per session (default 16777216, 0 no cap)"},
+        {"queue-bytes-total", 0, true, "bytes held in every session together, whole server (default -1: a quarter of the memory it may use; 0 no cap)"},
+        {"subscriptions", 0, true, "subscriptions per session (default 1024)"},
+        {"internal-queue", 0, true, "messages held for the server's own connections to itself, each (default 1000000)"},
+        {"internal-queue-bytes", 0, true, "bytes held for each of them (default -1: a quarter of the memory it may use, at least 256 MB)"},
+        {"mailbox", 0, true, "messages a shard may hold for the others at once (default 262144)"},
+        {"memory-limit-percent", 0, true, "past this percent of the memory it may use, take nothing new in until 10 points under (default 85, 0 off)"},
+        {"max-retained", 0, true, "retained topics kept, whole server (default 100000)"},
+        {"max-session-expiry", 0, true, "the longest a disconnected session is kept, seconds (default 3600)"},
+        {"connect-timeout", 0, true, "seconds a connection has to send its CONNECT, TLS included (default 10)"},
+        {"max-sessions-per-login", 0, true, "sessions one login may hold, per shard (default 8, 0 no limit)"},
+        {"group-queue", 0, true, "messages a consumer group holds (default 100000)"},
+        {"write-after-ms", 0, true, "a group's message or an edge node's value is written once unconfirmed this long (default 5000; sync full: at once)"},
+        {"write-behind-mb", 0, true, "group messages waiting for the disk past which groups take no more (default 256)"},
+        {"retained-save-after-ms", 0, true, "--retained-store file: written this long after a change (default 2000)"},
         {"username", 0, true, "require this MQTT user name of every client (with --password)"},
         {"password", 0, true, "the password for --username"},
         {"retained-store", 0, true, "where retained messages are kept as well: memory (default), file, kafka"},
@@ -339,6 +350,7 @@ int cmdServe(int argc, char** argv) {
     long long port = b.port, tlsPort = b.tlsPort, shards = (long long)b.shards,
               packet = b.maxPacket, queue = (long long)b.queue,
               subscriptions = (long long)b.subscriptions,
+              perLogin = file.authentication.maxSessionsPerLogin,
               retained = (long long)b.maxRetained;
     if (!flag("port", 1883, 0, 65535, port) || !flag("tls-port", 8883, 0, 65535, tlsPort) ||
         !flag("shards", 0, 0, 1024, shards) ||
@@ -348,13 +360,24 @@ int cmdServe(int argc, char** argv) {
         !flag("topic-alias-maximum", 64, 0, MQTT_MAX_ALIASES, b.topicAliasMaximum) ||
         !flag("max-sessions", 0, 0, 100000000, b.maxSessions) ||
         !flag("max-listener-connections", 10000, 0, 100000000, b.maxListenerConnections) ||
-        !flag("max-packet", 65536, 64, 268435455, packet) ||
+        !flag("max-packet", 16777216, 64, 268435455, packet) ||
         !flag("queue", 1000, 1, 1000000, queue) ||
-        !flag("subscriptions", 32, 1, 100000, subscriptions) ||
-        !flag("max-retained", 10000, 0, 10000000, retained) ||
+        !flag("subscriptions", 1024, 1, 1000000, subscriptions) ||
+        !flag("internal-queue", 1000000, 1000, 100000000, b.internalQueue) ||
+        !flag("internal-queue-bytes", -1, -1, 1LL << 44, b.internalQueueBytes) ||
+        !flag("mailbox", 262144, 4096, 1LL << 28, b.mailbox) ||
+        !flag("memory-limit-percent", 85, 0, 99, b.memoryLimitPercent) ||
+        !flag("max-retained", 100000, 0, 100000000, retained) ||
+        !flag("max-session-expiry", 3600, 0, 4294967295LL, b.maxSessionExpiry) ||
+        !flag("connect-timeout", 10, 1, 300, b.connectTimeout) ||
+        !flag("max-sessions-per-login", 8, 0, 1000000, perLogin) ||
+        !flag("group-queue", 100000, 1, 100000000, file.api.maxQueued) ||
+        !flag("write-after-ms", 5000, 0, 3600000, file.sessions.writeAfterMs) ||
+        !flag("write-behind-mb", 256, 1, 1LL << 20, file.sessions.writeBehindMb) ||
+        !flag("retained-save-after-ms", 2000, 0, 3600000, file.retained.saveAfterMs) ||
         !flag("status-every", 5, 0, 86400, b.statusEvery) ||
-        !flag("queue-bytes", 1048576, 0, 1LL << 40, b.queueBytes) ||
-        !flag("queue-bytes-total", 67108864, 0, 1LL << 44, b.queueBytesTotal) ||
+        !flag("queue-bytes", 16777216, 0, 1LL << 40, b.queueBytes) ||
+        !flag("queue-bytes-total", -1, -1, 1LL << 44, b.queueBytesTotal) ||
         !flag("authority-timeout-ms", 2000, 50, 60000, file.authentication.authority.timeoutMs)) {
         std::fprintf(stderr, "modbee-mqtt serve: %s\n", args.error().c_str());
         return 2;
@@ -365,6 +388,7 @@ int cmdServe(int argc, char** argv) {
     b.maxPacket = (uint32_t)packet;
     b.queue = (size_t)queue;
     b.subscriptions = (size_t)subscriptions;
+    file.authentication.maxSessionsPerLogin = perLogin;
     b.maxRetained = (size_t)retained;
     if (args.has("metrics-port")) {
         long long metricsPort = 0;
@@ -527,8 +551,14 @@ int cmdServe(int argc, char** argv) {
     config.broker.maximumPacketSize = b.maxPacket;
     config.broker.maxQueuedPerSession = b.queue;
     config.broker.maxQueuedBytesPerSession = (size_t)b.queueBytes;
+    // -1: a quarter of the memory the server may use (64 MB if that is unknown).
+    if (b.queueBytesTotal < 0) {
+        const unsigned long long memory = server_os::usableMemoryBytes();
+        b.queueBytesTotal = memory ? (long long)(memory / 4) : 67108864LL;
+    }
     config.broker.maxQueuedBytesTotal = (size_t)((b.queueBytesTotal + (long long)count - 1) / (long long)count);
     config.maxQueuedBytesTotal = (size_t)b.queueBytesTotal;
+    config.mailboxCapacity = (size_t)b.mailbox;
     config.broker.maxSubscriptionsPerSession = b.subscriptions;
     config.broker.maximumSessionExpiry = (uint32_t)b.maxSessionExpiry;
     config.broker.connectTimeoutMs = (mq_time_t)(b.connectTimeout * 1000);
@@ -572,7 +602,7 @@ int cmdServe(int argc, char** argv) {
 #endif
     std::unique_ptr<RetainedKeeper> keeper;
     if (file.retained.store == RetainedStore::File) {
-        keeper.reset(new RetainedKeeper(makeRetainedFile(file.retained.file)));
+        keeper.reset(new RetainedKeeper(makeRetainedFile(file.retained.file, file.retained.saveAfterMs)));
     }
 #if defined(MODBEE_HAVE_KAFKA)
     if (file.retained.store == RetainedStore::Kafka) {
@@ -583,7 +613,7 @@ int cmdServe(int argc, char** argv) {
                                  "(kafka.clusters)\n");
             return 2;
         }
-        keeper.reset(new RetainedKeeper(makeRetainedKafka(*cluster, file.retained.topic)));
+        keeper.reset(new RetainedKeeper(makeRetainedKafka(*cluster, file.retained.topic, file.retained.kafkaLoadSeconds)));
     }
 #endif
     if (keeper) extensions.add(keeper.get());
@@ -672,8 +702,13 @@ int cmdServe(int argc, char** argv) {
     // node's data, a group's connection held back while its application is
     // behind) queue deeper than a device: 100,000 messages, 256 MB, their own.
     config.broker.deepQueueLogins.push_back(internalUser);
-    config.broker.deepQueueMessages = 100000;
-    config.broker.deepQueueBytes = (size_t)256 << 20;
+    config.broker.deepQueueMessages = (size_t)b.internalQueue;
+    if (b.internalQueueBytes < 0) {
+        const unsigned long long quarter = server_os::usableMemoryBytes() / 4;
+        b.internalQueueBytes = (long long)std::max<unsigned long long>(quarter, 256ull << 20);
+    }
+    config.broker.deepQueueBytes = (size_t)b.internalQueueBytes;
+    config.broker.deepQueueSubscriptions = 1000000;     // a host's filters, every group's: not a device's quota
     if (file.authentication.authority.enabled) {
 #if defined(MODBEE_HAVE_APP_API)
         AuthorityConfig a;
@@ -755,6 +790,8 @@ int cmdServe(int argc, char** argv) {
         if (file.sessions.store == SessionStore::File) {
             h.directory = file.sessions.directory;
             h.syncFull = file.sessions.syncFull;
+            h.writeAfterMs = (uint32_t)file.sessions.writeAfterMs;
+            h.maxPendingBytes = (size_t)file.sessions.writeBehindMb << 20;
         }
         hub.reset(new AppHub(h));
         extensions.add(hub.get());
@@ -796,9 +833,11 @@ int cmdServe(int argc, char** argv) {
         if (!file.api.tlsClientCa.empty()) read = readWholeFile(file.api.tlsClientCa, c.tlsClientCaPem) && read;
         c.token = file.api.token;
         c.plainTcp = file.api.plain;
+        c.maxMessageBytes = (int)(file.api.maxMessageMb << 20);
         std::string why;
         if (!read) why = "api: a tls file could not be read";
         connections.reset(new AppConnections(*hub, file.api.stateDirectory, file.sessions.syncFull));
+        connections->journalAfterMs(file.sessions.writeAfterMs);
         connections->reachThisServer([&server, internalLogin, internalUser, internalPassword](
                                          AppConnections::ThisServer& where) {
             where.port = server.port() != 0 ? server.port() : server.tlsPort();
@@ -946,6 +985,7 @@ int cmdServe(int argc, char** argv) {
     sources.pipe = pipe.get();
 #endif
     MetricsEndpoint metrics;
+    metrics.maxBody((size_t)file.api.maxMessageMb << 20);
     metrics.setReadiness(&serverReady, &sources);
     metrics.setHealth(&serverHealth, &sources);
 #if defined(MODBEE_HAVE_APP_API)
@@ -980,8 +1020,26 @@ int cmdServe(int argc, char** argv) {
     mq_time_t lastStatus = started;
     const long long every = b.statusEvery;
     mq_time_t lastTrim = started;
+    // THE MEMORY GUARD (broker.memory-limit-percent): watched every 200 ms.
+    const unsigned long long memoryBudget = server_os::usableMemoryBytes();
+    const long long guardPercent = file.broker.memoryLimitPercent;
     while (!cliStopRequested()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        if (guardPercent > 0 && memoryBudget > 0) {
+            const unsigned long long held = server_os::residentBytes();
+            const unsigned long long percent = held * 100 / memoryBudget;
+            if (!server.overloaded() && percent >= (unsigned long long)guardPercent) {
+                server.overloaded(true);
+                diagnostics::error("server", "OVERLOADED: %llu MB held, %llu%% of the %llu MB it may use - taking nothing new in "
+                                   "(new connections wait, publishes are refused 0x97 or dropped at QoS 0) until under %lld%%\n",
+                                   held >> 20, percent, memoryBudget >> 20, guardPercent - 10);
+            } else if (server.overloaded() && percent + 10 < (unsigned long long)guardPercent) {
+                server.overloaded(false);
+                diagnostics::warning("server", "no longer overloaded: %llu MB held (%llu%%) - taking connections and publishes "
+                                     "again; %llu publish(es) were refused or dropped meanwhile\n",
+                                     held >> 20, percent, (unsigned long long)server.status().total.overloadRefused);
+            }
+        }
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
         // MEMORY A BACKLOG USED, GIVEN BACK. glibc keeps what is freed for the
         // next allocation, and a backlog that drained - a consumer group that
