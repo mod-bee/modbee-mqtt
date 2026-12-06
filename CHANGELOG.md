@@ -11,6 +11,27 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.18]
+
+Limits, safeguards and the disk. Every limit the server has can be set - a `serve` flag, a `modbee.yaml` key, the
+Application API where it changes live - with defaults sized for a server; hitting one is counted, logged and said,
+never silent. A memory guard keeps the server from being killed for its memory. A message the applications confirm
+promptly is no longer written to the disk at all. Measured on the stress rig: a durable consumer group at 2,500
+messages a second wrote 2.9 GB in 80 s, and now 1 MB; a birth storm of 410 Sparkplug nodes and about a million
+metrics comes up with nothing dropped. Half the CPU at moderate loads (Mosquitto's, on the same container, with a
+lower p99), a Consume stream off the thread that feeds it, and Kafka's records no longer waiting for a timer.
+
+**Changed on upgrade** - defaults, each settable back: `max-packet` 64 KiB to 16 MiB; `queue-bytes` 1 MiB to 16 MiB;
+`queue-bytes-total` 64 MiB to a quarter of the memory the server may use; `subscriptions` 32 to 1024 per session;
+`max-retained` 10,000 to 100,000; a Consume stream's `max_in_flight` 100 to 1000; a Kafka link's `receive_maximum` 256
+to 4096 and retained 1,000 to 10,000. A durable consumer group (`--data`) acknowledges a device's QoS 1 message once
+the group has it, and writes it only if it waits 5 s unconfirmed (`sessions: sync: full` keeps writing every one
+before its acknowledgement); an edge node's live values likewise. `retained: store: file` is now a SQLite file of the
+topics, written as they change; the old snapshot is converted at the first start and kept as `.snapshot`. Retained messages are
+kept in memory only by default, `--data` included (it used to turn the file store on): `--retained-store file` keeps
+them on disk too. A managed connection's messages in a consumer group are dealt by Sparkplug edge node (else topic),
+not all to one member.
+
 ### Changed
 
 - **Half the CPU at moderate loads: a shard woken from idle waits 200 us before it works** (`broker.batch-us`,
@@ -56,25 +77,6 @@ minor version may change the API or the configuration, and says how here.
   100 ms timer - about 100 ms more at each Kafka step. Measured on the platform's path (10,000 Sparkplug messages a
   second, MQTT to Kafka to a managed connection): median 111 ms to 14 ms, p99 130-214 ms to 21-44 ms.
 - **The Windows build compiles again** - a queue of a type MSVC's `std::deque` needs whole (`GroupStore`).
-
-## [0.1.18]
-
-Limits, safeguards and the disk. Every limit the server has can be set - a `serve` flag, a `modbee.yaml` key, the
-Application API where it changes live - with defaults sized for a server; hitting one is counted, logged and said,
-never silent. A memory guard keeps the server from being killed for its memory. A message the applications confirm
-promptly is no longer written to the disk at all. Measured on the stress rig: a durable consumer group at 2,500
-messages a second wrote 2.9 GB in 80 s, and now 1 MB; a birth storm of 410 Sparkplug nodes and about a million
-metrics comes up with nothing dropped.
-
-**Changed on upgrade** - defaults, each settable back: `max-packet` 64 KiB to 16 MiB; `queue-bytes` 1 MiB to 16 MiB;
-`queue-bytes-total` 64 MiB to a quarter of the memory the server may use; `subscriptions` 32 to 1024 per session;
-`max-retained` 10,000 to 100,000; a Consume stream's `max_in_flight` 100 to 1000; a Kafka link's `receive_maximum` 256
-to 4096 and retained 1,000 to 10,000. A durable consumer group (`--data`) acknowledges a device's QoS 1 message once
-the group has it, and writes it only if it waits 5 s unconfirmed (`sessions: sync: full` keeps writing every one
-before its acknowledgement); an edge node's live values likewise. `retained: store: file` is now a SQLite file of the
-topics, written as they change; the old snapshot is converted at the first start and kept as `.snapshot`.
-
-### Fixed
 
 - **A managed connection kept at most 32 subscriptions, and the rest vanished.** The broker's default of 32 a session
   applied to the server's own connections too, so the 33rd filter of a Sparkplug host or consumer group on
@@ -1164,7 +1166,9 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.16...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.18...HEAD
+[0.1.18]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.17...v0.1.18
+[0.1.17]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.16...v0.1.17
 [0.1.16]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.15...v0.1.16
 [0.1.15]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.13...v0.1.14
