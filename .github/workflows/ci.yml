@@ -87,6 +87,47 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure
 
+  # THE SERVER ON LINUX, AS IT SHIPS: the release's own build - one static
+  # binary against musl, with the Kafka pipe and the Application API - by the
+  # script release.yml runs (scripts/release/build-linux.sh), on x86_64 and
+  # ARM, with its tests.
+  #
+  # And the release's cache. GitHub lets a tag's run restore only what its own
+  # ref or the default branch saved, and nothing on main built these packages:
+  # every release built gRPC from source again - 41 of the Linux job's 44
+  # minutes. Saved here, under the names release.yml restores, a release takes
+  # minutes, and the build it ships has been tried on every push before it.
+  linux-server:
+    name: Linux ${{ matrix.arch }} - the static release build, with Kafka and the API
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest, triplet: x64-linux-static-release }
+          - { arch: arm64, runner: ubuntu-24.04-arm, triplet: arm64-linux-static-release }
+    steps:
+      - uses: actions/checkout@v4
+      - name: vcpkg packages, restored
+        uses: actions/cache/restore@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-${{ matrix.triplet }}-${{ github.run_id }}
+          restore-keys: vcpkg-${{ matrix.triplet }}-
+      - name: Build and test, as the release does
+        run: |
+          mkdir -p vcpkg-cache
+          docker run --rm -v "$PWD":/src -w /src -v "$PWD/vcpkg-cache":/cache \
+            -e VCPKG_DEFAULT_BINARY_CACHE=/cache alpine:3.22 sh scripts/release/build-linux.sh
+      # Saved even when a later step fails, and named by what is in it: an
+      # unchanged set is not saved again (see the Windows job's note).
+      - name: vcpkg packages, saved
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-${{ matrix.triplet }}-${{ hashFiles('vcpkg-cache/**') }}
+
   # THE SERVER ON WINDOWS, AS IT SHIPS: modbee-mqtt.exe with everything - the CLI,
   # the server, the Kafka pipe and the Application API (librdkafka, gRPC and
   # protobuf from vcpkg, statically linked, cached between runs) - built by

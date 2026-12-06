@@ -21,8 +21,9 @@
 #
 # Run by hand (Actions > release > Run workflow) it does everything except
 # publish: the files are left on the run to download. That is how a release
-# is tried before it is tagged - and it warms the build caches, which take
-# most of an hour to fill the first time.
+# is tried before it is tagged. The build caches it restores are kept warm
+# by ci.yml's linux-server and windows-server jobs on main: a tag's run can
+# restore only what main (or the tag itself) saved.
 #
 # The Docker image is released by docker.yml from the same tag.
 
