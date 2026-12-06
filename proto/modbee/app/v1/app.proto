@@ -254,7 +254,8 @@ enum RetainHandling {
 }
 
 enum Pick {
-  PICK_PUBLISHER = 0;              // one publisher's messages to one member, in order (the default)
+  PICK_PUBLISHER = 0;              // one publisher's messages to one member, in order (the default); a managed
+                                   // connection's, whose publisher is not known: one Sparkplug node's, else one topic's
   PICK_ROUND_ROBIN = 1;
 }
 

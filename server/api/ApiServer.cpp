@@ -15,6 +15,7 @@
 #include "KafkaControl.h"
 #include "ShardedBroker.h"
 #include "DiagnosticsLog.h"
+#include "ServerOs.h"
 #if MQTT_TLS_SOCKETS
 #include "transport/MqttCertificate.h"
 #endif
@@ -37,6 +38,7 @@
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <thread>
 
 #if !defined(_WIN32)
 #include <sys/stat.h>   // chmod: the local socket's permissions
@@ -1333,6 +1335,107 @@ private:
 };
 
 // =============================================================================
+// THE CONSUME STREAMS' SENDERS
+// =============================================================================
+//
+// A delivery is dealt on whichever thread has it - a shard's, or a managed
+// connection's - and a stream with nothing being written used to decode and
+// write it right there: the Sparkplug decode, the protobuf encode and the
+// system call, on the thread every message of a connection goes through. One
+// platform's storm (410 nodes, 4,100 messages a second, one stream) had that
+// thread its busiest, a third of it the stream's work.
+//
+// Here it is handed to a sender of the stream's own - a few threads, the
+// streams spread over them - which waits `api.batch-us` for what else comes,
+// and starts the write; gRPC's threads carry on from there, a delivery after
+// another, each but the last of what is queued without a flush of its own. So
+// the thread that dealt it goes back to its connections, and the deliveries of
+// a millisecond go out in one write rather than one each.
+
+class StreamSenders {
+public:
+    struct Stream {
+        virtual ~Stream() = default;
+        virtual void send() = 0;
+    };
+
+    StreamSenders(size_t lanes, uint32_t gatherMicros) : _gather(gatherMicros) {
+        for (size_t i = 0; i < (lanes ? lanes : 1); i++) {
+            _lanes.emplace_back(new Lane());
+            Lane* lane = _lanes.back().get();
+            lane->thread = std::thread([this, lane] {
+                server_os::nameThisThread("mb-api-send");
+                run(*lane);
+            });
+        }
+    }
+    ~StreamSenders() { stop(); }
+
+    // A stream's lane, for its life.
+    size_t lane() { return _next.fetch_add(1, std::memory_order_relaxed) % _lanes.size(); }
+
+    // `stream` has a delivery to start: its send() is called on its lane.
+    // Once stopped, here and now.
+    void post(Stream* stream, size_t lane) {
+        Lane& l = *_lanes[lane % _lanes.size()];
+        {
+            std::lock_guard<std::mutex> hold(l.lock);
+            if (!l.stopping) {
+                l.ready.push_back(stream);
+                if (l.ready.size() == 1) l.wake.notify_one();
+                return;
+            }
+        }
+        stream->send();
+    }
+
+    // After the gRPC server has ended: what was posted is sent first.
+    void stop() {
+        for (std::unique_ptr<Lane>& l : _lanes) {
+            {
+                std::lock_guard<std::mutex> hold(l->lock);
+                l->stopping = true;
+            }
+            l->wake.notify_one();
+        }
+        for (std::unique_ptr<Lane>& l : _lanes) {
+            if (l->thread.joinable()) l->thread.join();
+        }
+    }
+
+private:
+    struct Lane {
+        std::mutex lock;
+        std::condition_variable wake;
+        std::vector<Stream*> ready;
+        bool stopping = false;
+        std::thread thread;
+    };
+
+    void run(Lane& lane) {
+        std::vector<Stream*> batch;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> hold(lane.lock);
+                lane.wake.wait(hold, [&] { return lane.stopping || !lane.ready.empty(); });
+                if (lane.ready.empty()) return;    // stopping, and nothing left
+            }
+            if (_gather > 0) std::this_thread::sleep_for(std::chrono::microseconds(_gather));
+            {
+                std::lock_guard<std::mutex> hold(lane.lock);
+                batch.swap(lane.ready);
+            }
+            for (Stream* s : batch) s->send();
+            batch.clear();
+        }
+    }
+
+    const uint32_t _gather;
+    std::vector<std::unique_ptr<Lane>> _lanes;
+    std::atomic<size_t> _next{0};
+};
+
+// =============================================================================
 // Messages.Consume: one member of a consumer group
 // =============================================================================
 //
@@ -1340,9 +1443,12 @@ private:
 // them, in-flight bounded by max_in_flight; acks and retries go up. While the
 // open is answered, deliveries wait behind the `opened` reply: it is first.
 
-class ConsumeReactor : public grpc::ServerBidiReactor<v1::ConsumeUp, v1::ConsumeDown>, public AppConsumer {
+class ConsumeReactor : public grpc::ServerBidiReactor<v1::ConsumeUp, v1::ConsumeDown>,
+                       public AppConsumer,
+                       public StreamSenders::Stream {
 public:
-    ConsumeReactor(AppHub& hub, bool allowedIn) : _hub(hub) {
+    ConsumeReactor(AppHub& hub, StreamSenders& senders, bool allowedIn)
+        : _hub(hub), _senders(senders), _lane(senders.lane()) {
         if (!allowedIn) {
             _finished = true;
             Finish(refusedToken());
@@ -1352,7 +1458,6 @@ public:
     }
 
     void deliver(uint64_t id, const AppMessage& message, bool replay, bool redelivered) override {
-        v1::ConsumeDown* next = nullptr;
         {
             std::lock_guard<std::mutex> guard(_lock);
             if (_ending) return;
@@ -1362,12 +1467,35 @@ public:
             if (_sparkplug && (message.sparkplugNames || message.sparkplugFlags != 0)) {
                 _hosted[id] = std::make_pair(message.sparkplugNames, message.sparkplugFlags);
             }
-            if (_writing || _holding) return;
-            _writing = true;
-            next = _queue.front().down;
+            if (_writing || _holding || _posted) return;
+            _posted = true;
         }
+        _senders.post(this, _lane);
+    }
+
+    // On the stream's sender: the first of what is queued is written, and
+    // OnWriteDone() the rest.
+    void send() override {
+        v1::ConsumeDown* next = nullptr;
+        bool more = false;
+        bool gone = false;
+        {
+            std::lock_guard<std::mutex> guard(_lock);
+            _posted = false;
+            gone = _gone;
+            if (!gone && !_writing && !_holding && !_ending && !_queue.empty()) {
+                _writing = true;
+                next = _queue.front().down;
+                more = _queue.size() > 1;
+            }
+        }
+        if (gone) {
+            delete this;    // OnDone() came while this was posted, and left the deleting here
+            return;
+        }
+        if (next == nullptr) return;
         dress(next);
-        StartWrite(next);
+        StartWrite(next, more ? grpc::WriteOptions().set_buffer_hint() : grpc::WriteOptions());
     }
 
     void OnReadDone(bool ok) override {
@@ -1422,6 +1550,11 @@ public:
 
     void OnDone() override {
         leave();
+        {
+            std::lock_guard<std::mutex> guard(_lock);
+            _gone = true;
+            if (_posted) return;      // its sender deletes it, in send()
+        }
         delete this;
     }
 
@@ -1442,8 +1575,8 @@ private:
             }
         }
         v1::SparkplugMessage& sparkplug = *d.mutable_sparkplug();
-        sparkplug_codec::decode(d.topic(), d.payload(), sparkplug,
-                                hosted.first && !hosted.first->empty() ? hosted.first.get() : nullptr);
+        sparkplug_codec::decodeForStream(d.topic(), d.payload(), sparkplug,
+                                         hosted.first && !hosted.first->empty() ? hosted.first.get() : nullptr);
         sparkplug.set_stale((hosted.second & AppMessage::kSparkplugStale) != 0);
         sparkplug.set_gap((hosted.second & AppMessage::kSparkplugGap) != 0);
     }
@@ -1522,6 +1655,10 @@ private:
     }
 
     AppHub& _hub;
+    StreamSenders& _senders;
+    const size_t _lane;
+    bool _posted = false;     // on its sender's list (under _lock)
+    bool _gone = false;       // OnDone() has been (under _lock)
     AppHub::Member* _member = nullptr;
     v1::ConsumeUp _up;
     std::mutex _lock;
@@ -2399,10 +2536,11 @@ private:
 
 class MessagesService final : public v1::Messages::CallbackService {
 public:
-    MessagesService(const ApiServerConfig& config, AppHub& hub) : _config(config), _hub(hub) {}
+    MessagesService(const ApiServerConfig& config, AppHub& hub, StreamSenders& senders)
+        : _config(config), _hub(hub), _senders(senders) {}
 
     grpc::ServerBidiReactor<v1::ConsumeUp, v1::ConsumeDown>* Consume(grpc::CallbackServerContext* context) override {
-        return new ConsumeReactor(_hub, allowed(context, _config.token));
+        return new ConsumeReactor(_hub, _senders, allowed(context, _config.token));
     }
 
     grpc::ServerUnaryReactor* Publish(grpc::CallbackServerContext* context, const v1::PublishRequest* request,
@@ -2465,6 +2603,7 @@ public:
 private:
     const ApiServerConfig& _config;
     AppHub& _hub;
+    StreamSenders& _senders;
 };
 
 // =============================================================================
@@ -3330,6 +3469,7 @@ struct ApiServer::Impl {
     std::unique_ptr<AdminService> admin;
     std::unique_ptr<SystemService> system;
     std::unique_ptr<AuthorityService> authority;
+    std::unique_ptr<StreamSenders> senders;     // before messages: its streams post to it
     std::unique_ptr<MessagesService> messages;
     std::unique_ptr<ConnectionsService> connections;
     std::unique_ptr<SparkplugService> sparkplug;
@@ -3357,7 +3497,12 @@ bool ApiServer::start(const ApiServerConfig& config, const Services& services, s
                                          services.kafka != nullptr && services.kafka->available(),
                                          connections != nullptr && connections->kafkaLinks()));
     self.authority.reset(new AuthorityService(self.config, authority));
-    if (messages) self.messages.reset(new MessagesService(self.config, *messages));
+    if (messages) {
+        // A sender for every four CPUs the server may use (at least one, at most four).
+        const size_t lanes = std::max<size_t>(1, std::min<size_t>(4, server_os::usableCpus() / 4));
+        self.senders.reset(new StreamSenders(lanes, config.sendGatherMicros));
+        self.messages.reset(new MessagesService(self.config, *messages, *self.senders));
+    }
     if (connections) self.connections.reset(new ConnectionsService(self.config, *connections));
     self.sparkplug.reset(new SparkplugService(self.config, connections, messages, self.services));
     self.kafka.reset(new KafkaService(self.config, services.kafka));
@@ -3437,6 +3582,7 @@ void ApiServer::stop() {
         self.server->Wait();
         self.server.reset();
     }
+    if (self.senders) self.senders->stop();
     for (const std::string& path : self.sockets) std::remove(path.c_str());
     self.sockets.clear();
 }

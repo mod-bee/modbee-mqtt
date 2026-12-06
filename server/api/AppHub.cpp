@@ -46,6 +46,43 @@ uint64_t fnv(const std::string& a, const std::string& b) {
     return h;
 }
 
+// A rendezvous score: FNV's last bytes barely reach its high bits, so members
+// whose ids differ only at the end would win unevenly - mixed (SplitMix64's
+// finaliser) before the highest is taken.
+uint64_t score(const std::string& key, const std::string& member) {
+    uint64_t z = fnv(key, member);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+// WHOSE MESSAGES STAY TOGETHER (PICK_PUBLISHER). The publisher's client id
+// when the message has one. A managed connection's messages do not - MQTT
+// does not say who published what a server hands on - and keyed on nothing
+// they all went to one member: a platform's 410 nodes on one of its three.
+// Sparkplug's order is a node's (its seq), so the node: spBv1.0/<group>/<type>/
+// <node>[/...] keys as <group>/<node>, a STATE as its host; anything else by
+// its topic.
+const std::string& publisherKey(const AppMessage& message, std::string& scratch) {
+    if (message.isEvent) return message.event.clientId;
+    if (!message.clientId.empty()) return message.clientId;
+    const std::string& topic = message.topic;
+    static const char kSparkplug[] = "spBv1.0/";
+    const size_t prefix = sizeof kSparkplug - 1;
+    if (topic.compare(0, prefix, kSparkplug) == 0) {
+        const size_t g = topic.find('/', prefix);                     // end of <group>
+        const size_t t = g == std::string::npos ? g : topic.find('/', g + 1);    // end of <type>
+        if (g != std::string::npos && t != std::string::npos) {
+            const size_t n = topic.find('/', t + 1);                  // end of <node>
+            scratch.assign(topic, prefix, g - prefix);
+            scratch.push_back('/');
+            scratch.append(topic, t + 1, n == std::string::npos ? std::string::npos : n - t - 1);
+            return scratch;
+        }
+    }
+    return topic;
+}
+
 const char kEvents[] = "$modbee/events/";
 
 // $modbee/events/<kind>: the JSON BrokerEvents publishes (docs/events.md).
@@ -357,13 +394,13 @@ void AppHub::assign(Group& group, std::shared_ptr<Entry> entry) {
         // Rendezvous: the member whose hash with this publisher is highest.
         // Stable while the members are, and a member's going moves only what
         // was its own.
-        const AppMessage& message = *entry->message;
-        const std::string& publisher = message.isEvent ? message.event.clientId : message.clientId;
+        std::string scratch;
+        const std::string& publisher = publisherKey(*entry->message, scratch);
         uint64_t best = 0;
         for (Member* member : group.members) {
-            const uint64_t score = fnv(publisher, member->stableId);
-            if (chosen == nullptr || score > best) {
-                best = score;
+            const uint64_t s = score(publisher, member->stableId);
+            if (chosen == nullptr || s > best) {
+                best = s;
                 chosen = member;
             }
         }

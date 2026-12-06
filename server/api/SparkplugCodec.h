@@ -43,6 +43,16 @@ std::string utf8(const std::string& in);
 bool decode(const std::string& topic, const std::string& payload, modbee::app::v1::SparkplugMessage& out,
             const std::vector<AppSparkplugName>* names = nullptr);
 
+// decode() as a Consume stream sends it: the same message once serialized,
+// but a payload of plain metrics - numbers, booleans, text; no DataSet,
+// Template, array, bytes, metadata or properties, not compressed - goes from
+// its Sparkplug bytes straight to the API's, in one pass with nothing built,
+// and is carried as `out`'s payload field unparsed (an unknown field until it
+// is written). Anything else is decode()'s. For a message only to be sent:
+// out.payload() is empty when the fast way was taken.
+bool decodeForStream(const std::string& topic, const std::string& payload, modbee::app::v1::SparkplugMessage& out,
+                     const std::vector<AppSparkplugName>* names = nullptr);
+
 // A payload's bytes; false, with `error`, for a value its datatype cannot hold.
 bool encode(const modbee::app::v1::SparkplugPayload& payload, bool compress, std::string& out, std::string& error);
 

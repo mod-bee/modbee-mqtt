@@ -152,6 +152,7 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"connect-timeout", 0, true, "seconds a connection has to send its CONNECT, TLS included (default 10)"},
         {"max-sessions-per-login", 0, true, "sessions one login may hold, per shard (default 8, 0 no limit)"},
         {"group-queue", 0, true, "messages a consumer group holds (default 100000)"},
+        {"api-batch-us", 0, true, "a Consume stream waits this long (us) for more deliveries before it writes (default 1000; 0: at once)"},
         {"write-after-ms", 0, true, "a group's message or an edge node's value is written once unconfirmed this long (default 5000; sync full: at once)"},
         {"write-behind-mb", 0, true, "group messages waiting for the disk past which groups take no more (default 256)"},
         {"retained-save-after-ms", 0, true, "--retained-store file: the topics changed, written this long after a change and at a clean stop (default 60000; 600000 is 10 minutes, 1800000 Mosquitto's 30)"},
@@ -376,6 +377,7 @@ int cmdServe(int argc, char** argv) {
         !flag("connect-timeout", 10, 1, 300, b.connectTimeout) ||
         !flag("max-sessions-per-login", 8, 0, 1000000, perLogin) ||
         !flag("group-queue", 100000, 1, 100000000, file.api.maxQueued) ||
+        !flag("api-batch-us", 1000, 0, 100000, file.api.batchUs) ||
         !flag("write-after-ms", 5000, 0, 3600000, file.sessions.writeAfterMs) ||
         !flag("write-behind-mb", 256, 1, 1LL << 20, file.sessions.writeBehindMb) ||
         !flag("retained-save-after-ms", 60000, 0, 3600000, file.retained.saveAfterMs) ||
@@ -839,6 +841,7 @@ int cmdServe(int argc, char** argv) {
         c.token = file.api.token;
         c.plainTcp = file.api.plain;
         c.maxMessageBytes = (int)(file.api.maxMessageMb << 20);
+        c.sendGatherMicros = (uint32_t)file.api.batchUs;
         std::string why;
         if (!read) why = "api: a tls file could not be read";
         connections.reset(new AppConnections(*hub, file.api.stateDirectory, file.sessions.syncFull));

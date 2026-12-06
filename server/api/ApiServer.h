@@ -44,6 +44,9 @@ struct ApiServerConfig {
     // 4 MiB, and a Sparkplug edge node of 50,000 metrics declared in one
     // PutEdgeNode is 11 MB.
     int maxMessageBytes = 64 << 20;
+    // How long a Consume stream's sender waits for more deliveries before it
+    // writes (api.batch-us): those of that time go out in one write. 0: at once.
+    uint32_t sendGatherMicros = 1000;
 };
 
 class ApiServer {

@@ -424,6 +424,7 @@ struct ApiSection {
     bool plain = false;
     long long maxQueued = 100000;        // per consumer group: past it, the group refuses
     long long maxMessageMb = 64;         // the largest gRPC message a call sends or receives, MiB
+    long long batchUs = 1000;            // a Consume stream's sender waits this long (us) for more before it writes
     std::string stateDirectory = "/var/lib/modbee";   // managed connections are kept here
     // The REST surface, /v1/..., on the metrics listener: off a loopback
     // address only with the token.

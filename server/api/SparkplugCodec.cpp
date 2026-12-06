@@ -7,6 +7,8 @@
 
 #include "modbee/sparkplug/v1/wire.pb.h"
 
+#include <google/protobuf/unknown_field_set.h>
+
 #include <zlib.h>
 
 #include <cctype>
@@ -501,7 +503,7 @@ bool metricOf(const wire::Payload::Metric& w, v1::SparkplugMetric& out, std::str
                 // gRPC client takes.
                 if (w.bytes_value().size() <= 65536) v.set_bytes_value(w.bytes_value());
                 else v.clear_kind();
-                if (error.empty()) error = "metric " + w.name() + ": " + why;
+                if (error.empty()) error = "metric " + text(w.name()) + ": " + why;
             }
         } else {
             v.set_bytes_value(w.bytes_value());
@@ -619,9 +621,11 @@ const AppSparkplugName* nameFor(const std::vector<AppSparkplugName>& names, size
 
 } // namespace
 
-bool decode(const std::string& topic, const std::string& payload, v1::SparkplugMessage& out,
-            const std::vector<AppSparkplugName>* names) {
-    DecodeScope scope;
+namespace {
+
+// The topic's part of a decode: kind, group, node, device - and the whole of a
+// STATE. 1: its payload is next; 0: done (a STATE); -1: not one (out's error).
+int topicInto(const std::string& topic, const std::string& payload, v1::SparkplugMessage& out) {
     std::vector<std::string> parts;
     size_t start = 0;
     for (size_t i = 0; i <= topic.size(); i++) {
@@ -632,7 +636,7 @@ bool decode(const std::string& topic, const std::string& payload, v1::SparkplugM
     }
     if (parts.size() < 3 || parts[0] != "spBv1.0") {
         out.set_error("not a Sparkplug B topic");
-        return false;
+        return -1;
     }
     if (parts[1] == "STATE") {
         out.set_kind(v1::SPARKPLUG_STATE);
@@ -649,12 +653,12 @@ bool decode(const std::string& topic, const std::string& payload, v1::SparkplugM
         const size_t at = payload.find("\"timestamp\"");
         if (at == std::string::npos) {
             out.set_error("a STATE payload is {\"online\": ..., \"timestamp\": ...}");
-            return false;
+            return -1;
         }
         const size_t colon = payload.find(':', at);
         out.set_online(online);
         out.set_state_timestamp(colon == std::string::npos ? 0 : std::strtoull(payload.c_str() + colon + 1, nullptr, 10));
-        return true;
+        return 0;
     }
     static const struct { const char* name; v1::SparkplugKind kind; bool device; } kKinds[] = {
         {"NBIRTH", v1::SPARKPLUG_NBIRTH, false}, {"NDEATH", v1::SPARKPLUG_NDEATH, false},
@@ -673,11 +677,15 @@ bool decode(const std::string& topic, const std::string& payload, v1::SparkplugM
     out.set_group(parts[1]);
     if (!known || parts.size() != (device ? 5u : 4u)) {
         out.set_error("not a Sparkplug B topic: spBv1.0/<group>/<type>/<node>[/<device>]");
-        return false;
+        return -1;
     }
     out.set_node(parts[3]);
     if (device) out.set_device(parts[4]);
+    return 1;
+}
 
+// The payload's part, through protobuf: every kind of metric there is.
+bool payloadInto(const std::string& payload, v1::SparkplugMessage& out, const std::vector<AppSparkplugName>* names) {
     // One payload per thread, parsed into again and again: its metrics, and
     // their strings, are kept for the next - a parse made and freed every one,
     // a hundred allocations a message. One that grew past a big birth's size
@@ -725,8 +733,272 @@ bool decode(const std::string& topic, const std::string& payload, v1::SparkplugM
         }
         metricOf(m, *p.add_metrics(), error);
     }
-    if (!error.empty()) out.set_error(error);
+    // The error names what the payload named, and that is anyone's bytes: as
+    // UTF-8, or the client's parser refuses the whole message and its stream.
+    if (!error.empty()) out.set_error(text(error));
     return error.empty();
+}
+
+// --- The one-pass way, for a payload of plain metrics --------------------------
+//
+// Sparkplug's bytes are read field by field and the API's written as they go:
+// no wire::Payload, no SparkplugMetric, no strings made - a decode that built
+// both was the largest single cost of a server feeding one platform. It does
+// exactly what payloadInto() and metricOf() do for these metrics, and gives up
+// (false: payloadInto() then) on anything else, or on anything it is not sure
+// of: a field of the wrong wire type, a payload that does not parse.
+
+class WireIn {
+public:
+    WireIn(const uint8_t* at, size_t length) : _at(at), _end(at + length) {}
+    bool done() const { return _at >= _end; }
+    bool varint(uint64_t& v) {
+        v = 0;
+        for (int shift = 0; shift < 64; shift += 7) {
+            if (_at >= _end) return false;
+            const uint8_t b = *_at++;
+            v |= (uint64_t)(b & 0x7F) << shift;
+            if ((b & 0x80) == 0) return true;
+        }
+        return false;
+    }
+    bool key(uint32_t& field, uint32_t& type) {
+        uint64_t k;
+        if (!varint(k) || (k >> 3) == 0 || (k >> 3) > 0x1FFFFFFF) return false;
+        field = (uint32_t)(k >> 3);
+        type = (uint32_t)(k & 7);
+        return true;
+    }
+    bool fixed32(uint32_t& v) {
+        if (_end - _at < 4) return false;
+        v = (uint32_t)_at[0] | ((uint32_t)_at[1] << 8) | ((uint32_t)_at[2] << 16) | ((uint32_t)_at[3] << 24);
+        _at += 4;
+        return true;
+    }
+    bool fixed64(uint64_t& v) {
+        uint32_t lo, hi;
+        if (!fixed32(lo) || !fixed32(hi)) return false;
+        v = (uint64_t)lo | ((uint64_t)hi << 32);
+        return true;
+    }
+    bool span(const uint8_t*& at, size_t& length) {
+        uint64_t n;
+        if (!varint(n) || n > (uint64_t)(_end - _at)) return false;
+        at = _at;
+        length = (size_t)n;
+        _at += n;
+        return true;
+    }
+    // A field nobody reads here, passed over as protobuf would keep it aside.
+    bool skip(uint32_t type) {
+        uint64_t v;
+        const uint8_t* at;
+        size_t n;
+        switch (type) {
+        case 0: return varint(v);
+        case 1: return fixed64(v);
+        case 2: return span(at, n);
+        case 5: { uint32_t w; return fixed32(w); }
+        default: return false;     // groups, and what is not a wire type
+        }
+    }
+
+private:
+    const uint8_t* _at;
+    const uint8_t* _end;
+};
+
+void putVarint(std::string& out, uint64_t v) {
+    while (v >= 0x80) {
+        out.push_back((char)(v | 0x80));
+        v >>= 7;
+    }
+    out.push_back((char)v);
+}
+void putKey(std::string& out, uint32_t field, uint32_t type) { putVarint(out, ((uint64_t)field << 3) | type); }
+void putFixed32(std::string& out, uint32_t v) {
+    for (int i = 0; i < 4; i++) out.push_back((char)(v >> (8 * i)));
+}
+void putFixed64(std::string& out, uint64_t v) {
+    for (int i = 0; i < 8; i++) out.push_back((char)(v >> (8 * i)));
+}
+// A proto3 string, as text() leaves it.
+void putText(std::string& out, uint32_t field, const char* at, size_t n) {
+    size_t i = 0;
+    while (i < n && (unsigned char)at[i] < 0x80) i++;
+    if (i == n) {
+        putKey(out, field, 2);
+        putVarint(out, n);
+        out.append(at, n);
+        return;
+    }
+    const std::string clean = text(std::string(at, n));
+    putKey(out, field, 2);
+    putVarint(out, clean.size());
+    out += clean;
+}
+void putSpan(std::string& out, uint32_t field, const std::string& inner) {
+    putKey(out, field, 2);
+    putVarint(out, inner.size());
+    out += inner;
+}
+
+// One metric: false to leave the whole payload to payloadInto().
+bool metricWire(const uint8_t* at, size_t length, const std::vector<AppSparkplugName>* names, size_t index,
+                std::string& out, std::string& value) {
+    WireIn in(at, length);
+    const char* name = nullptr;
+    size_t nameLength = 0;
+    uint64_t alias = 0, timestamp = 0, datatype = 0;
+    bool hasAlias = false, hasTimestamp = false, hasDatatype = false;
+    bool historical = false, transient = false, isNull = false;
+    enum { None, Int, Long, Float, Double, Bool, String } which = None;    // a oneof: the last one read
+    uint64_t integer = 0, d = 0;
+    uint32_t f = 0;
+    const uint8_t* str = nullptr;
+    size_t strLength = 0;
+    while (!in.done()) {
+        uint32_t field, type;
+        if (!in.key(field, type)) return false;
+        uint64_t v = 0;
+        const uint8_t* s = nullptr;
+        size_t n = 0;
+        if (field >= 8 && field <= 9) return false;      // metadata, properties
+        if (field >= 16 && field <= 19) return false;    // bytes, DataSet, Template, extension
+        if (field > 19) {
+            if (!in.skip(type)) return false;
+            continue;
+        }
+        const bool spanField = field == 1 || field == 15;
+        const uint32_t want = spanField ? 2 : field == 12 ? 5 : field == 13 ? 1 : 0;
+        if (type != want) return false;
+        switch (field) {
+        case 1: if (!in.span(s, n)) return false; name = (const char*)s; nameLength = n; break;
+        case 2: if (!in.varint(alias)) return false; hasAlias = true; break;
+        case 3: if (!in.varint(timestamp)) return false; hasTimestamp = true; break;
+        case 4: if (!in.varint(v)) return false; datatype = (uint32_t)v; hasDatatype = true; break;
+        case 5: if (!in.varint(v)) return false; historical = v != 0; break;
+        case 6: if (!in.varint(v)) return false; transient = v != 0; break;
+        case 7: if (!in.varint(v)) return false; isNull = v != 0; break;
+        case 10: if (!in.varint(v)) return false; which = Int; integer = (uint32_t)v; break;
+        case 11: if (!in.varint(v)) return false; which = Long; integer = v; break;
+        case 12: { uint32_t w; if (!in.fixed32(w)) return false; which = Float; f = w; break; }
+        case 13: if (!in.fixed64(d)) return false; which = Double; break;
+        case 14: if (!in.varint(v)) return false; which = Bool; integer = v != 0; break;
+        case 15: if (!in.span(s, n)) return false; which = String; str = s; strLength = n; break;
+        default: return false;
+        }
+    }
+    // Alias only: the name and datatype the birth gave it.
+    if (names != nullptr && hasAlias && nameLength == 0) {
+        const AppSparkplugName* found = nameFor(*names, index, alias);
+        if (found != nullptr) {
+            if (!found->name.empty()) {
+                name = found->name.data();
+                nameLength = found->name.size();
+            }
+            if (!hasDatatype && found->datatype != 0) datatype = found->datatype;
+        }
+    }
+    if (datatype > 0x7FFFFFFFu) return false;     // an enum past int32: protobuf's way, not ours
+    const uint32_t t = (uint32_t)datatype;
+    out.clear();
+    if (nameLength > 0) putText(out, 1, name, nameLength);
+    if (hasAlias) { putKey(out, 2, 0); putVarint(out, alias); }
+    if (hasTimestamp) { putKey(out, 3, 0); putVarint(out, timestamp); }
+    if (t != 0) { putKey(out, 4, 0); putVarint(out, t); }
+    if (historical) { putKey(out, 5, 0); putVarint(out, 1); }
+    if (transient) { putKey(out, 6, 0); putVarint(out, 1); }
+    if (isNull) { putKey(out, 7, 0); putVarint(out, 1); }
+    if (isNull) return true;
+    value.clear();
+    switch (which) {
+    case Int:
+    case Long:
+        // integerTo()
+        switch (t) {
+        case v1::DATATYPE_INT8: putKey(value, 1, 0); putVarint(value, (uint64_t)(int64_t)(int8_t)(uint8_t)integer); break;
+        case v1::DATATYPE_INT16: putKey(value, 1, 0); putVarint(value, (uint64_t)(int64_t)(int16_t)(uint16_t)integer); break;
+        case v1::DATATYPE_INT32: putKey(value, 1, 0); putVarint(value, (uint64_t)(int64_t)(int32_t)(uint32_t)integer); break;
+        case v1::DATATYPE_INT64: putKey(value, 1, 0); putVarint(value, integer); break;
+        case v1::DATATYPE_UINT8: putKey(value, 2, 0); putVarint(value, integer & 0xFFu); break;
+        case v1::DATATYPE_UINT16: putKey(value, 2, 0); putVarint(value, integer & 0xFFFFu); break;
+        case v1::DATATYPE_UINT32: putKey(value, 2, 0); putVarint(value, integer & 0xFFFFFFFFu); break;
+        case v1::DATATYPE_BOOLEAN: putKey(value, 5, 0); putVarint(value, integer != 0 ? 1 : 0); break;
+        default: putKey(value, 2, 0); putVarint(value, integer); break;
+        }
+        break;
+    case Float: putKey(value, 3, 5); putFixed32(value, f); break;
+    case Double: putKey(value, 4, 1); putFixed64(value, d); break;
+    case Bool: putKey(value, 5, 0); putVarint(value, integer); break;
+    case String: putText(value, 6, (const char*)str, strLength); break;
+    case None: break;
+    }
+    putSpan(out, 10, value);
+    return true;
+}
+
+// The payload, as SparkplugPayload's bytes; false: payloadInto()'s.
+bool payloadWire(const std::string& payload, const std::vector<AppSparkplugName>* names, std::string& out) {
+    WireIn in((const uint8_t*)payload.data(), payload.size());
+    uint64_t timestamp = 0, seq = 0;
+    bool hasTimestamp = false, hasSeq = false;
+    const uint8_t* uuid = nullptr;
+    size_t uuidLength = 0;
+    thread_local std::string metrics, metric, value;
+    metrics.clear();
+    size_t index = 0;
+    while (!in.done()) {
+        uint32_t field, type;
+        if (!in.key(field, type)) return false;
+        if (field > 5) {
+            if (!in.skip(type)) return false;
+            continue;
+        }
+        if (type != (field == 2 || field == 4 || field == 5 ? 2u : 0u)) return false;
+        const uint8_t* s;
+        size_t n;
+        switch (field) {
+        case 1: if (!in.varint(timestamp)) return false; hasTimestamp = true; break;
+        case 3: if (!in.varint(seq)) return false; hasSeq = true; break;
+        case 4: if (!in.span(s, n)) return false; uuid = s; uuidLength = n; break;
+        case 5: return false;      // a body: payloadInto() keeps it
+        case 2:
+            if (!in.span(s, n) || !metricWire(s, n, names, index++, metric, value)) return false;
+            putSpan(metrics, 2, metric);
+            break;
+        default: return false;
+        }
+    }
+    if (uuidLength == sizeof kCompressed - 1 && std::memcmp(uuid, kCompressed, uuidLength) == 0) return false;
+    out.clear();
+    if (hasTimestamp) { putKey(out, 1, 0); putVarint(out, timestamp); }
+    out += metrics;
+    if (hasSeq) { putKey(out, 3, 0); putVarint(out, seq); }
+    if (uuidLength > 0) putText(out, 4, (const char*)uuid, uuidLength);
+    return true;
+}
+
+} // namespace
+
+bool decode(const std::string& topic, const std::string& payload, v1::SparkplugMessage& out,
+            const std::vector<AppSparkplugName>* names) {
+    DecodeScope scope;
+    const int topicSays = topicInto(topic, payload, out);
+    if (topicSays <= 0) return topicSays == 0;
+    return payloadInto(payload, out, names);
+}
+
+bool decodeForStream(const std::string& topic, const std::string& payload, v1::SparkplugMessage& out,
+                     const std::vector<AppSparkplugName>* names) {
+    DecodeScope scope;
+    const int topicSays = topicInto(topic, payload, out);
+    if (topicSays <= 0) return topicSays == 0;
+    std::string bytes;
+    if (!payloadWire(payload, names, bytes)) return payloadInto(payload, out, names);
+    // SparkplugMessage.payload (6), as its bytes: written as they are.
+    out.GetReflection()->MutableUnknownFields(&out)->AddLengthDelimited(6, bytes);
+    return true;
 }
 
 bool encode(const v1::SparkplugPayload& payload, bool compress, std::string& out, std::string& error) {

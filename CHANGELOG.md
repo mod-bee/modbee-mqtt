@@ -32,8 +32,24 @@ minor version may change the API or the configuration, and says how here.
   crash loses at most the last few seconds the link had not acknowledged; `sessions: sync: full` writes every one at
   once, as before.
 
+- **A Consume stream sends on threads of its own** (`mb-api-send`), not on the thread that dealt it the message - a
+  shard's, or a managed connection's, which every message of that connection goes through. It waits `api.batch-us`
+  (`--api-batch-us`, 1000 us; 0: at once) for more, and they go out in one write. A Sparkplug payload of plain
+  metrics goes from its bytes to the API's in one pass, nothing built in between; DataSets, Templates, arrays,
+  metadata and properties are read as before. Measured on one platform's storm (410 Sparkplug nodes, 4,100 messages
+  a second of 100 metrics, a managed host and one stream): the server's CPU from 0.66 of a core to 0.47, the
+  connection's thread from 30 % to 16 %, none lost, p99 17 ms.
+- **The server's threads have names** - `mb-connections`, `mb-groups`, `mb-sessions`, `mb-api-send`, `mqtt-shard-N` -
+  so `top -H` and a profiler say which part is busy.
+
 ### Fixed
 
+- **A managed connection's messages all went to one member of a consumer group** (`PICK_PUBLISHER`): they carry no
+  publisher's client id, and keyed on nothing they all hashed alike - a platform's 410 nodes on one of its three
+  members. One Sparkplug edge node's messages now stay together, in order, and the nodes spread over the members;
+  other topics each their own.
+- **A Sparkplug decode's error could break a Consume stream**: it named the metric as the payload did, and a name
+  that was not UTF-8 made the whole message one a client's parser refuses. The error is UTF-8 now.
 - **Kafka: records waited for a 100 ms timer, and a shard with a Kafka mapping never slept** (Linux). Kafka's client
   wakes a shard by writing its descriptor itself; since the shards stopped reading a descriptor nothing had
   signalled, that write was never read, so the shard kept waking with nothing to do and its Kafka work ran only on the

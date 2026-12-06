@@ -1094,6 +1094,7 @@ bool loadServerConfig(const std::string& yamlText, const ConfigSource& source,
     api.flag("plain", out.api.plain);
     api.integer("max-queued", out.api.maxQueued, 1, 100000000);
     api.integer("max-message-mb", out.api.maxMessageMb, 4, 1024);
+    api.integer("batch-us", out.api.batchUs, 0, 100000);
     api.text("state-directory", out.api.stateDirectory);
     api.flag("rest", out.api.rest);
     if (api.present()) api.finish();
