@@ -398,6 +398,8 @@ struct AuthenticationSection {
     // broker shared by several customers. Per shard.
     long long maxSessionsPerLogin = 0;
     long long maxRetainedPerLogin = 0;
+    // The shortest key a person may type for a site key (key.create "key"), in bytes.
+    long long minKeyLength = 16;
 
     AuthoritySection authority;
 };

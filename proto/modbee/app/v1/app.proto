@@ -1365,6 +1365,18 @@ message SiteKey {
   repeated string publish = 7;
   repeated string subscribe = 8;
   map<string, string> data = 9;
+  // Over every login it let in and its own sign-ups. Absent in PutKey: unchanged (a new key: active).
+  optional KeyState state = 10;
+  // A new key: the key itself, as a person typed it (authentication: min-key-length or more, no spaces),
+  // instead of one the server makes; found by its whole text, so it needs no "<name>." - `name` is what it
+  // is shown as. Never returned.
+  string typed_key = 11;
+  bool typed = 12;                 // it was typed, not made (read only)
+}
+enum KeyState {
+  KEY_ACTIVE = 0;
+  KEY_SUSPENDED = 1;               // its devices stay connected; nothing they publish is taken (refused, counted)
+  KEY_REVOKED = 2;                 // its devices are signed out (0x87) and refused (0x8A); no sign-ups
 }
 message ListKeysReply {
   repeated SiteKey keys = 1;

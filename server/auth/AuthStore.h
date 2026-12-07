@@ -71,6 +71,16 @@ struct AuthKey {
     int64_t created = 0;
     std::string site;                    // the site its devices belong to; "" = the shared one
     std::map<std::string, std::string> data;   // handed to every device it registers (AuthUser::data)
+    // ITS STATE, over every login it let in and its own sign-ups ($provision):
+    //   Active     as it was made
+    //   Suspended  its devices stay connected and nothing they publish is taken (refused, counted); no
+    //              device signs up with it
+    //   Revoked    its devices are signed out and refused; no device signs up with it
+    enum State : int { Active = 0, Suspended = 1, Revoked = 2 };
+    int state = Active;
+    // A key a person typed rather than one modbee made: found by this - the SHA-256 of the whole key, hex -
+    // not by a "<name>." before its secret, which it need not have. "" for a made one.
+    std::string lookup;
 };
 
 enum class AuthResult { Ok, NotFound, Exists, Invalid, Failed };
@@ -104,6 +114,11 @@ public:
     AuthResult putKey(const AuthKey& key, bool replace = false);
     AuthResult removeKey(const std::string& name);
     bool findKey(const std::string& name, AuthKey& out);
+    bool findKeyByLookup(const std::string& lookup, AuthKey& out);     // a typed key (AuthKey::lookup)
+    // A typed key's lookup: PBKDF2-HMAC-SHA256, 4096 rounds - a person chose it, so a guess costs what one at
+    // a chosen password does - salted with this store's own salt, made once, so the same key always finds
+    // its record and a table made for another store is of no use. "" if the store is not open.
+    std::string typedKeyLookup(const std::string& key);
     bool listKeys(std::vector<AuthKey>& out);
     // One use of a key; false if it has none left.
 
@@ -139,5 +154,6 @@ private:
     };
     std::vector<Reader> _readers;
     std::atomic<uint64_t> _generation{1};
+    std::string _keySalt;                // typedKeyLookup's, from meta (under _write)
     int64_t _dataVersion = 0;
 };

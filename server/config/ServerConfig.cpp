@@ -1144,6 +1144,7 @@ bool loadServerConfig(const std::string& yamlText, const ConfigSource& source,
         auth.choice("default-topics", out.authentication.defaultTopics, kDefaultTopics);
         auth.integer("max-sessions-per-login", out.authentication.maxSessionsPerLogin, 0, 1000000);
         auth.integer("max-retained-per-login", out.authentication.maxRetainedPerLogin, 0, 10000000);
+        auth.integer("min-key-length", out.authentication.minKeyLength, 8, 1024);
         Section authority = auth.child("authority");
         AuthoritySection& a = out.authentication.authority;
         if (authority.present()) a.enabled = true;

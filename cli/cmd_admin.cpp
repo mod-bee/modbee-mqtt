@@ -144,6 +144,10 @@ const std::vector<ArgSpec>& adminSpecs() {
         {"devices", 0, true, "key create / set: how many of its devices may be online at once (0: off; default / unlimited: no limit)"},
         {"days", 0, true, "key create / set: stops working this many days from now (default never)"},
         {"never-expires", 0, false, "key set: never stops working"},
+        {"state", 0, true, "key create / set: active, suspended (its devices stay connected, nothing they publish is "
+                           "taken) or revoked (signed out and refused)"},
+        {"key", 0, true, "key create: the key itself, typed by a person (at least authentication: min-key-length), "
+                         "instead of one modbee makes"},
         {"device", 0, true, "key create: the one device name it may create"},
         {"site", 0, true, "key create: the site its devices belong to; it registers again only those"},
         {"data", 0, true, "key create / set, user add / set: a value handed to the device, name=value; "
@@ -366,10 +370,13 @@ int cmdKey(int argc, char** argv) {
         }
         if (args.has("device")) request.add("device", args.get("device"));
         if (args.has("site")) request.add("site", args.get("site"));
+        if (args.has("state")) request.add("state", args.get("state"));
+        if (args.has("key")) request.add("key", args.get("key"));
         if (!data(args, request)) return 2;
     } else if (action == "set") {
-        if (name.empty() || (!args.has("data") && !args.has("devices") && !args.has("approval") && !args.has("days") && !args.has("never-expires"))) {
-            std::fprintf(stderr, "usage: modbee-mqtt key set <name> [--devices <at once>|unlimited] [--approval auto|manual] [--days <from now>|--never-expires] [--data name=value ...]\n");
+        if (name.empty() || (!args.has("data") && !args.has("devices") && !args.has("approval") && !args.has("days") &&
+                             !args.has("never-expires") && !args.has("state"))) {
+            std::fprintf(stderr, "usage: modbee-mqtt key set <name> [--state active|suspended|revoked] [--devices <at once>|unlimited] [--approval auto|manual] [--days <from now>|--never-expires] [--data name=value ...]\n");
             return 2;
         }
         request.add("command", "key.set").add("name", name);
@@ -383,6 +390,7 @@ int cmdKey(int argc, char** argv) {
             }
         }
         if (args.has("approval")) request.add("approval", args.get("approval"));
+        if (args.has("state")) request.add("state", args.get("state"));
         if (args.has("days")) {
             long long days = 0;
             if (!args.getInt("days", 0, 1, 36500, days)) { std::fprintf(stderr, "modbee-mqtt: %s\n", args.error().c_str()); return 2; }

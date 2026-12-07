@@ -28,6 +28,17 @@ minor version may change the API or the configuration, and says how here.
   0's. Measured at 10,000 Sparkplug messages a second through such a host: the server's CPU 1.6 cores to 1.0, p99
   17-32 ms to 16 ms; at 4,100 the busiest shard 2.3 times the others to even.
 
+### Added
+
+- **A site key's state: suspended, revoked, active** (`key set --state`, `key.set "state"`, `PutKey` `state`), over
+  every login the key let in and its own sign-ups. Suspended: the devices stay connected and nothing they publish is
+  taken (refused, counted, logged) - a suspected breach stops the data, not the devices. Revoked: signed out at once
+  and refused (0x8A). Active: back on their next try. No device signs up with a suspended or revoked key.
+- **A site key a person types** (`key create --key`, `key.create "key"`, `PutKey` `typed_key`): at least
+  `authentication: min-key-length` (16, `--min-key-length`) characters, found by its whole text - no `<name>.`
+  needed - and kept as a PBKDF2 hash with the store's own salt, as a chosen password is. The login store gains two
+  columns in place (its shape 4); every key there stays active.
+
 ### Fixed
 
 - **A CONNECT an application's authority refused, or had no answer for in time, was in no log**: the events left

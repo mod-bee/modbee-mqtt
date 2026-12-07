@@ -537,6 +537,13 @@ void keyFrom(const json::Value& k, v1::SiteKey& key) {
     for (const std::string& f : publish) key.add_publish(f);
     for (const std::string& f : subscribe) key.add_subscribe(f);
     dataFrom(k["data"], *key.mutable_data());
+    const std::string state = k.str("state");
+    key.set_state(state == "suspended" ? v1::KEY_SUSPENDED : state == "revoked" ? v1::KEY_REVOKED : v1::KEY_ACTIVE);
+    key.set_typed(k.flag("typed"));
+}
+
+const char* keyStateName(v1::KeyState state) {
+    return state == v1::KEY_SUSPENDED ? "suspended" : state == v1::KEY_REVOKED ? "revoked" : "active";
 }
 
 class AdminCore {
@@ -741,6 +748,11 @@ public:
             q.add("approval", key.manual_approval() ? "manual" : "auto");
             q.add("expires", (long long)(key.expires_ms() / 1000));
             if (key.has_devices()) q.add("devices", (long long)(key.devices() < -1 ? -1 : key.devices()));
+            if (key.has_state()) q.add("state", keyStateName(key.state()));
+            if (!key.typed_key().empty()) {
+                return done(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                                         "a key's text is set when it is made: delete it and make it again"));
+            }
         } else {
             std::vector<std::string> publish(key.publish().begin(), key.publish().end());
             std::vector<std::string> subscribe(key.subscribe().begin(), key.subscribe().end());
@@ -749,6 +761,8 @@ public:
             if (key.has_devices() && key.devices() >= 0) q.add("devices", (long long)key.devices());
             if (key.expires_ms() != 0) q.add("expires", (long long)(key.expires_ms() / 1000));
             if (!key.device().empty()) q.add("device", key.device());
+            if (key.has_state()) q.add("state", keyStateName(key.state()));
+            if (!key.typed_key().empty()) q.add("key", key.typed_key());
             q.raw("publish", json::array(publish)).raw("subscribe", json::array(subscribe));
             q.raw("data", dataJson(key.data()));
         }

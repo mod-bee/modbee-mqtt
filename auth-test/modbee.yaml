@@ -1,0 +1,3 @@
+broker:
+  port: 1883
+  queue: 64

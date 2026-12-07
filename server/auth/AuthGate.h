@@ -56,6 +56,10 @@
 
 struct AuthGateConfig {
     std::string database;                                       // the SQLite file
+    // The shortest key a person may type for a key (key.create "key"), in
+    // bytes: it is guessed only as hard as it is long (authentication:
+    // min-key-length, --min-key-length).
+    size_t minTypedKeyLength = 16;
     std::vector<std::pair<std::string, std::string>> admins;    // fixed admin logins
     std::vector<std::pair<std::string, std::string>> logins;    // fixed ordinary logins
     std::string backupDirectory;                                // "" = <database's folder>/backups
@@ -129,6 +133,7 @@ private:
     struct Compiled {
         bool found = false;
         bool admin = false;
+        bool suspended = false;          // its key is suspended: it publishes nothing
         std::vector<std::string> publish;
         std::vector<std::string> subscribe;
     };

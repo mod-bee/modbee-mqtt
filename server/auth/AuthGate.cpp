@@ -176,8 +176,19 @@ std::string describeKey(const AuthKey& k) {
         .add("device", k.device)
         .add("site", k.site)
         .add("created", (long long)k.created)
-        .raw("data", dataJson(k.data));
+        .raw("data", dataJson(k.data))
+        .add("state", k.state == AuthKey::Suspended ? "suspended" : k.state == AuthKey::Revoked ? "revoked" : "active")
+        .add("typed", !k.lookup.empty());
     return o.str();
+}
+
+// "active", "suspended" or "revoked"; false for anything else.
+bool keyStateOf(const std::string& text, int& state) {
+    if (text == "active") state = AuthKey::Active;
+    else if (text == "suspended") state = AuthKey::Suspended;
+    else if (text == "revoked") state = AuthKey::Revoked;
+    else return false;
+    return true;
 }
 
 std::string stamp() {
@@ -463,21 +474,40 @@ std::string AuthGate::listLog(const json::Value& request) {
 
 bool AuthGate::checkKey(const std::string& offered, const std::string& clientId, std::string& keyName,
                         std::string& why) {
-    // A key is "<name>.<secret>": the name finds the record, the secret is
-    // checked against its hash.
-    const size_t dot = offered.find('.');
-    if (dot == std::string::npos) {
-        why = "signing up: the password is not a key (<name>.<secret>)";
-        return false;
-    }
-    keyName = offered.substr(0, dot);
+    // A key modbee made is "<name>.<secret>": the name finds the record, the
+    // secret is checked against its hash. One a person typed is found by its
+    // lookup (AuthStore::typedKeyLookup) - the whole key, whatever is in it.
     AuthKey key;
-    if (!keyNameOk(keyName) || !_store.findKey(keyName, key)) {
-        why = "signing up: no key is called \"" + keyName + "\"";
+    bool found = false;
+    const size_t dot = offered.find('.');
+    if (dot != std::string::npos) {
+        const std::string name = offered.substr(0, dot);
+        if (keyNameOk(name) && _store.findKey(name, key) && key.lookup.empty()) {
+            keyName = name;
+            found = auth::verify(key.hash, (const uint8_t*)offered.data() + dot + 1, offered.size() - dot - 1);
+            if (!found) why = "signing up: the key's secret is wrong";
+        }
+    }
+    if (!found && offered.size() >= _config.minTypedKeyLength) {
+        AuthKey typed;
+        if (_store.findKeyByLookup(_store.typedKeyLookup(offered), typed)) {
+            key = typed;
+            keyName = typed.name;
+            found = true;
+            why.clear();
+        }
+    }
+    if (!found) {
+        if (why.empty()) why = dot == std::string::npos ? "signing up: no key matches (neither <name>.<secret> nor a typed one)"
+                                                        : "signing up: no key is called \"" + offered.substr(0, dot) + "\"";
         return false;
     }
-    if (!auth::verify(key.hash, (const uint8_t*)offered.data() + dot + 1, offered.size() - dot - 1)) {
-        why = "signing up: the key's secret is wrong";
+    if (key.state == AuthKey::Revoked) {
+        why = "signing up: the key is revoked";
+        return false;
+    }
+    if (key.state == AuthKey::Suspended) {
+        why = "signing up: the key is suspended";
         return false;
     }
     if (key.expires != 0 && nowSeconds() >= key.expires) {
@@ -510,6 +540,11 @@ const AuthGate::Compiled& AuthGate::permissions(Shard& shard, const std::string&
         c.admin = user.admin;
         c.publish = user.publish;
         c.subscribe = user.subscribe;
+        AuthKey key;
+        if (!user.provisionedBy.empty() && _store.findKey(user.provisionedBy, key)) {
+            c.suspended = key.state == AuthKey::Suspended;
+            if (key.state == AuthKey::Revoked) c.found = false;     // signed out; anything left is refused
+        }
     }
     return shard.cache.emplace(username, c).first->second;
 }
@@ -559,7 +594,11 @@ bool AuthGate::authorise(Shard& shard, const MqttBrokerRequest& request, uint8_t
                 // with the key's number of its other devices online, it waits for one to go.
                 AuthKey key;
                 if (ok && !user.provisionedBy.empty() && _store.findKey(user.provisionedBy, key)) {
-                    if (key.devices == 0) {
+                    if (key.state == AuthKey::Revoked) {
+                        ok = false;
+                        reasonCode = MQ_REASON_BANNED;
+                        why = "its key \"" + key.name + "\" is revoked";
+                    } else if (key.devices == 0) {
                         ok = false;
                         reasonCode = MQ_REASON_NOT_AUTHORIZED;
                         why = "its key \"" + key.name + "\" is turned off (devices 0)";
@@ -607,6 +646,7 @@ bool AuthGate::authorise(Shard& shard, const MqttBrokerRequest& request, uint8_t
 
     const Compiled& c = permissions(shard, username);
     if (!c.found) return false;     // removed, disabled or pending since it connected
+    if (c.suspended && publish) return false;     // its key is suspended: nothing it publishes is taken
     if (c.admin) return true;
 
     // Its own provisioning topics: a signed-in device asks again for its data (refresh), and hears the answer.
@@ -1117,13 +1157,35 @@ std::string AuthGate::answerAdmin(const std::string& requestText) {
         if (!k.site.empty() && !keyNameOk(k.site)) return failure(request, "a site is 1-64 letters, digits, - or _");
         std::string dataError;
         if (!requestData(request, k.data, dataError)) return failure(request, dataError);
-        const std::string secret = auth::generateSecret(32);
-        k.hash = auth::hashGenerated(secret);
+        if (request.has("state") && !keyStateOf(request.str("state"), k.state)) {
+            return failure(request, "state is active, suspended or revoked");
+        }
+        // A key a person typed ("key"), or one modbee makes: "<name>.<secret>", shown once.
+        const std::string typed = request.str("key");
+        std::string secret;
+        if (request.has("key")) {
+            if (typed.size() < _config.minTypedKeyLength || typed.size() > 1024) {
+                return failure(request, "a typed key is " + std::to_string(_config.minTypedKeyLength) +
+                                            " to 1024 characters (authentication: min-key-length)");
+            }
+            for (unsigned char ch : typed) {
+                if (ch < 0x21 || ch == 0x7F) return failure(request, "a typed key has no spaces or control characters");
+            }
+            k.lookup = _store.typedKeyLookup(typed);
+            AuthKey same;
+            if (k.lookup.empty()) return failure(request, "the login store could not be read");
+            if (_store.findKeyByLookup(k.lookup, same)) return failure(request, "that key is in use by another key already");
+        } else {
+            secret = auth::generateSecret(32);
+            k.hash = auth::hashGenerated(secret);
+        }
         const AuthResult r = _store.putKey(k);
         if (r == AuthResult::Exists) return failure(request, "key " + k.name + " already exists");
         if (r != AuthResult::Ok) return failure(request, "the login store could not be written");
         json::Object o;
-        o.add("name", k.name).add("key", k.name + "." + secret);
+        o.add("name", k.name);
+        if (secret.empty()) o.add("typed", true);
+        else o.add("key", k.name + "." + secret);
         return reply(request, true, o);
     }
     if (command == "key.list") {
@@ -1147,8 +1209,16 @@ std::string AuthGate::answerAdmin(const std::string& requestText) {
         // devices it registered already keep theirs (user.set data changes those).
         AuthKey k;
         if (!_store.findKey(request.str("name"), k)) return failure(request, "no key " + request.str("name"));
-        if (!request.has("data") && !request.has("devices") && !request.has("approval") && !request.has("expires") && !request.has("days")) {
-            return failure(request, "key.set changes devices, approval, expires or data - the request named none");
+        if (!request.has("data") && !request.has("devices") && !request.has("approval") && !request.has("expires") &&
+            !request.has("days") && !request.has("state")) {
+            return failure(request, "key.set changes devices, approval, expires, data or state - the request named none");
+        }
+        // Its state, over every login it let in: suspended - they stay connected and nothing they publish is
+        // taken; revoked - they are signed out and refused; active - as before. No device signs up with a
+        // suspended or revoked one.
+        const int wasState = k.state;
+        if (request.has("state") && !keyStateOf(request.str("state"), k.state)) {
+            return failure(request, "state is active, suspended or revoked");
         }
         if (request.has("days")) {
             const long long days = request.integer("days", 0);
@@ -1174,8 +1244,8 @@ std::string AuthGate::answerAdmin(const std::string& requestText) {
         std::string dataError;
         if (request.has("data") && !requestData(request, k.data, dataError)) return failure(request, dataError);
         if (_store.putKey(k, true) != AuthResult::Ok) return failure(request, "the login store could not be written");
-        // Turned off: every device it let in that is online now is signed out (and refused from now on).
-        if (off) {
+        // Turned off, or revoked: every device it let in that is online now is signed out (and refused from now on).
+        if (off || (k.state == AuthKey::Revoked && wasState != AuthKey::Revoked)) {
             std::vector<std::string> names;
             {
                 std::lock_guard<std::mutex> lock(_onlineMutex);

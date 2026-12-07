@@ -4,6 +4,7 @@
 // ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
 
 #include "AuthStore.h"
+#include "AuthHash.h"
 
 #include "Json.h"
 
@@ -99,14 +100,18 @@ void readKey(sqlite3_stmt* s, AuthKey& k) {
     k.created = sqlite3_column_int64(s, 8);
     k.site = column(s, 9);
     k.data = dataFrom(column(s, 10));
+    k.state = sqlite3_column_int(s, 11);
+    k.lookup = column(s, 12);
 }
 
-// The login store's shape. 2: keys and logins carry a site (2026-10-17). 3: and data (2026-10-18) - a
-// store of shape 2 gains the column in place, its logins and keys kept.
-const char kSchema[] = "3";
+// The login store's shape. 2: keys and logins carry a site (2026-10-17). 3: and data (2026-10-18). 4: a
+// key's state and a typed key's lookup (2026-12-07). An older store gains the columns in place, its logins
+// and keys kept.
+const char kSchema[] = "4";
 
 // `uses_left` holds a key's devices at once (its name from when it counted down).
-const char kKeyColumns[] = "name, hash, manual, publish, subscribe, uses_left, expires, device, created, site, data";
+const char kKeyColumns[] =
+    "name, hash, manual, publish, subscribe, uses_left, expires, device, created, site, data, state, lookup";
 
 struct Statement {
     sqlite3_stmt* s = nullptr;
@@ -156,7 +161,8 @@ bool AuthStore::open(const std::string& path, size_t readers, std::string& error
              " name TEXT PRIMARY KEY, hash TEXT NOT NULL, manual INTEGER NOT NULL,"
              " publish TEXT NOT NULL, subscribe TEXT NOT NULL, uses_left INTEGER NOT NULL,"
              " expires INTEGER NOT NULL, device TEXT NOT NULL, created INTEGER NOT NULL,"
-             " site TEXT NOT NULL, data TEXT NOT NULL DEFAULT '')") &&
+             " site TEXT NOT NULL, data TEXT NOT NULL DEFAULT '',"
+             " state INTEGER NOT NULL DEFAULT 0, lookup TEXT NOT NULL DEFAULT '')") &&
         exec("CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT)") &&
         exec("CREATE TABLE IF NOT EXISTS settings ("
              " name TEXT PRIMARY KEY, value TEXT NOT NULL, updated INTEGER NOT NULL) WITHOUT ROWID") &&
@@ -178,12 +184,30 @@ bool AuthStore::open(const std::string& path, size_t readers, std::string& error
         // Shape 2 to 3: the data column, empty for every login and key already there.
         if (!exec("ALTER TABLE users ADD COLUMN data TEXT NOT NULL DEFAULT ''") ||
             !exec("ALTER TABLE keys ADD COLUMN data TEXT NOT NULL DEFAULT ''") ||
+            !exec("UPDATE meta SET value = '3' WHERE name = 'schema'")) {
+            error = "cannot upgrade the login store " + path + ": " + sqlite3_errmsg(_writer);
+            close();
+            return false;
+        }
+        found = "3";
+    }
+    if (found == "3") {
+        // Shape 3 to 4: every key there is Active, and made, not typed.
+        if (!exec("ALTER TABLE keys ADD COLUMN state INTEGER NOT NULL DEFAULT 0") ||
+            !exec("ALTER TABLE keys ADD COLUMN lookup TEXT NOT NULL DEFAULT ''") ||
             !exec((std::string("UPDATE meta SET value = '") + kSchema + "' WHERE name = 'schema'").c_str())) {
             error = "cannot upgrade the login store " + path + ": " + sqlite3_errmsg(_writer);
             close();
             return false;
         }
         found = kSchema;
+    }
+    // A typed key is found by its lookup: one key a lookup.
+    if (found == kSchema &&
+        !exec("CREATE UNIQUE INDEX IF NOT EXISTS keys_lookup ON keys(lookup) WHERE lookup != ''")) {
+        error = "cannot index the login store " + path + ": " + sqlite3_errmsg(_writer);
+        close();
+        return false;
     }
     if (found != kSchema) {
         error = "the login store " + path + " was made by an earlier version (schema " + found +
@@ -335,7 +359,7 @@ AuthResult AuthStore::putKey(const AuthKey& k, bool replace) {
     std::lock_guard<std::mutex> lock(_write);
     if (!_writer) return AuthResult::Failed;
     const std::string sql = std::string(replace ? "INSERT OR REPLACE" : "INSERT") + " INTO keys (" + kKeyColumns +
-                            ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)";
+                            ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)";
     Statement st(_writer, sql.c_str());
     st.text(1, k.name);
     st.text(2, k.hash);
@@ -348,6 +372,8 @@ AuthResult AuthStore::putKey(const AuthKey& k, bool replace) {
     st.integer(9, k.created ? k.created : now());
     st.text(10, k.site);
     st.text(11, dataText(k.data));
+    st.integer(12, k.state);
+    st.text(13, k.lookup);
     const int rc = st.step();
     if (rc == SQLITE_CONSTRAINT) return AuthResult::Exists;
     if (rc != SQLITE_DONE) return AuthResult::Failed;
@@ -414,6 +440,46 @@ bool AuthStore::findKey(const std::string& name, AuthKey& out) {
     const std::string sql = std::string("SELECT ") + kKeyColumns + " FROM keys WHERE name = ?1";
     Statement st(_writer, sql.c_str());
     st.text(1, name);
+    if (st.step() != SQLITE_ROW) return false;
+    readKey(st.s, out);
+    return true;
+}
+
+std::string AuthStore::typedKeyLookup(const std::string& key) {
+    std::string salt;
+    {
+        std::lock_guard<std::mutex> lock(_write);
+        if (!_writer) return std::string();
+        if (_keySalt.empty()) {
+            Statement read(_writer, "SELECT value FROM meta WHERE name = 'key-salt'");
+            if (read.ok() && read.step() == SQLITE_ROW) _keySalt = column(read.s, 0);
+        }
+        if (_keySalt.empty()) {
+            uint8_t random[16];
+            if (!auth::randomBytes(random, sizeof random)) return std::string();
+            const std::string made = auth::toHex(random, sizeof random);
+            Statement write(_writer, "INSERT OR IGNORE INTO meta VALUES ('key-salt', ?1)");
+            write.text(1, made);
+            if (write.step() != SQLITE_DONE) return std::string();
+            Statement again(_writer, "SELECT value FROM meta WHERE name = 'key-salt'");
+            if (again.ok() && again.step() == SQLITE_ROW) _keySalt = column(again.s, 0);
+        }
+        salt = _keySalt;
+    }
+    if (salt.empty()) return std::string();
+    uint8_t out[32];
+    auth::pbkdf2Sha256((const uint8_t*)key.data(), key.size(), (const uint8_t*)salt.data(), salt.size(), 4096, out,
+                       sizeof out);
+    return auth::toHex(out, sizeof out);
+}
+
+bool AuthStore::findKeyByLookup(const std::string& lookup, AuthKey& out) {
+    if (lookup.empty()) return false;
+    std::lock_guard<std::mutex> lock(_write);
+    if (!_writer) return false;
+    const std::string sql = std::string("SELECT ") + kKeyColumns + " FROM keys WHERE lookup = ?1";
+    Statement st(_writer, sql.c_str());
+    st.text(1, lookup);
     if (st.step() != SQLITE_ROW) return false;
     readKey(st.s, out);
     return true;

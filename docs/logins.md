@@ -184,6 +184,9 @@ docker compose exec modbee modbee-mqtt key set site-north --devices 0     # off:
 docker compose exec modbee modbee-mqtt key set site-north --approval manual
 docker compose exec modbee modbee-mqtt key set site-north --days 90       # stops 90 days from now
 docker compose exec modbee modbee-mqtt key set site-north --never-expires
+docker compose exec modbee modbee-mqtt key set site-north --state suspended   # online, nothing they publish taken
+docker compose exec modbee modbee-mqtt key set site-north --state revoked     # signed out and refused
+docker compose exec modbee modbee-mqtt key set site-north --state active      # back as it was
 ```
 
 Only what you name changes; the key, its rules and its site stay. Making a new
@@ -216,6 +219,30 @@ Names are 1-32 letters, digits, `-`, `_` or `.`; values up to 255 bytes; 16 at
 most. ModBee's PLC library reads `group` (its Sparkplug group) and `prefix`
 (the start of its own topics, such as `prefix/<name>/$ota` for firmware
 updates); anything else is yours to name.
+
+### A key's state: suspended, revoked, active
+
+A key's state covers every login it let in, and its own sign-ups:
+
+| State | Its devices | Signing up with it |
+|---|---|---|
+| `active` | As the key was made | Works |
+| `suspended` | Stay connected; nothing they publish is taken - refused (0x87 at QoS 1 and 2; at QoS 0 dropped), counted, and in the log. For a suspected breach: the data stops, the devices stay where they are | Refused |
+| `revoked` | Signed out at once (0x87) and refused when they come back (0x8A Banned; 3.1.1: 5) | Refused |
+
+`active` again and they are back on their next try; nothing was forgotten, nothing
+needs flashing. The same in the Application API: `PutKey` with `state`
+(`KEY_SUSPENDED`, `KEY_REVOKED`, `KEY_ACTIVE`; left out, it stays as it is).
+
+### A key a person types
+
+`key create site-seven --key 'OurPlantSeven#2026'` keeps the key a person chose
+rather than making one: at least `authentication: min-key-length` (16) characters,
+no spaces. It is found by its whole text - it needs no `<name>.` - so it is what
+the device's installer types, and `site-seven` is only what the key is shown as.
+It is kept as a PBKDF2 hash (4,096 rounds, the store's own salt), as a password a
+person chose is; two keys cannot have the same text. A key's text is set when it is
+made: to change it, make a new one.
 
 ### A device that cannot register itself
 
