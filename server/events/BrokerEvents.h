@@ -66,6 +66,10 @@ public:
     // Every client event kept in this log as well, whether events are on or
     // off (server/diagnostics/DiagnosticsLog.h). Null: none.
     void keepIn(DiagnosticsLog* log) { _diagnostics.store(log, std::memory_order_release); }
+    // The login gate keeps its own refusals in that log, with more than the
+    // event has (the login database's does; an application's authority does
+    // not): a refusal it made is then not kept twice. Off: every one is kept.
+    void gateLogsRefusals(bool on) { _gateLogs.store(on, std::memory_order_relaxed); }
 
     // What the log keeps of an event: its kind and why, in words (exposed for tests).
     static DiagnosticsEntry entryFor(const MqttBrokerClientEvent& event);
@@ -95,4 +99,5 @@ private:
     std::atomic<uint64_t> _published{0};
     std::atomic<bool> _enabled{true};
     std::atomic<DiagnosticsLog*> _diagnostics{nullptr};
+    std::atomic<bool> _gateLogs{false};
 };

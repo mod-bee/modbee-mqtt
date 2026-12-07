@@ -2931,7 +2931,17 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
         _status.refused++;
         #if defined(MQTT_PLATFORM_HOST)
         // Every refusal said, with its reason: the diagnostics log and connect-refused.
-        refusalEvent(MqttBrokerClientEventKind::ConnectRefused, request.clientId, request.hasUserName ? request.userName : MqttSpan(), MqttSpan(), refusal, &connection, mq_topicSpan("gate:its login was refused"));
+        // Said as it was: "refused" only when the login was - not when nobody
+        // answered in time, or too many waited, which a client retries.
+        const char* why = refusal == MQ_REASON_SERVER_UNAVAILABLE || refusal == MQ_RETURN_SERVER_UNAVAILABLE
+                              ? "gate:no answer about its login in time (authority-timeout-ms), or nobody to ask - "
+                                "come back"
+                          : refusal == MQ_REASON_SERVER_BUSY
+                              ? "gate:too many logins waiting for an answer (authority max-pending) - come back"
+                          : refusal == MQ_REASON_QUOTA_EXCEEDED
+                              ? "gate:its login was refused: over a quota of the application's"
+                              : "gate:its login was refused";
+        refusalEvent(MqttBrokerClientEventKind::ConnectRefused, request.clientId, request.hasUserName ? request.userName : MqttSpan(), MqttSpan(), refusal, &connection, mq_topicSpan(why));
         #endif
         closeConnection(connection, (uint8_t)(refusal), false, false);
         return;

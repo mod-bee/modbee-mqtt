@@ -763,6 +763,7 @@ int cmdServe(int argc, char** argv) {
         g.logins.push_back(std::make_pair(internalUser, internalPassword));
         internalLogin = true;
         if (diagnosticsOn) g.diagnostics = &diagnosticsLog;
+        events->gateLogsRefusals(diagnosticsOn);
         gate.reset(new AuthGate(g));
         extensions.add(gate.get());
     } else {

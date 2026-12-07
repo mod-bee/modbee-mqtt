@@ -19,6 +19,13 @@ minor version may change the API or the configuration, and says how here.
   id. Still settable, for a broker shared by several customers; the server's `max-sessions` and `max-retained` bound
   every login as before. **Changed on upgrade**: set them back to 8 and 1000 to keep the old limits.
 
+### Fixed
+
+- **A CONNECT an application's authority refused, or had no answer for in time, was in no log**: the events left
+  every login-gate refusal to the gate to log, and only the login database's does. They are kept now, and say what
+  happened - 0x88 "no answer about its login in time (authority-timeout-ms), or nobody to ask - come back", 0x89 "too
+  many logins waiting for an answer" - where every one used to read "its login was refused".
+
 ## [0.1.18]
 
 Limits, safeguards and the disk. Every limit the server has can be set - a `serve` flag, a `modbee.yaml` key, the

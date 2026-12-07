@@ -200,8 +200,11 @@ void BrokerEvents::prepare(uint32_t shard, MqttBroker& broker) {
 
 void BrokerEvents::onEvent(void* context, const MqttBrokerClientEvent& event) {
     Shard& shard = *static_cast<Shard*>(context);
-    // A login the gate refused is in the log already, from the gate, with its reason in full.
-    const bool gateLogged = event.kind == MqttBrokerClientEventKind::ConnectRefused && event.detail.length >= 5 &&
+    // A login the gate refused is in the log already, from the gate, with its reason in full - when the gate is
+    // one that logs (the login database). An application's authority does not: its refusals, and its answers
+    // that came too late, are kept from here, or they were in no log at all.
+    const bool gateLogged = shard.owner->_gateLogs.load(std::memory_order_relaxed) &&
+                            event.kind == MqttBrokerClientEventKind::ConnectRefused && event.detail.length >= 5 &&
                             std::memcmp(event.detail.data, "gate:", 5) == 0;
     if (DiagnosticsLog* log = shard.owner->_diagnostics.load(std::memory_order_acquire)) {
         if (!gateLogged) log->record(entryFor(event));
