@@ -358,6 +358,10 @@ struct MqttAccount {
 // sparkplug: Sparkplug B the server does itself.
 struct SparkplugSection {
     bool aware = false;          // keep every birth on $sparkplug/certificates/... (Sparkplug Aware)
+    // The most live values an edge node's replay window grows to, held until
+    // their delivery is proven (40 bytes each). 0: sized from the server's
+    // memory (a 64th of it); an edge node's own replay_window overrides it.
+    long long replayWindowMax = 0;
 };
 
 struct AuthoritySection {

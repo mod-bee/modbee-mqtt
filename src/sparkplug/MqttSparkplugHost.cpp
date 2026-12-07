@@ -178,6 +178,26 @@ bool MqttSparkplugHost::unwatch(const char* group) {
     return true;
 }
 
+bool MqttSparkplugHost::holdsFilter(const char* filter) const {
+    if (filter == nullptr) return false;
+    char topic[MQ_SP_MAX_TOPIC];
+    if (mq_sparkplugBuildStateTopic(topic, sizeof topic, _hostId.c_str()) > 0 &&
+        strcmp(topic, filter) == 0) {
+        return true;
+    }
+    if (!_watchSet) return false;
+    const size_t ns = strlen(MQ_SP_NAMESPACE);
+    if (strncmp(filter, MQ_SP_NAMESPACE, ns) != 0 || filter[ns] != '/') return false;
+    const char* rest = filter + ns + 1;
+    if (_watchAll) return strcmp(rest, "#") == 0;
+    const size_t length = strlen(rest);
+    if (length < 3 || strcmp(rest + length - 2, "/#") != 0) return false;
+    for (const std::string& group : _watchGroups) {
+        if (group.length() == length - 2 && strncmp(rest, group.c_str(), length - 2) == 0) return true;
+    }
+    return false;
+}
+
 bool MqttSparkplugHost::buildWatchTopic(const std::string* group) {
     const char* ns = MQ_SP_NAMESPACE;
     const size_t nsLength = strlen(ns);

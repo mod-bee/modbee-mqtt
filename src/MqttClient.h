@@ -503,6 +503,10 @@ public:
 
     // --- Polled state ---
     const MqttStatus& status() const { return _status; }
+    // Bytes written and read since begin(), every packet whole (TLS: before
+    // encryption and after decryption): running totals.
+    uint64_t bytesSent() const { return _link.bytesSent(); }
+    uint64_t bytesReceived() const { return _link.bytesReceived(); }
     MqttState state() const { return _status.state; }
 
     // True only when work will actually go: connected, acknowledged, and with

@@ -443,6 +443,10 @@ public:
     bool unwatch(const char* group);
     // Whether this host answers for the group's nodes.
     bool watching(const char* group) const;
+    // Whether `filter` is one this host subscribes for its session: its own
+    // STATE, and what it watches. A client it shares must not unsubscribe
+    // one for someone else's sake (MqttSparkplugNode::holdsFilter()).
+    bool holdsFilter(const char* filter) const;
 
     // --- Whether to become the PRIMARY host ---
     //

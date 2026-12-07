@@ -487,6 +487,8 @@ void infoTo(const AppConnectionInfo& info, v1::ConnectionInfo& wire) {
     wire.set_since_ms(info.sinceMs);
     wire.set_messages_in(info.messagesIn);
     wire.set_messages_out(info.messagesOut);
+    wire.set_bytes_in(info.bytesIn);
+    wire.set_bytes_out(info.bytesOut);
 }
 
 
@@ -2740,6 +2742,19 @@ void edgeInfoTo(const AppSparkplugEdgeNodeInfo& info, v1::SparkplugEdgeNodeInfo&
     for (const std::string& d : info.devicesOnline) wire.add_devices_online(d);
     wire.set_history_bytes(info.historyBytes);
     wire.set_history_dropping(info.historyDropping);
+    wire.set_replay_held(info.replayHeld);
+    wire.set_replay_size(info.replaySize);
+    wire.set_replay_written(info.replayWritten);
+    wire.set_values_sent(info.valuesSent);
+    wire.set_values_kept(info.valuesKept);
+    const auto latency = [](const AppLatency& l, v1::Latency& out) {
+        out.set_samples(l.samples);
+        out.set_p50_us(l.p50);
+        out.set_p99_us(l.p99);
+        out.set_max_us(l.max);
+    };
+    if (info.setValuesWait.samples) latency(info.setValuesWait, *wire.mutable_set_values_wait());
+    if (info.setValuesRun.samples) latency(info.setValuesRun, *wire.mutable_set_values_run());
 }
 
 // A value given in any field, as `type` holds it.

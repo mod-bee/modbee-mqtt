@@ -446,6 +446,12 @@ public:
     // that is broken.
     void primaryHost(const char* sparkplugHostId);
     bool hasPrimaryHost() const { return !_primaryHostId.empty(); }
+    // Whether `filter` is one this node subscribes for its session - its
+    // NCMD, its devices' DCMD (once one has a writable metric), its primary
+    // host's STATE, every host's STATE for rebirthOnHostOnline(). A client it
+    // shares must not unsubscribe one for someone else's sake: the
+    // subscription is the same one, and the node would stay born deaf.
+    bool holdsFilter(const char* filter) const;
     bool primaryHostOnline() const { return _primaryHostOnline; }
 
     // --- Born again for every host that comes online. OFF by default ---
@@ -872,6 +878,18 @@ public:
     // How often to prove delivery while values are held; 0 (the default)
     // means half the keepalive.
     void replayProbe(mq_time_t milliseconds) { _replayProbeEvery = milliseconds; }
+    // ROOM AS THE VALUES FLOW. Full, the window doubles - up to `entries`,
+    // never past it - rather than letting the oldest go; it needs what flows
+    // between two proofs, which a node's declarations do not say (a node
+    // that declares 4 metrics and gets 50,000 more from its devices sends
+    // 10,000 values a second). 0, or no more than replayDepth(): it stays the
+    // size replayWindow() made it. Memory that cannot be had stops the
+    // growing; the oldest goes from then on, counted (replayLost()).
+    // Half full, a proof goes at the next poll rather than waiting for
+    // replayProbe()'s time: what is held is then bounded by the round trip,
+    // and only a slow or dead link makes it grow.
+    void replayGrowTo(size_t entries) { _replayGrowTo = entries; }
+    size_t replayGrowTo() const { return _replayGrowTo; }
     // Whether the window holds what publishRecords() sends as history (it
     // does by default). A caller that keeps its own history until it is
     // proven - a server's outbox - says false: held by both, it went twice.
@@ -1210,6 +1228,8 @@ private:
                     uint64_t timestamp, int32_t quality);
     // The front entry let go, the journal told.
     void replayDropFront();
+    // Full: doubled, up to replayGrowTo(); false when it may not or cannot.
+    bool replayGrow();
     // Told to replayJournal(), if it is set.
     void replayTell(MqttSparkplugReplayEvent event, const ReplayEntry* entry);
     // The metrics `removed` marks gone, the rest moved down (removeMetrics()).
@@ -1463,6 +1483,8 @@ private:
     // The replay window (replayWindow()), a ring of _replayDepth entries.
     ReplayEntry* _replay = nullptr;
     size_t _replayDepth = 0;
+    size_t _replayGrowTo = 0;       // replayGrowTo()
+    bool _replayProbeSoon = false;  // half full: a proof at the next poll
     size_t _replayFirst = 0;
     size_t _replayCount = 0;
     uint32_t _replayMaxAge = 0;

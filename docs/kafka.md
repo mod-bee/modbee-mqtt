@@ -702,7 +702,7 @@ modbee-mqtt kafka status
 | `metrics:` | `enabled`, `address`, `port` (default 9464) |
 | `events:` | `enabled`: publish what clients do on `$modbee/events/...` ([events.md](events.md)) |
 | `diagnostics:` | The diagnostics log: `enabled` (`true`), `keep-days` (`7`), `max-size-mb` (`100`), `max-rows` (`1000000`), `file` (`""`: in the data folder) ([diagnostics.md](diagnostics.md)) |
-| `sparkplug:` | `aware`: keep every Sparkplug birth on `$sparkplug/certificates/...` ([app-api.md](app-api.md#sparkplug-b)) |
+| `sparkplug:` | `aware`: keep every Sparkplug birth on `$sparkplug/certificates/...` ([app-api.md](app-api.md#sparkplug-b)); `replay-window-max`: the most live values an edge node's replay window grows to (0, the default: a 64th of the server's memory, 40 bytes a value; an edge node's `replay_window` overrides it) |
 | `kafka.clusters[]` | `id`, `bootstrap-servers`, `tls`, `authentication`, `properties`, `down-after` (30 s: unreachable that long is stalled) |
 | `kafka.mqtt-to-kafka[]` | `id`, `cluster`, `mqtt-topic-filters`, `kafka-topic`, `kafka-acks` (`zero`, `one`, `all`), `max-record-bytes` (1 MB), `key`, `headers`, `partition-strategy` (`key-based`, `uniform`), `acknowledge` (`kafka`, `routed`) |
 | `kafka.kafka-to-mqtt[]` | `id`, `cluster`, `kafka-topics` or `kafka-topic-pattern`, `mqtt-topic`, `from-headers`, `qos`, `retain`, `consumer-group`, `max-age` (60 s; 0 never drops), `stall-after` (30 s, at least 10), `shared-group` (`false`; `true` when several servers share the consumer group, so none expects every partition), `when-full` (`drop`, or `wait`: Kafka holds what the sessions have no room for), `properties: {content-type, response-topic, payload-format-indicator, message-expiry-interval, user-properties}` |
@@ -822,7 +822,7 @@ default sized for a server, not a device:
 | `max-retained` | 100000 | Retained topics, the whole server |
 | `memory-limit-percent` | 85 | THE MEMORY GUARD, below |
 | `batch-us` | 200 | Woken from idle by a message, a shard waits this long (microseconds) before it works, so one pass - its system calls, its writes to each subscriber - takes several messages. Half the CPU at moderate loads for a median of about half a millisecond; `0` sends every message the moment it arrives, the lowest latency and the most CPU |
-| `max-sessions-per-login`, `max-session-expiry`, `connect-timeout`, `group-queue`, `api-batch-us`, `write-after-ms`, `write-behind-mb`, `retained-save-after-ms` | | As their keys in `authentication:`, `broker:`, `api: max-queued`, `api: batch-us`, `sessions:` and `retained:` |
+| `max-sessions-per-login`, `max-session-expiry`, `connect-timeout`, `group-queue`, `api-batch-us`, `write-after-ms`, `write-behind-mb`, `retained-save-after-ms`, `replay-window-max` | | As their keys in `authentication:`, `broker:`, `api: max-queued`, `api: batch-us`, `sessions:`, `retained:` and `sparkplug:` |
 
 "The memory it may use" is the container's memory limit when it has one,
 else the machine's; shards default to the CPUs it may use the same way.

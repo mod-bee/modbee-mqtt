@@ -2159,6 +2159,28 @@ static bool mq_spRefusalPasses(MqttResult result) {
            result != MqttResult::InvalidArgument;
 }
 
+bool MqttSparkplugNode::holdsFilter(const char* filter) const {
+    if (filter == nullptr) return false;
+    char topic[MQ_SP_MAX_TOPIC];
+    if (mq_sparkplugNodeCommandFilter(topic, sizeof topic, _group.c_str(), _node.c_str()) > 0 &&
+        strcmp(topic, filter) == 0) {
+        return true;
+    }
+    if (mq_sparkplugDeviceCommandFilter(topic, sizeof topic, _group.c_str(), _node.c_str()) > 0 &&
+        strcmp(topic, filter) == 0) {
+        for (size_t index = 0; index < _pointCount; index++) {
+            if (_points[index].device >= 0 && _points[index].writable) return true;
+        }
+        return false;
+    }
+    if (hasPrimaryHost() &&
+        mq_sparkplugBuildStateTopic(topic, sizeof topic, _primaryHostId.c_str()) > 0 &&
+        strcmp(topic, filter) == 0) {
+        return true;
+    }
+    return _rebirthOnHostOnline && strcmp(filter, MQ_SP_NAMESPACE "/STATE/+") == 0;
+}
+
 uint8_t MqttSparkplugNode::subscribeCommands(uint8_t which) {
     uint8_t owed = 0;
     // One filter: owed again only if refused for a reason that may pass; a
@@ -2972,6 +2994,7 @@ bool MqttSparkplugNode::replayWindow(size_t entries, uint32_t maxAgeMs) {
     _replayCarried = false;
     _replayOwed = false;
     _replayProbeInFlight = false;
+    _replayProbeSoon = false;
     _replayMaxAge = maxAgeMs;
     if (entries == 0) return true;
     if (entries > ((size_t)-1) / sizeof(ReplayEntry)) return false;
@@ -3005,6 +3028,33 @@ void MqttSparkplugNode::replayTell(MqttSparkplugReplayEvent event,
     _replayJournal(_replayJournalContext, change);
 }
 
+bool MqttSparkplugNode::replayGrow() {
+    if (_replay == nullptr || _replayGrowTo <= _replayDepth) return false;
+    size_t next = _replayDepth * 2;
+    if (next < _replayDepth || next > _replayGrowTo) next = _replayGrowTo;
+    if (next > ((size_t)-1) / sizeof(ReplayEntry)) return false;
+    void* raw = mq_allocLarge(next * sizeof(ReplayEntry));
+    if (raw == nullptr) {
+        // No memory for more: it stays this size, and is not asked again on
+        // every value.
+        _replayGrowTo = _replayDepth;
+        return false;
+    }
+    ReplayEntry* grown = static_cast<ReplayEntry*>(raw);
+    // In order, oldest first: the ring starts again at the front.
+    for (size_t index = 0; index < _replayCount; index++) {
+        new (&grown[index]) ReplayEntry(_replay[(_replayFirst + index) % _replayDepth]);
+    }
+    for (size_t index = _replayCount; index < next; index++) {
+        new (&grown[index]) ReplayEntry();
+    }
+    mq_freeLarge(_replay);
+    _replay = grown;
+    _replayDepth = next;
+    _replayFirst = 0;
+    return true;
+}
+
 void MqttSparkplugNode::replayDropFront() {
     replayTell(MqttSparkplugReplayEvent::Released, &_replay[_replayFirst]);
     _replayFirst = (_replayFirst + 1) % _replayDepth;
@@ -3016,7 +3066,7 @@ bool MqttSparkplugNode::replayRestore(uint64_t serial, size_t point,
                                       uint64_t timestamp, int32_t quality) {
     if (_replay == nullptr || _born || point >= _pointCount) return false;
     if (value.isSpan() || value.type != _points[point].type) return false;
-    if (_replayCount == _replayDepth) {
+    if (_replayCount == _replayDepth && !replayGrow()) {
         replayDropFront();
         _replayLost++;
     }
@@ -3062,8 +3112,9 @@ void MqttSparkplugNode::replayKeep(size_t point, const MqttSparkplugValue& value
         _replayLost++;
         return;
     }
-    if (_replayCount == _replayDepth) {
-        // FULL: the oldest goes - it is the likeliest to have arrived.
+    if (_replayCount == _replayDepth && !replayGrow()) {
+        // FULL, and no room to grow: the oldest goes - it is the likeliest
+        // to have arrived.
         replayDropFront();
         _replayLost++;
     }
@@ -3076,6 +3127,7 @@ void MqttSparkplugNode::replayKeep(size_t point, const MqttSparkplugValue& value
     entry.quality = quality;
     entry.serial = _replaySerial++;
     _replayCount++;
+    if (_replayCount * 2 >= _replayDepth) _replayProbeSoon = true;
     replayTell(MqttSparkplugReplayEvent::Held, &entry);
 }
 
@@ -3147,7 +3199,7 @@ void MqttSparkplugNode::replayService() {
         const uint16_t keepAlive = _client.activeKeepAlive();
         every = keepAlive != 0 ? (mq_time_t)keepAlive * 500u : 15000u;
     }
-    if (mq_elapsed(_replayProbedAt, mq_millis()) < every) return;
+    if (!_replayProbeSoon && mq_elapsed(_replayProbedAt, mq_millis()) < every) return;
 
     char filter[MQ_SP_MAX_TOPIC + 2];
     const size_t length = mq_sparkplugBuildTopic(
@@ -3158,6 +3210,7 @@ void MqttSparkplugNode::replayService() {
     filter[length + 1] = '+';
     filter[length + 2] = '\0';
     _replayProbedAt = mq_millis();
+    _replayProbeSoon = false;
     // New entries wait for the NEXT probe; the ones held now, for this one.
     _replayEpoch++;
     _replayProbeInFlight =

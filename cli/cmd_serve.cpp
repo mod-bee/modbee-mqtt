@@ -173,6 +173,7 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"authority-timeout-ms", 0, true, "how long a CONNECT waits for the application's answer (default 2000)"},
         {"events", 0, false, "publish client events on $modbee/events/... (and to API consumers)"},
         {"sparkplug-aware", 0, false, "keep every Sparkplug birth on $sparkplug/certificates/... (Sparkplug Aware)"},
+        {"replay-window-max", 0, true, "live values an edge node's replay window grows to (default: a 64th of memory, 40 bytes each)"},
         {"set", 0, true, "any setting by its place in modbee.yaml: --set broker.max-keepalive=60 (repeatable)"},
         {"help", 0, false, "show this help"},
     };
@@ -381,6 +382,7 @@ int cmdServe(int argc, char** argv) {
         !flag("group-queue", 100000, 1, 100000000, file.api.maxQueued) ||
         !flag("api-batch-us", 1000, 0, 100000, file.api.batchUs) ||
         !flag("write-after-ms", 5000, 0, 3600000, file.sessions.writeAfterMs) ||
+        !flag("replay-window-max", 0, 0, 1LL << 32, file.sparkplug.replayWindowMax) ||
         !flag("write-behind-mb", 256, 1, 1LL << 20, file.sessions.writeBehindMb) ||
         !flag("retained-save-after-ms", 60000, 0, 3600000, file.retained.saveAfterMs) ||
         !flag("status-every", 5, 0, 86400, b.statusEvery) ||
@@ -853,6 +855,16 @@ int cmdServe(int argc, char** argv) {
         if (!read) why = "api: a tls file could not be read";
         connections.reset(new AppConnections(*hub, file.api.stateDirectory, file.sessions.syncFull));
         connections->journalAfterMs(file.sessions.writeAfterMs);
+        {
+            // A 64th of what this server may use, 40 bytes a value: 1 GB holds
+            // about 420,000 - 42 s at 10,000 values a second, unproven.
+            unsigned long long most = (unsigned long long)file.sparkplug.replayWindowMax;
+            if (most == 0) {
+                const unsigned long long memory = server_os::usableMemoryBytes();
+                most = memory != 0 ? memory / 64 / 40 : (1ULL << 20);
+            }
+            connections->replayWindowMax((size_t)std::min<unsigned long long>(most, 1ULL << 32));
+        }
         connections->reachThisServer([&server, internalLogin, internalUser, internalPassword](
                                          AppConnections::ThisServer& where) {
             where.port = server.port() != 0 ? server.port() : server.tlsPort();

@@ -526,8 +526,9 @@ message SparkplugEdgeNodeSpec {
   // this birth - at most once a second, hosts arriving together sharing it - so a node serving several hosts, none of
   // them its primary, is learnt by one that comes online later. Off: born once a session, as Sparkplug says.
   bool rebirth_on_host_online = 13;
-  // Live values kept until their delivery is proven, to go again as history if the link died unnoticed (default:
-  // twice its metrics, at least 4096). Past it the oldest is let go, counted in replay_lost.
+  // The most live values kept until their delivery is proven, to go again as history if the link died unnoticed
+  // (default: the server's sparkplug replay-window-max). It starts at twice its metrics (at least 4096) and grows
+  // as values flow; past this the oldest is let go, counted in replay_lost.
   optional uint32 replay_window = 14;
 }
 // A Template definition the edge node publishes in its NBIRTH: the type of a PLC struct or UDT - its members (name,
@@ -574,6 +575,26 @@ message SparkplugEdgeNodeInfo {
   // died unnoticed. And births or data refused for being larger than the server takes.
   uint64 replay_lost = 12;
   uint64 too_large_for_server = 13;
+  // Its replay window now: live values held until proven delivered, and the size it has grown to (replay_window).
+  // And live values written to outbox.db for waiting write-after-ms unproven - 0 on a healthy link.
+  uint64 replay_held = 14;
+  uint64 replay_size = 15;
+  uint64 replay_written = 16;
+  // What SetValues did with the values given it, in all (a rate: the difference over time): published live; kept as
+  // history, in outbox.db, while not born or when the connection's queue was full.
+  uint64 values_sent = 17;
+  uint64 values_kept = 18;
+  // Its last 1,024 SetValues: waiting for the server's connections thread, and run there (live values published -
+  // in the connection's queue, on the wire at its next write - or kept).
+  Latency set_values_wait = 19;
+  Latency set_values_run = 20;
+}
+// Microseconds, over a recent window of samples.
+message Latency {
+  uint32 samples = 1;
+  uint32 p50_us = 2;
+  uint32 p99_us = 3;
+  uint32 max_us = 4;
 }
 message SparkplugEdgeNodeList {
   repeated SparkplugEdgeNodeInfo edge_nodes = 1;
@@ -1177,7 +1198,7 @@ message ConnectionInfo {
   string last_error = 5;
   int64 since_ms = 6;
   uint64 messages_in = 7;
-  uint64 messages_out = 8;
+  uint64 messages_out = 8;         // published on it, by anything: the API's, an edge node's, a host's STATE
   uint64 stored = 9;               // store and forward: held for the other broker now
   uint64 stored_bytes = 10;
   int64 oldest_stored_ms = 11;     // when the oldest of them was taken (ms since 1970 UTC); 0: none
@@ -1197,6 +1218,9 @@ message ConnectionInfo {
   // Messages larger than the other broker takes (its Maximum Packet Size), never sent - a Sparkplug birth among them;
   // last_error says so too.
   uint64 dropped_too_large = 20;
+  // Bytes it sent and received, every MQTT packet whole (TLS: before encryption, after decryption).
+  uint64 bytes_in = 21;
+  uint64 bytes_out = 22;
 }
 
 enum ConnectionState {

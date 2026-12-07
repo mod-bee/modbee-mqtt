@@ -1116,6 +1116,7 @@ bool loadServerConfig(const std::string& yamlText, const ConfigSource& source,
     // Read whether or not the section is there, so MODBEE_SPARKPLUG_AWARE alone turns it on.
     Section sparkplug = top.child("sparkplug");
     sparkplug.flag("aware", out.sparkplug.aware);
+    sparkplug.integer("replay-window-max", out.sparkplug.replayWindowMax, 0, 1LL << 32);
     if (sparkplug.present()) sparkplug.finish();
     // Who may connect. One login for every device -
     //   authentication: {username: devices, password: ...}

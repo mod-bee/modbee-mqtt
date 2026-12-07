@@ -32,6 +32,9 @@
 // One thread owns every client (the library's MqttClient, single-threaded and
 // non-blocking); calls from the API reach it through a queue.
 
+#include <algorithm>
+#include <vector>
+
 #include "AppHub.h"
 #include "ConnectionOutbox.h"
 #include "WakeSignal.h"
@@ -144,7 +147,8 @@ struct AppConnectionInfo {
     bool sessionPresent = false;
     std::string lastError;
     int64_t sinceMs = 0;
-    uint64_t messagesIn = 0, messagesOut = 0;
+    uint64_t messagesIn = 0, messagesOut = 0;   // out: published, by anything on it
+    uint64_t bytesIn = 0, bytesOut = 0;         // every MQTT packet whole
     uint64_t stored = 0, storedBytes = 0;   // held for the other broker now
     int64_t oldestStoredMs = 0;             // when the oldest of them was taken; 0: none
     uint64_t storedDropped = 0;             // given up to make room (store_and_forward.when_full)
@@ -280,6 +284,22 @@ struct AppSparkplugEdgeNodeSpec {
     std::vector<AppSparkplugTemplateDefinition> templates;
 };
 
+// Microseconds, over a recent window of samples.
+struct AppLatency {
+    uint32_t samples = 0, p50 = 0, p99 = 0, max = 0;
+    static AppLatency of(std::vector<uint32_t> samples) {
+        AppLatency l;
+        if (samples.empty()) return l;
+        std::sort(samples.begin(), samples.end());
+        const size_t n = samples.size();
+        l.samples = (uint32_t)n;
+        l.p50 = samples[(n - 1) / 2];
+        l.p99 = samples[std::min(n - 1, (n * 99) / 100)];
+        l.max = samples.back();
+        return l;
+    }
+};
+
 struct AppSparkplugEdgeNodeInfo {
     AppSparkplugEdgeNodeSpec spec;
     bool born = false;
@@ -292,6 +312,9 @@ struct AppSparkplugEdgeNodeInfo {
     std::vector<std::string> devicesOnline;
     bool deleted = false;                  // a watcher's: DeleteEdgeNode
     uint64_t replayLost = 0, tooLargeForServer = 0;
+    uint64_t replayHeld = 0, replaySize = 0, replayWritten = 0;
+    uint64_t valuesSent = 0, valuesKept = 0;
+    AppLatency setValuesWait, setValuesRun;
 };
 
 // A value the application sets: `value` at the metric's datatype, `text` the
@@ -362,6 +385,9 @@ public:
         _outbox.writeBehind(_syncFull ? 0 : _journalAfterMs);
     }
     bool kafkaLinks() const { return _links != nullptr; }
+    // The most an edge node's replay window grows to, as values flow, when its
+    // spec does not say (replay_window): sparkplug.replay-window-max.
+    void replayWindowMax(size_t entries) { _replayWindowMax = entries < 4096 ? 4096 : entries; }
 
     // Opens what was kept, and starts the thread.
     bool start(std::string& error);
@@ -442,6 +468,7 @@ private:
     std::string _directory;
     bool _syncFull = false;
     long long _journalAfterMs = 5000;
+    size_t _replayWindowMax = (size_t)1 << 20;
     std::function<bool(ThisServer&)> _thisServer;
     AppKafkaLinks* _links = nullptr;
     ConnectionOutbox _outbox;                 // the manager's thread only
@@ -519,6 +546,8 @@ private:
     void serviceHostState(Connection& connection);
     void serviceLink(Connection& connection);
     void post(std::function<void()> command);
+    // `filter` is one its edge node or host subscribes for its session.
+    static bool sparkplugHolds(const Connection& c, const std::string& filter);
     // Runs `command` on the manager's thread and waits for it: every
     // connection is touched there and nowhere else.
     void call(std::function<void()> command) const;

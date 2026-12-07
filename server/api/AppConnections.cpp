@@ -470,6 +470,25 @@ struct AppConnections::EdgeNode {
     AppSparkplugEdgeNodeSpec spec;
     std::unique_ptr<MqttSparkplugNode> library;
     uint64_t history = 0, historyLost = 0, historyBytes = 0;
+    // What SetValues did with what it was given, in all: published live, kept
+    // as history (in outbox.db); and live values the replay window wrote to
+    // outbox.db for waiting write-after-ms unproven.
+    uint64_t valuesSent = 0, valuesKept = 0, replayWritten = 0;
+    // Its last kCalls SetValues, microseconds: waiting for the manager's
+    // thread, and run there (published, or kept).
+    static const size_t kCalls = 1024;
+    std::vector<uint32_t> callWait, callRun;
+    size_t callNext = 0;
+    void timed(uint64_t waitUs, uint64_t runUs) {
+        if (callWait.size() < kCalls) {
+            callWait.push_back((uint32_t)std::min<uint64_t>(waitUs, 0xFFFFFFFFu));
+            callRun.push_back((uint32_t)std::min<uint64_t>(runUs, 0xFFFFFFFFu));
+            return;
+        }
+        callWait[callNext] = (uint32_t)std::min<uint64_t>(waitUs, 0xFFFFFFFFu);
+        callRun[callNext] = (uint32_t)std::min<uint64_t>(runUs, 0xFFFFFFFFu);
+        callNext = (callNext + 1) % kCalls;
+    }
     // The bytes of each span metric's current value, by its index: the
     // library's node keeps a span into them until the next value (a rebirth
     // reads it), so they outlive the call that set them - each in a buffer of
@@ -816,6 +835,7 @@ struct AppConnections::Connection {
         std::string clientId;
         MqttClient client;
         std::vector<std::pair<std::string, uint8_t>> copied;    // filter and options, as asked of it
+        uint64_t readSeen = 0;                                  // client.bytesReceived() counted
         static void got(void* context, const MqttMessage& message) {
             static_cast<Receiver*>(context)->main->client.handOn(message);
         }
@@ -830,6 +850,14 @@ struct AppConnections::Connection {
     std::string lastError;
     int64_t sinceMs = 0;
     uint64_t messagesIn = 0, messagesOut = 0;
+    // Everything the connection sent, whoever gave it - a publish of the API's,
+    // the edge node's NDATA and DDATA, a host's STATE, store and forward - as
+    // the client counts it (countTraffic): messagesOut counted only the API's
+    // and store and forward's, and stayed 0 while an edge node sent 10,000
+    // values a second. Bytes too, its receivers' (other shards') included.
+    uint64_t bytesIn = 0, bytesOut = 0;
+    uint32_t publishedSeen = 0;                // client.status().published counted
+    uint64_t sentSeen = 0, readSeen = 0;       // client.bytesSent(), bytesReceived() counted
     // Reading held for room in its groups (service()): now, times, how long before now.
     bool held = false;
     uint64_t holds = 0, heldMs = 0;
@@ -1242,8 +1270,26 @@ void AppConnections::run() {
     }
 }
 
+// What its clients counted since the last look, added to the connection's.
+static void countTraffic(AppConnections::Connection& c) {
+    const uint32_t published = c.client.status().published;
+    c.messagesOut += (uint32_t)(published - c.publishedSeen);   // wraps, as the client's does
+    c.publishedSeen = published;
+    const uint64_t sent = c.client.bytesSent(), read = c.client.bytesReceived();
+    c.bytesOut += sent - c.sentSeen;
+    c.bytesIn += read - c.readSeen;
+    c.sentSeen = sent;
+    c.readSeen = read;
+    for (const auto& r : c.receivers) {
+        const uint64_t more = r->client.bytesReceived();
+        c.bytesIn += more - r->readSeen;
+        r->readSeen = more;
+    }
+}
+
 void AppConnections::open(Connection& c) {
     c.owner = this;
+    if (c.transport) countTraffic(c);   // made again: what the last clients sent, kept
     MqttConnectionConfig connection;
     connection.clientId = c.spec.clientId.c_str();
     connection.version = c.spec.protocol == 4 ? MqttVersion::V311 : MqttVersion::V5;
@@ -1351,6 +1397,9 @@ void AppConnections::open(Connection& c) {
     behaviour.transmitBufferSize = buffer;
     behaviour.initialBufferSize = c.spec.kafka ? 0 : kPacketStartBytes;
     c.client.begin(*c.transport, connection, behaviour);
+    c.publishedSeen = c.client.status().published;
+    c.sentSeen = c.client.bytesSent();
+    c.readSeen = c.client.bytesReceived();
     c.filters.connection = &c;
     c.client.attach(c.filters);                // before the host's and the edge node's
     c.client.onMessage(&Connection::received, &c);
@@ -1391,6 +1440,7 @@ void AppConnections::openReceiver(Connection& c, uint32_t shard, const MqttConne
         r->transport.reset(tcp);
     }
     r->client.begin(*r->transport, connection, behaviour);
+    r->readSeen = r->client.bytesReceived();
     r->client.onMessage(&Connection::Receiver::got, r.get());
     r->client.connect();
     c.receivers.push_back(std::move(r));
@@ -1436,6 +1486,7 @@ void AppConnections::startEdgeNode(Connection& c) {
         writeJournal(*c.edge);               // what it held, the next one's to send
     }
     c.edge.reset();
+    c.filtersChanged = true;                 // what it held, a group's again (sparkplugHolds)
     for (const auto& one : _edgeNodes) {
         if (one.second.connection != c.spec.id) continue;
         std::unique_ptr<EdgeNode> e(new EdgeNode());
@@ -1495,11 +1546,16 @@ void AppConnections::startEdgeNode(Connection& c) {
         // it (EdgeNode::journal). What it held when the process ended goes
         // back in first.
         // Nothing older than its history_max_age, as for what the outbox keeps.
-        // replay_window, or twice its metrics (at least 4096): a 50,000-metric
-        // node changing its values overran a fixed 4,096 in under a second.
-        const size_t window = e->spec.replayWindow ? e->spec.replayWindow
-                                                   : std::max<size_t>(4096, 2 * node.pointCount());
+        // Twice its metrics (at least 4096) to start, GROWING AS VALUES FLOW
+        // up to replay_window, or the server's replay-window-max: what it
+        // needs is what flows between two proofs, which its declarations do
+        // not say - a node declaring 4 metrics, its devices 50,000 more, at
+        // 10,000 values a second overran a window sized from the 4 every
+        // second, on a healthy link.
+        const size_t most = e->spec.replayWindow ? (size_t)e->spec.replayWindow : _replayWindowMax;
+        const size_t window = std::min(most, std::max<size_t>(4096, 2 * node.pointCount()));
         node.replayWindow(window, (uint32_t)std::min<uint64_t>(e->spec.historyMaxAgeMs, 0xFFFFFFFFu));
+        node.replayGrowTo(most);
         // Proven every second while it holds values, not every half
         // keep-alive: what was proven is never sent again, and what arrived
         // but was not proven yet goes twice after a link that died. A second
@@ -1583,6 +1639,7 @@ void AppConnections::writeJournal(EdgeNode& e, bool now) {
         e.written.insert(it->first);
         write.push_back(std::move(it->second.first));
         it = e.unwritten.erase(it);
+        e.replayWritten++;
     }
     if (write.empty()) return;
     if (_outbox.replayApply(e.spec.id, write)) {
@@ -1878,6 +1935,7 @@ void AppConnections::loadEdgeState(EdgeNode& e) {
 
 void AppConnections::startHost(Connection& c) {
     c.host.reset();
+    c.filtersChanged = true;                 // what it held, a group's again (sparkplugHolds)
     for (const auto& one : _hosts) {
         if (one.second.connection != c.spec.id) continue;
         std::unique_ptr<Host> h(new Host());
@@ -2052,13 +2110,32 @@ void AppConnections::close(Connection& c) {
 // What the groups on it want. As a session begins (`fresh`), every one, before
 // any host's or edge node's own; after, what changed. A filter asked for again
 // with other options is subscribed again: the remote broker replaces it.
+bool AppConnections::sparkplugHolds(const Connection& c, const std::string& filter) {
+    return (c.edge && c.edge->library->holdsFilter(filter.c_str())) ||
+           (c.host && c.host->library->holdsFilter(filter.c_str()));
+}
+
 void AppConnections::subscribeFilters(Connection& c, bool fresh) {
     c.filtersChanged = false;
     if (fresh) {
         c.subscribed.clear();
         c.filtersThisSession = true;
     }
-    const std::map<std::string, uint8_t> want = _hub.filtersFor(c.spec.id);
+    std::map<std::string, uint8_t> want = _hub.filtersFor(c.spec.id);
+    // HELD BY ITS OWN SPARKPLUG NODE OR HOST for their whole session - an edge
+    // node's NCMD and DCMD, a host's STATE and groups - neither asked again
+    // for a group (that subscription brings the group its messages too) nor
+    // ever unsubscribed when the group goes. It was: an MQTT subscription is
+    // one per filter, so the group closing (an application restarting, its
+    // stream broken) took the edge node's NCMD with it - born, and deaf to
+    // its host's commands until it was born again.
+    for (auto it = want.begin(); it != want.end();) {
+        if (sparkplugHolds(c, it->first)) {
+            it = want.erase(it);
+        } else {
+            ++it;
+        }
+    }
     std::vector<std::string> failed;
     for (const auto& filter : want) {
         auto had = c.subscribed.find(filter.first);
@@ -2074,7 +2151,7 @@ void AppConnections::subscribeFilters(Connection& c, bool fresh) {
         }
     }
     for (const auto& filter : c.subscribed) {
-        if (want.count(filter.first)) continue;
+        if (want.count(filter.first) || sparkplugHolds(c, filter.first)) continue;
         c.tickets.push_back(Connection::Ticket{&c, filter.first, true});
         const MqttResult r = c.client.unsubscribe(filter.first.c_str(), &AppConnections::filterAnswered, &c.tickets.back());
         if (r != MqttResult::Ok && r != MqttResult::Queued) {
@@ -2135,6 +2212,7 @@ void AppConnections::refuseFilter(Connection& c, const std::string& filter, cons
 
 void AppConnections::service(Connection& c) {
     const Clock::time_point now = Clock::now();
+    countTraffic(c);
     // TOO LARGE FOR THE OTHER BROKER: never sent, and it used to vanish without
     // a word - a 1.9 MB DBIRTH against a 1 MB limit, a gap and a rebirth every
     // minute. Said in last_error and the log, counted in ConnectionInfo.
@@ -2406,6 +2484,8 @@ AppConnectionInfo AppConnections::infoOf(const Connection& c) const {
     info.sinceMs = c.sinceMs;
     info.messagesIn = c.messagesIn;
     info.messagesOut = c.messagesOut;
+    info.bytesIn = c.bytesIn;
+    info.bytesOut = c.bytesOut;
     info.stored = c.stored;
     info.storedBytes = c.storedBytes;
     info.storedDropped = c.storedDropped;
@@ -2689,7 +2769,6 @@ void AppConnections::publish(const AppPublish& message, std::function<void(const
         const MqttResult queued = c.client.publishSeries(
             message.topic.c_str(), (const uint8_t*)message.payload.data(), message.payload.size(), message.qos,
             message.retain, message.properties, &Connection::completed, p);
-        c.messagesOut++;
         if (queued != MqttResult::Queued && queued != MqttResult::Ok) {
             Connection::completed(p, queued, 0);
             return;
@@ -2818,7 +2897,6 @@ void AppConnections::forward(Connection& c) {
         }
         c.inClient.insert(k.id);
         c.sent.push_back(std::move(sent));
-        c.messagesOut++;
     }
 }
 
@@ -3200,6 +3278,13 @@ AppSparkplugEdgeNodeInfo edgeInfoOf(const AppSparkplugEdgeNodeSpec& spec, const 
     info.historyDropping = e->dropping;
     info.replayLost = node.replayLost();
     info.tooLargeForServer = node.tooLargeForServer();
+    info.replayHeld = node.replayHeld();
+    info.replaySize = node.replayDepth();
+    info.replayWritten = e->replayWritten;
+    info.valuesSent = e->valuesSent;
+    info.valuesKept = e->valuesKept;
+    info.setValuesWait = AppLatency::of(e->callWait);
+    info.setValuesRun = AppLatency::of(e->callRun);
     for (const std::string& d : spec.devices) {
         if (node.deviceIsOnline(d.c_str())) info.devicesOnline.push_back(d);
     }
@@ -3587,7 +3672,9 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
                                std::vector<std::string>& refused, std::string& error) {
     sent = kept = 0;
     bool found = false;
+    const Clock::time_point asked = Clock::now();
     call([&] {
+        const Clock::time_point began = Clock::now();
         auto spec = _edgeNodes.find(id);
         if (spec == _edgeNodes.end()) {
             error = "no edge node \"" + id + "\"";
@@ -3602,6 +3689,18 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
             return;
         }
         MqttSparkplugNode& node = *e->library;
+        struct Timed {
+            EdgeNode& e;
+            Clock::time_point asked, began;
+            uint32_t &sent, &kept;
+            ~Timed() {
+                const Clock::time_point done = Clock::now();
+                e.timed((uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(began - asked).count(),
+                        (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(done - began).count());
+                e.valuesSent += sent;
+                e.valuesKept += kept;
+            }
+        } timed{*e, asked, began, sent, kept};
         // Born: sent now, live, even while what it kept is still going out as
         // history - that is filed at its own times, and never overwrites the
         // live picture, so the newest value must go as live data or the host

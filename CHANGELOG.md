@@ -40,8 +40,27 @@ minor version may change the API or the configuration, and says how here.
   a person chose, or from another system) is kept too: at least `authentication: min-key-length` (16,
   `--min-key-length`) characters, found by its whole text, kept as a PBKDF2 hash with the store's own salt. The login
   store gains two columns in place (its shape 4); every key there stays as it was, active.
+- **What an edge node the server runs did, in its `SparkplugEdgeNodeInfo`**: its last 1,024 `SetValues` timed
+  (`set_values_wait`, waiting for the connections thread; `set_values_run`, run there - p50, p99, max); values sent
+  live and kept as history (`values_sent`, `values_kept`); its replay window's size, what it holds, and what it wrote
+  to `outbox.db` (`replay_size`, `replay_held`, `replay_written`). And a connection's bytes both ways
+  (`ConnectionInfo.bytes_in`, `bytes_out`).
 
 ### Fixed
+
+- **An edge node the server runs lost its host's commands while the application's stream was closed** (a restart, a
+  broken stream): its NCMD and DCMD were the application's subscriptions, and an MQTT subscription is one per filter,
+  so the stream closing unsubscribed the node - born, and deaf to Live Demand and rebirth requests until it was born
+  again. The node holds them for its whole session now, as Sparkplug asks, and a host its own STATE and groups; a
+  named group keeps what comes while it has no member, for its next one.
+- **An edge node's replay window let values go every second on a healthy link**: it was sized from the node's own
+  metrics (twice them, at least 4,096), and a node declaring 4 whose devices add 50,000 sends 10,000 values a second
+  between proofs. It grows now as values flow, up to `replay_window` or the server's `sparkplug: replay-window-max`
+  (`--replay-window-max`; a 64th of memory, 40 bytes a value), and asks for proof as soon as it is half full, so what
+  it holds is bounded by the round trip and only a slow or dead link makes it grow. Measured at 10,000 values a
+  second: nothing lost from it, nothing written to disk, `SetValues` p99 under 12 ms.
+- **A connection's `messages_out` stayed 0 while an edge node sent 10,000 values a second on it**: it counted only
+  the API's publishes and store and forward's. It counts everything published on the connection now.
 
 - **A CONNECT an application's authority refused, or had no answer for in time, was in no log**: the events left
   every login-gate refusal to the gate to log, and only the login database's does. They are kept now, and say what
