@@ -146,8 +146,8 @@ const std::vector<ArgSpec>& adminSpecs() {
         {"never-expires", 0, false, "key set: never stops working"},
         {"state", 0, true, "key create / set: active, suspended (its devices stay connected, nothing they publish is "
                            "taken) or revoked (signed out and refused)"},
-        {"key", 0, true, "key create: the key itself, typed by a person (at least authentication: min-key-length), "
-                         "instead of one modbee makes"},
+        {"key", 0, true, "key create: the key itself - one backed up and pasted back (<name>.<secret>, its devices "
+                         "carry on), or another text of at least authentication: min-key-length - instead of a new one"},
         {"device", 0, true, "key create: the one device name it may create"},
         {"site", 0, true, "key create: the site its devices belong to; it registers again only those"},
         {"data", 0, true, "key create / set, user add / set: a value handed to the device, name=value; "
@@ -353,11 +353,12 @@ int cmdKey(int argc, char** argv) {
     const std::string name = args.positional().empty() ? "" : args.positional()[0];
     json::Object request;
     if (action == "create") {
-        if (name.empty()) {
+        if (name.empty() && !args.has("key")) {
             std::fprintf(stderr, "usage: modbee-mqtt key create <name> [--approval manual] [--publish F] ...\n");
             return 2;
         }
-        request.add("command", "key.create").add("name", name).add("approval", args.get("approval", "auto"));
+        request.add("command", "key.create").add("approval", args.get("approval", "auto"));
+        if (!name.empty()) request.add("name", name);
         rules(args, request);
         long long n = 0;
         if (args.has("devices")) {

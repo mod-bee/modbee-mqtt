@@ -1137,6 +1137,19 @@ std::string AuthGate::answerAdmin(const std::string& requestText) {
     if (command == "key.create") {
         AuthKey k;
         k.name = request.str("name");
+        // A key backed up and pasted back ("key": "<name>.<secret>"): kept as it was made - its name, its
+        // secret - so the devices that have it sign up and log in as before. Its name is the key's own.
+        const std::string pasted = request.str("key");
+        const size_t pastedDot = pasted.find('.');
+        const bool madeForm = request.has("key") && pastedDot != std::string::npos &&
+                              keyNameOk(pasted.substr(0, pastedDot));
+        if (madeForm) {
+            const std::string own = pasted.substr(0, pastedDot);
+            if (!k.name.empty() && k.name != own) {
+                return failure(request, "the key pasted is " + own + ".<secret>: its name is " + own + ", not " + k.name);
+            }
+            k.name = own;
+        }
         if (!keyNameOk(k.name)) return failure(request, "a key name is 1-64 letters, digits, - or _");
         const std::string approval = request.str("approval", "auto");
         if (approval != "auto" && approval != "manual") return failure(request, "approval is auto or manual");
@@ -1160,10 +1173,23 @@ std::string AuthGate::answerAdmin(const std::string& requestText) {
         if (request.has("state") && !keyStateOf(request.str("state"), k.state)) {
             return failure(request, "state is active, suspended or revoked");
         }
-        // A key a person typed ("key"), or one modbee makes: "<name>.<secret>", shown once.
-        const std::string typed = request.str("key");
+        // A key pasted back as it was made; one in another form - typed, or from elsewhere - found by its
+        // whole text; or one modbee makes: "<name>.<secret>", shown once.
+        const std::string typed = pasted;
         std::string secret;
-        if (request.has("key")) {
+        bool adopted = false;
+        if (madeForm) {
+            const std::string pastedSecret = pasted.substr(pastedDot + 1);
+            if (pastedSecret.size() < _config.minTypedKeyLength || pastedSecret.size() > 1024) {
+                return failure(request, "the pasted key's secret is " + std::to_string(_config.minTypedKeyLength) +
+                                            " to 1024 characters (authentication: min-key-length)");
+            }
+            for (unsigned char ch : pastedSecret) {
+                if (ch < 0x21 || ch == 0x7F) return failure(request, "a key has no spaces or control characters");
+            }
+            k.hash = auth::hashGenerated(pastedSecret);
+            adopted = true;
+        } else if (request.has("key")) {
             if (typed.size() < _config.minTypedKeyLength || typed.size() > 1024) {
                 return failure(request, "a typed key is " + std::to_string(_config.minTypedKeyLength) +
                                             " to 1024 characters (authentication: min-key-length)");
@@ -1184,7 +1210,8 @@ std::string AuthGate::answerAdmin(const std::string& requestText) {
         if (r != AuthResult::Ok) return failure(request, "the login store could not be written");
         json::Object o;
         o.add("name", k.name);
-        if (secret.empty()) o.add("typed", true);
+        if (adopted) o.add("pasted", true);
+        else if (secret.empty()) o.add("typed", true);
         else o.add("key", k.name + "." + secret);
         return reply(request, true, o);
     }

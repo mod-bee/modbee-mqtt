@@ -234,15 +234,28 @@ A key's state covers every login it let in, and its own sign-ups:
 needs flashing. The same in the Application API: `PutKey` with `state`
 (`KEY_SUSPENDED`, `KEY_REVOKED`, `KEY_ACTIVE`; left out, it stays as it is).
 
-### A key a person types
+### A key backed up, pasted back
 
-`key create site-seven --key 'OurPlantSeven#2026'` keeps the key a person chose
-rather than making one: at least `authentication: min-key-length` (16) characters,
-no spaces. It is found by its whole text - it needs no `<name>.` - so it is what
-the device's installer types, and `site-seven` is only what the key is shown as.
-It is kept as a PBKDF2 hash (4,096 rounds, the store's own salt), as a password a
-person chose is; two keys cannot have the same text. A key's text is set when it is
-made: to change it, make a new one.
+The server keeps a key's hash, never the key: keep the `<name>.<secret>` it gave
+you when it was made. Pasted back - on a new server, or after the key was removed -
+it is the same key again, and every device that has it carries on: it signs up as
+before, and the logins it let in log in as they always did.
+
+```bash
+docker compose exec modbee modbee-mqtt key create --key 'site-north.Xr7...' --site north \
+  --publish 'spBv1.0/north-plant/+/${username}'
+```
+
+Its name is the key's own (`site-north`); another name is refused. Its rules, site,
+devices and data are given again, as when it was made.
+
+A key in another form - one a person chose, or one from another system - is kept
+the same way: at least `authentication: min-key-length` (16) characters, no
+spaces, found by its whole text, so it needs no `<name>.`, and the name given is
+only what it is shown as (`key.list`: `"typed": true`). It is kept as a PBKDF2 hash
+(4,096 rounds, the store's own salt), as a password a person chose is; two keys
+cannot have the same text. A key's text is set when it is made: to change it, make
+a new one.
 
 ### A device that cannot register itself
 

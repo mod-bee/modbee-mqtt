@@ -734,35 +734,38 @@ public:
     }
 
     void putKey(const v1::SiteKey& key, v1::PutKeyReply* reply, Done done) {
-        if (key.name().empty()) return done(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "the key needs a name"));
+        // A pasted "<name>.<secret>" is named by itself.
+        const std::string named = !key.name().empty() || key.key_text().find('.') == std::string::npos
+                                      ? key.name() : key.key_text().substr(0, key.key_text().find('.'));
+        if (named.empty()) return done(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "the key needs a name"));
         json::Value answer;
         grpc::Status status;
         if (!ask("{\"command\":\"key.list\"}", answer, status)) return done(status);
         bool known = false;
-        for (const json::Value& k : answer["keys"].items) known = known || k.str("name") == key.name();
+        for (const json::Value& k : answer["keys"].items) known = known || k.str("name") == named;
         json::Object q;
         if (known) {
             // A key flashed into devices never changes; what it allows does, in place: its devices at once (when
             // given), approval, expiry and what it hands its devices. Its rules, site and device are set when made.
-            q.add("command", "key.set").add("name", key.name()).raw("data", dataJson(key.data()));
+            q.add("command", "key.set").add("name", named).raw("data", dataJson(key.data()));
             q.add("approval", key.manual_approval() ? "manual" : "auto");
             q.add("expires", (long long)(key.expires_ms() / 1000));
             if (key.has_devices()) q.add("devices", (long long)(key.devices() < -1 ? -1 : key.devices()));
             if (key.has_state()) q.add("state", keyStateName(key.state()));
-            if (!key.typed_key().empty()) {
+            if (!key.key_text().empty()) {
                 return done(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
                                          "a key's text is set when it is made: delete it and make it again"));
             }
         } else {
             std::vector<std::string> publish(key.publish().begin(), key.publish().end());
             std::vector<std::string> subscribe(key.subscribe().begin(), key.subscribe().end());
-            q.add("command", "key.create").add("name", key.name()).add("site", key.site());
+            q.add("command", "key.create").add("name", named).add("site", key.site());
             q.add("approval", key.manual_approval() ? "manual" : "auto");
             if (key.has_devices() && key.devices() >= 0) q.add("devices", (long long)key.devices());
             if (key.expires_ms() != 0) q.add("expires", (long long)(key.expires_ms() / 1000));
             if (!key.device().empty()) q.add("device", key.device());
             if (key.has_state()) q.add("state", keyStateName(key.state()));
-            if (!key.typed_key().empty()) q.add("key", key.typed_key());
+            if (!key.key_text().empty()) q.add("key", key.key_text());
             q.raw("publish", json::array(publish)).raw("subscribe", json::array(subscribe));
             q.raw("data", dataJson(key.data()));
         }
@@ -771,7 +774,7 @@ public:
         v1::ListKeysReply keys;
         listKeys(&keys, [&](const grpc::Status&) {});
         for (const v1::SiteKey& k : keys.keys()) {
-            if (k.name() == key.name()) *reply->mutable_key() = k;
+            if (k.name() == named) *reply->mutable_key() = k;
         }
         done(grpc::Status::OK);
     }

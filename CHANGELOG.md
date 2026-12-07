@@ -34,10 +34,12 @@ minor version may change the API or the configuration, and says how here.
   every login the key let in and its own sign-ups. Suspended: the devices stay connected and nothing they publish is
   taken (refused, counted, logged) - a suspected breach stops the data, not the devices. Revoked: signed out at once
   and refused (0x8A). Active: back on their next try. No device signs up with a suspended or revoked key.
-- **A site key a person types** (`key create --key`, `key.create "key"`, `PutKey` `typed_key`): at least
-  `authentication: min-key-length` (16, `--min-key-length`) characters, found by its whole text - no `<name>.`
-  needed - and kept as a PBKDF2 hash with the store's own salt, as a chosen password is. The login store gains two
-  columns in place (its shape 4); every key there stays active.
+- **A site key backed up and pasted back** (`key create --key`, `key.create "key"`, `PutKey` `key_text`): its
+  `<name>.<secret>` makes it the same key again - on a new server, or after it was removed - so every device that
+  has it carries on: it signs up as before, and the logins it let in log in as they did. A key in another form (one
+  a person chose, or from another system) is kept too: at least `authentication: min-key-length` (16,
+  `--min-key-length`) characters, found by its whole text, kept as a PBKDF2 hash with the store's own salt. The login
+  store gains two columns in place (its shape 4); every key there stays as it was, active.
 
 ### Fixed
 
