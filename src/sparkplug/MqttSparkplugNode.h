@@ -875,6 +875,14 @@ public:
     // Values the window could not keep: it was full, too old to send, a span,
     // or for a device that did not birth again.
     uint32_t replayLost() const { return _replayLost; }
+    // How long the oldest value held has waited for its proof, ms (0: none
+    // held). A link that keeps up proves within a second or two; one that
+    // falls behind - slower than what is sent, or dead and not noticed yet -
+    // lets it grow, so a caller can stop handing it more.
+    mq_time_t replayOldestMs() const;
+    // How long since a proof last came back (or since this session began):
+    // a link that is slow still proves; one that is dead does not.
+    mq_time_t replaySilentMs() const { return mq_elapsed(_replayProvedAt, mq_millis()); }
     // How often to prove delivery while values are held; 0 (the default)
     // means half the keepalive.
     void replayProbe(mq_time_t milliseconds) { _replayProbeEvery = milliseconds; }
@@ -1222,6 +1230,7 @@ private:
         uint8_t isNull = 0;
         uint8_t spare = 0;
         int32_t quality = MQ_SP_QUALITY_GOOD;
+        uint32_t heldAt = 0;        // mq_millis() when it was held (sent), for replayOldestMs()
     };
     void replayRecord(const MqttSparkplugPayload& payload, int16_t device);
     void replayKeep(size_t point, const MqttSparkplugValue& value,
@@ -1485,6 +1494,7 @@ private:
     size_t _replayDepth = 0;
     size_t _replayGrowTo = 0;       // replayGrowTo()
     bool _replayProbeSoon = false;  // half full: a proof at the next poll
+    mq_time_t _replayProvedAt = 0;  // a proof last came back (replaySilentMs())
     size_t _replayFirst = 0;
     size_t _replayCount = 0;
     uint32_t _replayMaxAge = 0;

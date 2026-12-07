@@ -307,6 +307,13 @@ public:
     uint32_t supersededCount() const { return _superseded; }
     uint32_t refusedCount() const { return _refused; }
     uint32_t concludedCount() const { return _concluded; }
+    // Bytes the queue can still take (topics, payloads, properties). The
+    // largest value when it has no byte area of its own.
+#if MQTT_LEAN
+    size_t bytesAvailable() const { return _area ? _area->available() : (size_t)-1; }
+#else
+    size_t bytesAvailable() const { return (size_t)-1; }   // a host's queue holds each on its own
+#endif
 
 private:
     // The slots, taken once for the capacity asked for; the loops below walk

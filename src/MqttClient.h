@@ -519,6 +519,15 @@ public:
     // encryption and after decryption): running totals.
     uint64_t bytesSent() const { return _link.bytesSent(); }
     uint64_t bytesReceived() const { return _link.bytesReceived(); }
+    // Bytes written into the transmit buffer the transport has not taken yet.
+    size_t transmitPending() const { return _link.transmitPending(); }
+    // Room in the queue now: operations, and bytes - what a publish needs to be
+    // taken rather than refused QueueFull.
+    size_t queueRoom() const {
+        const size_t used = _operations.pending();
+        return _operations.capacity() > used ? _operations.capacity() - used : 0;
+    }
+    size_t queueRoomBytes() const { return _operations.bytesAvailable(); }
     MqttState state() const { return _status.state; }
 
     // True only when work will actually go: connected, acknowledged, and with

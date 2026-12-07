@@ -149,6 +149,8 @@ struct AppConnectionInfo {
     int64_t sinceMs = 0;
     uint64_t messagesIn = 0, messagesOut = 0;   // out: published, by anything on it
     uint64_t bytesIn = 0, bytesOut = 0;         // every MQTT packet whole
+    uint64_t outboundWaiting = 0;               // messages queued in its client, not written yet
+    uint64_t outboundUnwrittenBytes = 0;        // bytes its socket has not taken yet
     uint64_t stored = 0, storedBytes = 0;   // held for the other broker now
     int64_t oldestStoredMs = 0;             // when the oldest of them was taken; 0: none
     uint64_t storedDropped = 0;             // given up to make room (store_and_forward.when_full)
@@ -315,6 +317,7 @@ struct AppSparkplugEdgeNodeInfo {
     uint64_t replayHeld = 0, replaySize = 0, replayWritten = 0;
     uint64_t valuesSent = 0, valuesKept = 0;
     uint64_t commandsUnclaimed = 0;        // NCMD and DCMD no group on its connection took: dropped
+    uint64_t busyRefused = 0;              // SetValues refused while its link was behind
     AppLatency setValuesWait, setValuesRun;
 };
 
@@ -432,9 +435,15 @@ public:
     // Born: set, and the changes published (NDATA or DDATA, deadbands applied).
     // Not born: kept, and sent as history once it is. `unknown`: names it never declared.
     // `refused`: "name: why" for a value its metric cannot take.
+    // `busy` (when given): none taken - the server is over its memory guard,
+    // or the node's link is behind (what it sent waits for its proof past half
+    // of write-after-ms); the caller sends them again later, and nothing piles
+    // up in memory or goes to the disk meanwhile. False with `busy` set.
     bool setValues(const std::string& id, const std::string& device, std::vector<AppSparkplugSet>& values,
                    uint32_t& sent, uint32_t& kept, std::vector<std::string>& unknown,
-                   std::vector<std::string>& refused, std::string& error);
+                   std::vector<std::string>& refused, std::string& error, bool* busy = nullptr);
+    // The server's memory guard, asked before values are taken (setValues).
+    void overloadedBy(std::function<bool()> overloaded) { _overloaded = std::move(overloaded); }
     bool deviceState(const std::string& id, const std::string& device, bool online, std::string& error);
     bool rebirthEdgeNode(const std::string& id, std::string& error);
     // What an edge node keeps and how fast it sends it, while it runs: no
@@ -480,6 +489,7 @@ private:
     bool _syncFull = false;
     long long _journalAfterMs = 5000;
     size_t _replayWindowMax = (size_t)1 << 20;
+    std::function<bool()> _overloaded;
     std::function<bool(ThisServer&)> _thisServer;
     AppKafkaLinks* _links = nullptr;
     ConnectionOutbox _outbox;                 // the manager's thread only

@@ -515,6 +515,8 @@ void infoTo(const AppConnectionInfo& info, v1::ConnectionInfo& wire) {
     wire.set_messages_out(info.messagesOut);
     wire.set_bytes_in(info.bytesIn);
     wire.set_bytes_out(info.bytesOut);
+    wire.set_outbound_waiting(info.outboundWaiting);
+    wire.set_outbound_unwritten_bytes(info.outboundUnwrittenBytes);
 }
 
 
@@ -2827,6 +2829,7 @@ void edgeInfoTo(const AppSparkplugEdgeNodeInfo& info, v1::SparkplugEdgeNodeInfo&
     wire.set_values_sent(info.valuesSent);
     wire.set_values_kept(info.valuesKept);
     wire.set_commands_unclaimed(info.commandsUnclaimed);
+    wire.set_busy_refused(info.busyRefused);
     const auto latency = [](const AppLatency& l, v1::Latency& out) {
         out.set_samples(l.samples);
         out.set_p50_us(l.p50);
@@ -3051,9 +3054,11 @@ public:
         uint32_t sent = 0, kept = 0;
         std::vector<std::string> unknown;
         std::string error;
+        bool busy = false;
         if (!_connections->setValues(request->edge_node(), request->device(), sets, sent, kept, unknown, refused,
-                                     error)) {
-            reactor->Finish(grpc::Status(grpc::StatusCode::NOT_FOUND, error));
+                                     error, &busy)) {
+            // Busy: none taken - send the same again later (RESOURCE_EXHAUSTED).
+            reactor->Finish(grpc::Status(busy ? grpc::StatusCode::RESOURCE_EXHAUSTED : grpc::StatusCode::NOT_FOUND, error));
             return reactor;
         }
         reply->set_sent(sent);

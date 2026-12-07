@@ -631,6 +631,9 @@ message SparkplugEdgeNodeInfo {
   // for later (a write applied late is worse than none). Its node holds their subscriptions for its whole session
   // and answers a rebirth request itself, attached or not; a named group keeps what comes for its next member.
   uint64 commands_unclaimed = 21;
+  // SetValues refused (RESOURCE_EXHAUSTED, none taken) while its link was behind: what it had sent waited for its
+  // proof past half of write-after-ms. The same is refused while the server is over its memory guard. Send again later.
+  uint64 busy_refused = 22;
 }
 // Microseconds, over a recent window of samples.
 message Latency {
@@ -1264,6 +1267,10 @@ message ConnectionInfo {
   // Bytes it sent and received, every MQTT packet whole (TLS: before encryption, after decryption).
   uint64 bytes_in = 21;
   uint64 bytes_out = 22;
+  // WHAT WAITS TO GO NOW - the link's back-pressure: messages queued in its client, not written yet; and bytes the
+  // socket has not taken yet.
+  uint64 outbound_waiting = 23;
+  uint64 outbound_unwritten_bytes = 24;
 }
 
 enum ConnectionState {

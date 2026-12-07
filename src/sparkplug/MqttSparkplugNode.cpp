@@ -2069,6 +2069,7 @@ bool MqttSparkplugNode::message(const MqttMessage& message) {
 void MqttSparkplugNode::sessionEstablished(bool sessionPresent) {
     (void)sessionPresent;   // Always false: Clean Start is mandatory.
     if (!_active) return;   // a shared client's session; this node stood down
+    _replayProvedAt = mq_millis();   // a new session: silent from now, not since the last
     if (_shared && !_willArmed && _lastPayloadError == MqttSparkplugError::None) {
         // Opened by a CONNECT sent before this node was there, so without its
         // NDEATH. A session the host could not see die is not one to birth
@@ -3028,6 +3029,14 @@ void MqttSparkplugNode::replayTell(MqttSparkplugReplayEvent event,
     _replayJournal(_replayJournalContext, change);
 }
 
+mq_time_t MqttSparkplugNode::replayOldestMs() const {
+    if (_replay == nullptr || _replayCount == 0) return 0;
+    // Owed to a replay (an unclean end): not waiting on this session's link.
+    if (_replayOwed && _replayOwedCount >= _replayCount) return 0;
+    const size_t oldest = _replayOwed ? (_replayFirst + _replayOwedCount) % _replayDepth : _replayFirst;
+    return (mq_time_t)((uint32_t)mq_millis() - _replay[oldest].heldAt);
+}
+
 bool MqttSparkplugNode::replayGrow() {
     if (_replay == nullptr || _replayGrowTo <= _replayDepth) return false;
     size_t next = _replayDepth * 2;
@@ -3078,6 +3087,7 @@ bool MqttSparkplugNode::replayRestore(uint64_t serial, size_t point,
     entry.epoch = _replayEpoch;
     entry.quality = quality;
     entry.serial = serial;
+    entry.heldAt = (uint32_t)mq_millis();
     if (serial >= _replaySerial) _replaySerial = serial + 1;
     _replayCount++;
     // As a session that ended uncleanly leaves it: owed to the next birth.
@@ -3126,6 +3136,7 @@ void MqttSparkplugNode::replayKeep(size_t point, const MqttSparkplugValue& value
     entry.epoch = _replayEpoch;
     entry.quality = quality;
     entry.serial = _replaySerial++;
+    entry.heldAt = (uint32_t)mq_millis();
     _replayCount++;
     if (_replayCount * 2 >= _replayDepth) _replayProbeSoon = true;
     replayTell(MqttSparkplugReplayEvent::Held, &entry);
@@ -3166,6 +3177,7 @@ void MqttSparkplugNode::replayProbed(void* context, MqttResult result,
                           result == MqttResult::TopicNameInvalid ||
                           result == MqttResult::NotSupportedByPeer;
     if (!answered) return;
+    node->_replayProvedAt = mq_millis();
     // Everything recorded before the probe went - those entries carry an
     // older probe number than the one now current. Held entries still owed to
     // a replay are never let go here: they have not been sent again yet.
@@ -3314,6 +3326,7 @@ bool MqttSparkplugNode::replayFlush() {
             _replayCount--;
             _replayOwedCount--;
             entry.epoch = _replayEpoch;
+            entry.heldAt = (uint32_t)mq_millis();
             _replay[(_replayFirst + _replayCount) % _replayDepth] = entry;
             _replayCount++;
         }

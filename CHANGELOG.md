@@ -11,7 +11,23 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A gateway's server grew until the kernel killed it while screens watched it**: every NCMD or DCMD for an edge node
+  the server runs carried a table of all the node's metric names made for it alone - 4 MB for a gateway of 50,000 -
+  and a command read slowly kept its own, so the commands of a hundred screens grew the server by megabytes a
+  second, past its memory share, until it was killed. One table per node now, shared by every command and made again
+  only when its declarations change: the same load measured 918 MB before, 146 MB flat after.
+- **A slow link no longer writes every value to the disk**: an edge node's held values are written only once its link
+  has proven nothing for twice `write-after-ms` (dead, not noticed yet) or it is not born - a link that still proves,
+  however late, keeps them in memory.
+
 ### Added
+
+- **`SetValues` pushes back** (`RESOURCE_EXHAUSTED`, nothing taken - send the same again later) while the server is
+  over its memory guard, or the node's link is behind: what it sent waits for its proof past half of
+  `write-after-ms`, or its client's queue has no room. Counted (`SparkplugEdgeNodeInfo.busy_refused`). And a
+  connection's back-pressure: `ConnectionInfo.outbound_waiting`, `outbound_unwritten_bytes`.
 
 - **An application's authority takes questions at its own pace** (`AuthorityOpen.max_in_flight`): past it they wait
   in the server, those through a named listener first - a gateway's link is never kept waiting behind a herd of

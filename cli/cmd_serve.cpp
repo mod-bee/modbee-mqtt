@@ -988,6 +988,7 @@ int cmdServe(int argc, char** argv) {
         if (!read) why = "api: a tls file could not be read";
         connections.reset(new AppConnections(*hub, file.api.stateDirectory, file.sessions.syncFull));
         connections->journalAfterMs(file.sessions.writeAfterMs);
+        connections->overloadedBy([&server] { return server.overloaded(); });
         // sizeFromMachine: a 64th of the memory, 40 bytes a value - 1 GB holds
         // about 420,000, 42 s at 10,000 values a second unproven.
         connections->replayWindowMax((size_t)std::min<unsigned long long>((unsigned long long)file.sparkplug.replayWindowMax, 1ULL << 32));

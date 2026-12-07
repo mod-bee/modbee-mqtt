@@ -506,8 +506,13 @@ struct AppConnections::EdgeNode {
     // as history (in outbox.db); and live values the replay window wrote to
     // outbox.db for waiting write-after-ms unproven.
     uint64_t valuesSent = 0, valuesKept = 0, replayWritten = 0;
+    // Its metrics' names by alias, for the commands that come to it - made
+    // once, shared by every one, made again when its declarations change.
+    std::shared_ptr<const AppSparkplugNames> commandNames;
     // NCMD and DCMD for it that no group on its connection took: dropped.
     uint64_t commandsUnclaimed = 0;
+    // SetValues refused while its link was behind (setValues `busy`).
+    uint64_t busyRefused = 0;
     // Its last kCalls SetValues, microseconds: waiting for the manager's
     // thread, and run there (published, or kept).
     static const size_t kCalls = 1024;
@@ -1048,19 +1053,30 @@ struct AppConnections::Connection {
         const bool command = self.edge && (m->topic.find("/NCMD/") != std::string::npos ||
                                            m->topic.find("/DCMD/") != std::string::npos);
         if (command) {
-            // A command to this node names its metrics by the aliases its births gave them.
-            const MqttSparkplugNode& node = *self.edge->library;
-            std::shared_ptr<AppSparkplugNames> names(new AppSparkplugNames());
-            for (size_t i = 0; i < node.pointCount(); i++) {
-                const MqttSparkplugPoint* point = node.pointAt(i);
-                if (point == nullptr) continue;
-                AppSparkplugName n;
-                n.alias = point->alias;
-                n.name = point->name;
-                n.datatype = (uint32_t)point->type;
-                names->push_back(n);
+            // A command to this node names its metrics by the aliases its
+            // births gave them: ONE TABLE, shared by every command until the
+            // node's declarations change (EdgeNode::commandNames). A table
+            // made for each - every one of a gateway's 50,000 names, 4 MB -
+            // was 150 MB a second at the commands of a hundred screens, and
+            // kept, one each, while the application read them slowly: its
+            // server killed by the kernel at five times its memory.
+            EdgeNode& e = *self.edge;
+            if (!e.commandNames) {
+                const MqttSparkplugNode& node = *e.library;
+                std::shared_ptr<AppSparkplugNames> names(new AppSparkplugNames());
+                names->reserve(node.pointCount());
+                for (size_t i = 0; i < node.pointCount(); i++) {
+                    const MqttSparkplugPoint* point = node.pointAt(i);
+                    if (point == nullptr) continue;
+                    AppSparkplugName n;
+                    n.alias = point->alias;
+                    n.name = point->name;
+                    n.datatype = (uint32_t)point->type;
+                    names->push_back(n);
+                }
+                e.commandNames = names;
             }
-            m->sparkplugNames = names;
+            m->sparkplugNames = e.commandNames;
         }
         if (self.host) {
             Host& h = *self.host;
@@ -1684,8 +1700,16 @@ void AppConnections::writeJournal(EdgeNode& e, bool now) {
         }
     }
     e.journal.clear();
+    // A LINK THAT STILL PROVES - slow, not dead - keeps what waits in memory:
+    // it will be proven, and a gateway behind a slow WAN wrote every value it
+    // sent, its proofs late behind what was queued. Proving: one came back
+    // within twice write-after-ms. Only a link silent longer (dead and not
+    // noticed yet), or a node not born, has what waits written - the bytes a
+    // dead link's socket still takes say nothing, its buffers take them.
+    const bool proving = e.library->isBorn() &&
+                         e.library->replaySilentMs() < (mq_time_t)std::max<long long>(1, 2 * _journalAfterMs);
     for (auto it = e.unwritten.begin(); it != e.unwritten.end();) {
-        if (!now && at - it->second.second < std::chrono::milliseconds(_journalAfterMs)) {
+        if (!now && (proving || at - it->second.second < std::chrono::milliseconds(_journalAfterMs))) {
             ++it;
             continue;
         }
@@ -2564,6 +2588,8 @@ AppConnectionInfo AppConnections::infoOf(const Connection& c) const {
     info.messagesOut = c.messagesOut;
     info.bytesIn = c.bytesIn;
     info.bytesOut = c.bytesOut;
+    info.outboundWaiting = c.client.operations().pending();
+    info.outboundUnwrittenBytes = c.client.transmitPending();
     info.stored = c.stored;
     info.storedBytes = c.storedBytes;
     info.storedDropped = c.storedDropped;
@@ -3362,6 +3388,7 @@ AppSparkplugEdgeNodeInfo edgeInfoOf(const AppSparkplugEdgeNodeSpec& spec, const 
     info.valuesSent = e->valuesSent;
     info.valuesKept = e->valuesKept;
     info.commandsUnclaimed = e->commandsUnclaimed;
+    info.busyRefused = e->busyRefused;
     info.setValuesWait = AppLatency::of(e->callWait);
     info.setValuesRun = AppLatency::of(e->callRun);
     for (const std::string& d : spec.devices) {
@@ -3500,6 +3527,7 @@ void dropIndices(AppConnections::EdgeNode& e, int device) {
 // when its turn comes.
 void AppConnections::redeclare(Connection& c, const AppSparkplugEdgeNodeSpec& next) {
     EdgeNode& e = *c.edge;
+    e.commandNames.reset();             // its names change: the next command's table is new
     MqttSparkplugNode& node = *e.library;
     const AppSparkplugEdgeNodeSpec was = e.spec;
     const bool rebirth = !sameDeclarations(was, next, "") || !sameTemplates(was, next);
@@ -3748,8 +3776,15 @@ bool AppConnections::removeEdgeNode(const std::string& id) {
 
 bool AppConnections::setValues(const std::string& id, const std::string& device, std::vector<AppSparkplugSet>& values,
                                uint32_t& sent, uint32_t& kept, std::vector<std::string>& unknown,
-                               std::vector<std::string>& refused, std::string& error) {
+                               std::vector<std::string>& refused, std::string& error, bool* busy) {
     sent = kept = 0;
+    if (busy) *busy = false;
+    // OVER ITS MEMORY GUARD: nothing more taken until it is under again.
+    if (busy && _overloaded && _overloaded()) {
+        *busy = true;
+        error = "the server is over its memory guard (memory-limit-percent): send again later";
+        return false;
+    }
     bool found = false;
     const Clock::time_point asked = Clock::now();
     call([&] {
@@ -3768,6 +3803,28 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
             return;
         }
         MqttSparkplugNode& node = *e->library;
+        // ITS LINK BEHIND: what it sent waits for its proof past half of
+        // write-after-ms - a WAN slower than what is set, or dead and not
+        // noticed yet. More would pile up in memory, then go to the disk:
+        // the caller is told to send again later instead.
+        if (busy && node.isBorn()) {
+            const mq_time_t waited = node.replayOldestMs();
+            // And its client's queue without room for these (a data message
+            // of 500 values is some 16 kB, as a rough upper bound per value):
+            // what did not fit used to be kept as history - on the disk.
+            const size_t messages = values.size() / 500 + 2;
+            const MqttClient& client = at->second->client;
+            const bool full = client.queueRoom() < messages || client.queueRoomBytes() < values.size() * 32 + 4096;
+            if (full || waited > (mq_time_t)std::max<long long>(1000, _journalAfterMs / 2)) {
+                *busy = true;
+                found = false;
+                e->busyRefused++;
+                error = full ? std::string("its link is behind - its client's queue is full: send again later")
+                             : "its link is behind - what it sent " + std::to_string(waited) +
+                                   " ms ago is not proven delivered yet: send again later";
+                return;
+            }
+        }
         struct Timed {
             EdgeNode& e;
             Clock::time_point asked, began;
