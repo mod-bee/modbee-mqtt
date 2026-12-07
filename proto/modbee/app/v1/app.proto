@@ -44,6 +44,12 @@ message HelloReply {
   string server_version = 2;       // "modbee-mqtt 1.4.0"
   repeated string features = 3;    // "authority", "consume", "connections", "admin.logins", ...
   string server_id = 4;            // this server, stable across restarts (several in high availability)
+  // THIS RUN of it: its process, when it started (UTC ms), and an id new at every start. An application that
+  // restarts finds the server it started still running - same run_id, same server_version - and takes it over
+  // (Attach, Authority.Serve, its Consume groups again) instead of stopping it: no device notices.
+  uint32 pid = 5;
+  int64 started_ms = 6;
+  string run_id = 7;
 }
 
 message AttachUp {
@@ -91,12 +97,22 @@ message AuthorityUp {
 }
 message AuthorityOpen {
   string instance = 1;
+  // The questions this instance takes at once, unanswered (its pool's size). Past it, they wait in the server - a
+  // named listener's (a gateway's link) first, then in the order they came - and one whose time runs out while it
+  // waits is never asked. 0: every question as it comes.
+  uint32 max_in_flight = 2;
 }
 
 message AuthorityDown {
   oneof kind {
     ConnectQuestion connect = 1;
+    // A question asked, whose answer is not waited for any more - its time (authority-timeout-ms) ran out and the
+    // client was told 0x88: the work it would take can be skipped; an answer still sent is ignored.
+    Withdrawn withdrawn = 2;
   }
+}
+message Withdrawn {
+  uint64 id = 1;
 }
 
 message ConnectQuestion {
@@ -143,6 +159,8 @@ enum Refusal {
   REFUSAL_BANNED = 3;              // 0x8A (3.1.1: 5)
   REFUSAL_QUOTA = 4;               // 0x97 (3.1.1: 3)
   REFUSAL_UNAVAILABLE = 5;         // 0x88 (3.1.1: 3)
+  REFUSAL_BUSY = 6;                // 0x89 Server Busy (3.1.1: 3): too busy to check now - never kept; an answer kept
+                                   // from before still serves, else the client comes back
 }
 
 // A login's rights. Filters may hold ${username} and ${clientid}; a value
@@ -236,6 +254,14 @@ message ConsumeOpen {
   // Topics it does not take though one of `filters` matches them: "spBv1.0/#" in a "#" group leaves Sparkplug to the
   // group that consumes it. MQTT filters; a group that names them again with other excludes changes them.
   repeated string exclude_filters = 12;
+  // FLOW IN BYTES as well as messages: what this member holds unacknowledged - topics and payloads - at most this
+  // many bytes (0: no byte limit); and a budget shared with the other members that name it (every group of one
+  // process, say), its size from the first that gives budget_bytes (a later one changes it). Births of megabytes
+  // cannot pile up past the memory the application has. A member always has one in flight, so a message larger than
+  // either still goes.
+  uint64 max_in_flight_bytes = 13;
+  string budget = 14;
+  uint64 budget_bytes = 15;
 }
 
 message Subscription {
@@ -490,6 +516,10 @@ service Sparkplug {
   rpc SetValues(SparkplugValuesRequest) returns (SparkplugValuesReply);
   rpc SetDeviceState(SparkplugDeviceStateRequest) returns (Empty);  // DBIRTH (online) or DDEATH
   rpc RebirthEdgeNode(SparkplugEdgeNodeRef) returns (Empty);
+  // What it keeps and how fast it sends it, changed while it runs - no birth, its devices untouched (PutEdgeNode
+  // would replace them): the fields given, the rest as they are. Twenty gateways back at once can be told to send
+  // their history slower, and faster again once the platform has caught up.
+  rpc TuneEdgeNode(SparkplugEdgeNodeTuning) returns (SparkplugEdgeNodeInfo);
   // One device declared - added, or its metrics replaced - while the node runs, in the same session: its DDEATH if it
   // was born, and a DBIRTH with what it is now (new aliases from the node's one counter; values carry over for a
   // metric of the same name and datatype). Born unless SetDeviceState took it offline. A Template definition it uses
@@ -500,6 +530,15 @@ service Sparkplug {
   // primary host, births, bdSeq, devices online, history dropping - at once; history's counts at most once a second;
   // `deleted` when one is. Its spec without metrics or templates (GetEdgeNode has them). Ends when cancelled.
   rpc WatchEdgeNodes(SparkplugWatchEdgeNodesRequest) returns (stream SparkplugEdgeNodeInfo);
+}
+
+message SparkplugEdgeNodeTuning {
+  string id = 1;
+  optional uint32 history_rate = 2;        // values a second as history; 0: as fast as the link takes them
+  optional uint64 history_max = 3;
+  optional uint64 history_max_bytes = 4;
+  optional uint64 history_max_age_ms = 5;
+  optional uint32 replay_window = 6;       // the most its replay window grows to (a smaller one: from its next session)
 }
 
 message SparkplugEdgeNodeSpec {
@@ -1622,4 +1661,15 @@ message StatsReply {
   uint64 memory_budget = 28;
   uint64 container_memory_used = 29;
   uint64 container_memory_limit = 30;
+  // The authority, beside authority_asked/_cached/_stale: logins waiting for an answer now, and of them not yet asked
+  // (every instance at its max_in_flight); with no answer in time (0x88); answered busy (0x89); asked and withdrawn;
+  // timed out before they were asked; and how long an answer took (the last 1,024, microseconds).
+  uint64 authority_pending = 31;
+  uint64 authority_waiting = 32;
+  uint64 authority_timeouts = 33;
+  uint64 authority_busy_answers = 34;
+  uint64 authority_withdrawn = 35;
+  uint64 authority_expired_waiting = 36;
+  uint32 authority_answer_p50_us = 37;
+  uint32 authority_answer_p99_us = 38;
 }

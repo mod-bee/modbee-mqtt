@@ -134,10 +134,17 @@ struct AppHub::Member {
     AppConsumer* consumer = nullptr;
     std::string stableId;                          // what the publisher hash is taken with
     uint32_t maxInFlight = 100;
+    uint64_t maxInFlightBytes = 0;                 // 0: no byte limit
+    uint64_t inFlightBytes = 0;
+    AppHub::Budget* budget = nullptr;              // shared with other members; null: none
     uint64_t nextId = 1;
     std::deque<std::shared_ptr<Entry>> pending;    // assigned to it, not yet sent
     std::map<uint64_t, std::shared_ptr<Entry>> inFlight;   // sent, not acknowledged
 };
+
+namespace {
+uint64_t bytesOf(const AppMessage& m) { return (uint64_t)m.topic.size() + m.payload.size(); }
+}  // namespace
 
 struct AppHub::Group {
     std::string name, connection;
@@ -411,9 +418,21 @@ void AppHub::assign(Group& group, std::shared_ptr<Entry> entry) {
 
 void AppHub::pump(Group&, Member& member) {
     while (member.inFlight.size() < member.maxInFlight && !member.pending.empty()) {
+        // In bytes too: its own limit, and a budget it shares - one in flight
+        // always, so a message larger than either still goes.
+        const uint64_t size = bytesOf(*member.pending.front()->message);
+        if (!member.inFlight.empty()) {
+            if (member.maxInFlightBytes != 0 && member.inFlightBytes + size > member.maxInFlightBytes) break;
+            if (member.budget != nullptr && member.budget->limit != 0 &&
+                member.budget->used + size > member.budget->limit) {
+                break;
+            }
+        }
         std::shared_ptr<Entry> entry = std::move(member.pending.front());
         member.pending.pop_front();
         const uint64_t id = member.nextId++;
+        member.inFlightBytes += size;
+        if (member.budget != nullptr) member.budget->used += size;
         member.inFlight[id] = entry;
         _delivered++;
         if (entry->redelivered) _redelivered++;
@@ -438,6 +457,15 @@ void AppHub::leave(Group& group, Member& member) {
     for (auto& unsent : member.pending) held.push_back(unsent);
     member.inFlight.clear();
     member.pending.clear();
+    Budget* budget = member.budget;
+    if (budget != nullptr) {
+        budget->used -= std::min(budget->used, member.inFlightBytes);
+        budget->members.erase(std::remove(budget->members.begin(), budget->members.end(), &member),
+                              budget->members.end());
+        member.budget = nullptr;
+    }
+    member.inFlightBytes = 0;
+    if (budget != nullptr) pumpBudget(budget, nullptr);
     for (std::shared_ptr<Entry>& entry : held) assign(group, std::move(entry));
 }
 
@@ -512,6 +540,13 @@ AppHub::Member* AppHub::open(const AppConsumeOptions& options, AppConsumer* cons
     member->group = &group;
     member->consumer = consumer;
     member->maxInFlight = options.maxInFlight ? options.maxInFlight : 100;
+    member->maxInFlightBytes = options.maxInFlightBytes;
+    if (!options.budget.empty()) {
+        Budget& b = _budgets[options.budget];
+        if (options.budgetBytes != 0) b.limit = options.budgetBytes;
+        b.members.push_back(member);
+        member->budget = &b;
+    }
     member->stableId = std::to_string((uintptr_t)member) + "#" + std::to_string(_nextPrivate++);
     group.members.push_back(member);
     if (members) *members = (uint32_t)group.members.size();
@@ -531,11 +566,24 @@ void AppHub::ack(Member* member, const std::vector<uint64_t>& ids) {
         auto found = member->inFlight.find(id);
         if (found == member->inFlight.end()) continue;
         if (_store && found->second->stored != 0) _store->dropMessage(found->second->stored);
+        const uint64_t size = bytesOf(*found->second->message);
+        member->inFlightBytes -= std::min(member->inFlightBytes, size);
+        if (member->budget != nullptr) member->budget->used -= std::min(member->budget->used, size);
         member->inFlight.erase(found);
         group.queued--;
         _acknowledged++;
     }
     pump(group, *member);
+    if (member->budget != nullptr) pumpBudget(member->budget, member);
+}
+
+// Room freed in a budget: its other members, which may have been held by it.
+void AppHub::pumpBudget(Budget* budget, Member* except) {
+    const std::vector<Member*> members = budget->members;
+    for (Member* other : members) {
+        if (other == except || other->pending.empty()) continue;
+        pump(*other->group, *other);
+    }
 }
 
 void AppHub::retry(Member* member, const std::vector<uint64_t>& ids, uint32_t afterMs) {
@@ -545,6 +593,9 @@ void AppHub::retry(Member* member, const std::vector<uint64_t>& ids, uint32_t af
         auto found = member->inFlight.find(id);
         if (found == member->inFlight.end()) continue;
         std::shared_ptr<Entry> entry = found->second;
+        const uint64_t size = bytesOf(*entry->message);
+        member->inFlightBytes -= std::min(member->inFlightBytes, size);
+        if (member->budget != nullptr) member->budget->used -= std::min(member->budget->used, size);
         member->inFlight.erase(found);
         entry->redelivered = true;
         if (afterMs == 0) {
@@ -554,6 +605,7 @@ void AppHub::retry(Member* member, const std::vector<uint64_t>& ids, uint32_t af
         }
     }
     pump(group, *member);
+    if (member->budget != nullptr) pumpBudget(member->budget, member);
     _tick.notify_all();
 }
 

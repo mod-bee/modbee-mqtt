@@ -162,6 +162,38 @@ const uint32_t kBackoffMaxMs = 60000;      // the library's reconnectMaximumMs
 const size_t kRoomPerPoll = 16;
 const uint32_t kStableMs = 30000;          // MQ_RECONNECT_STABLE_MS
 const uint32_t kBusyFloorMs = 60000;       // quota exceeded, connection rate exceeded: not sooner
+const uint32_t kServerBusyMs = 5000;       // 0x89 Server Busy: from half of it to all, not at once
+
+// The first server of a Server Reference ("host", "host:port", "[v6]:port",
+// several separated by spaces). False when there is none to use.
+bool referenceOf(const char* reference, AppEndpoint& out) {
+    std::string text = reference ? reference : "";
+    const size_t space = text.find(' ');
+    if (space != std::string::npos) text.resize(space);
+    if (text.empty()) return false;
+    out = AppEndpoint();
+    std::string host = text, port;
+    if (text[0] == '[') {
+        const size_t close = text.find(']');
+        if (close == std::string::npos) return false;
+        host = text.substr(1, close - 1);
+        if (close + 1 < text.size() && text[close + 1] == ':') port = text.substr(close + 2);
+    } else {
+        const size_t colon = text.rfind(':');
+        if (colon != std::string::npos && text.find(':') == colon) {
+            host = text.substr(0, colon);
+            port = text.substr(colon + 1);
+        }
+    }
+    if (host.empty()) return false;
+    out.host = host;
+    if (!port.empty()) {
+        const long n = std::strtol(port.c_str(), nullptr, 10);
+        if (n <= 0 || n > 65535) return false;
+        out.port = (uint16_t)n;
+    }
+    return true;
+}
 const uint32_t kRefusedRetryMs = 300000;   // a refused login, tried again (MqttClientConfig::rejectedCredentialsRetryMs)
 
 // A connection's id names files beside connections.json (its TLS material),
@@ -845,6 +877,12 @@ struct AppConnections::Connection {
     std::vector<std::unique_ptr<Receiver>> receivers;
     std::string ownId;                         // its client id on shard 0, "local-s0-..."
     Clock::time_point copiedAt;
+    // Where the last server sent it (0x9C, 0x9D with a Server Reference), for
+    // the next attempt only; the host the client connects to now.
+    AppEndpoint redirect;
+    bool redirected = false;
+    uint64_t redirects = 0;
+    std::string redirectHost;
 
     AppConnectionState state = AppConnectionState::Connecting;
     uint32_t serverIndex = 0;
@@ -2363,16 +2401,20 @@ void AppConnections::service(Connection& c) {
             c.here = AppEndpoint{where.host, where.port};
             loginOf(where, connection);
         }
-        const AppEndpoint& e = c.endpoint(c.serverIndex);
-        connection.host = e.host.c_str();
+        // Sent elsewhere by the last server (0x9C Use Another Server, 0x9D
+        // Server Moved): there, this once.
+        const AppEndpoint e = c.redirected ? c.redirect : c.endpoint(c.serverIndex);
+        c.redirected = false;
+        c.redirectHost = e.host;
+        connection.host = c.redirectHost.c_str();
         connection.port = c.portOf(e);
         willOf(c, connection);
         c.client.reconfigure(connection);
 #if MQTT_TLS_SOCKETS
-        if (c.usesTls()) static_cast<MqttTlsTransport*>(c.transport.get())->configure(e.host.c_str(), c.portOf(e));
+        if (c.usesTls()) static_cast<MqttTlsTransport*>(c.transport.get())->configure(c.redirectHost.c_str(), c.portOf(e));
         else
 #endif
-            static_cast<MqttTcpTransport*>(c.transport.get())->configure(e.host.c_str(), c.portOf(e));
+            static_cast<MqttTcpTransport*>(c.transport.get())->configure(c.redirectHost.c_str(), c.portOf(e));
         c.attempting = true;
         c.reachedThisAttempt = false;
         c.setState(AppConnectionState::Connecting);
@@ -2433,6 +2475,24 @@ void AppConnections::service(Connection& c) {
                 // Quota exceeded, connection rate exceeded: asking again soon is the problem.
                 if (refused == MQ_REASON_QUOTA_EXCEEDED || refused == 0x9F) {
                     wait = std::max(wait, std::chrono::milliseconds(kBusyFloorMs) + jittered(kBusyFloorMs / 2));
+                }
+                // Server Busy: not at once - a fleet told so together spreads.
+                if (refused == MQ_REASON_SERVER_BUSY && c.spec.protocol != 4) {
+                    wait = std::max(wait, std::chrono::milliseconds(kServerBusyMs / 2) + jittered(kServerBusyMs / 2));
+                }
+                // USE ANOTHER SERVER, SERVER MOVED - with the one to use, in its
+                // CONNACK or DISCONNECT: there next, soon. Not for this server
+                // itself or a Kafka link's own broker, which have no other.
+                const uint8_t moved = refused ? refused : c.client.status().lastReasonCode;
+                AppEndpoint there;
+                if ((moved == 0x9C || moved == 0x9D) && !c.local() && referenceOf(c.client.serverReference(), there)) {
+                    c.redirect = there;
+                    c.redirected = true;
+                    c.redirects++;
+                    wait = jittered(1000);
+                    diagnostics::warning("connections", "connection \"%s\": the server sent it to %s (0x%02X %s)\n",
+                                         c.spec.id.c_str(), c.client.serverReference(), moved,
+                                         moved == 0x9C ? "use another server" : "server moved");
                 }
                 c.backoffMs = std::min<uint32_t>(c.backoffMs * 2, kBackoffMaxMs);
                 c.nextAttempt = now + wait;
@@ -3865,6 +3925,45 @@ bool AppConnections::deviceState(const std::string& id, const std::string& devic
         else e.devicesOff.insert(device);
     });
     return done;
+}
+
+bool AppConnections::tuneEdgeNode(const std::string& id, const EdgeTuning& t, AppSparkplugEdgeNodeInfo* info,
+                                  std::string& error) {
+    bool ok = false;
+    call([&] {
+        auto spec = _edgeNodes.find(id);
+        if (spec == _edgeNodes.end()) {
+            error = "no edge node \"" + id + "\"";
+            return;
+        }
+        AppSparkplugEdgeNodeSpec& s = spec->second;
+        if (t.hasHistoryRate) s.historyRate = t.historyRate;
+        if (t.hasHistoryMax) s.historyMax = t.historyMax;
+        if (t.hasHistoryMaxBytes) s.historyMaxBytes = t.historyMaxBytes;
+        if (t.hasHistoryMaxAgeMs) s.historyMaxAgeMs = t.historyMaxAgeMs;
+        if (t.hasReplayWindow) s.replayWindow = t.replayWindow;
+        auto at = _connections.find(s.connection);
+        EdgeNode* e = at != _connections.end() && at->second->edge && at->second->edge->spec.id == id
+                          ? at->second->edge.get()
+                          : nullptr;
+        if (e != nullptr) {
+            EdgeNode& running = *e;
+            running.spec.historyRate = s.historyRate;
+            running.spec.historyMax = s.historyMax;
+            running.spec.historyMaxBytes = s.historyMaxBytes;
+            running.spec.historyMaxAgeMs = s.historyMaxAgeMs;
+            running.spec.replayWindow = s.replayWindow;
+            if (t.hasReplayWindow) {
+                running.library->replayGrowTo(s.replayWindow ? (size_t)s.replayWindow : _replayWindowMax);
+            }
+            expireHistory(running);                 // a lower limit: the oldest go now
+            if (_edgeWatched) announceEdge(running, true);
+        }
+        saveHosts();                                // its own declaration's settings: small, and only if changed
+        ok = true;
+        if (info) *info = edgeInfoOf(s, e, keptBy(_outbox, id));
+    });
+    return ok;
 }
 
 bool AppConnections::rebirthEdgeNode(const std::string& id, std::string& error) {

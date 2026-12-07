@@ -11,6 +11,32 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Added
+
+- **An application's authority takes questions at its own pace** (`AuthorityOpen.max_in_flight`): past it they wait
+  in the server, those through a named listener first - a gateway's link is never kept waiting behind a herd of
+  devices - then in the order they came. One whose time runs out while it waits is never asked; one asked is
+  withdrawn (`AuthorityDown.withdrawn`), so the application can skip the work. A busy application answers
+  `REFUSAL_BUSY`: 0x89 Server Busy, never kept, an earlier answer still serving. `Admin.Stats` says what waits, what
+  was withdrawn or answered busy, and how long answers take.
+- **An authority's answers outlive a restart**: with `--data`, written once at a clean stop (`authority.keep`) and
+  read back at the start, less the time it was down - devices coming back are answered from them, not asked of the
+  application all at once.
+- **Taking over a running server**: `Hello` says this run (`pid`, `started_ms`, `run_id`), and a hang-up no longer
+  stops `serve` - an application that restarts finds the server it started, takes it over, and no device notices
+  ([app-api.md](docs/app-api.md#adopting-a-running-server)).
+- **Consume flow in bytes**: `max_in_flight_bytes` per member, and a byte `budget` several groups of one process
+  share - megabyte births cannot pile up past the memory the application has.
+- **`Sparkplug.TuneEdgeNode`**: an edge node's history rate, history limits and replay window changed while it
+  runs - no birth, its devices untouched.
+
+### Changed
+
+- **Told "not now", a client waits**: the library's client and the server's connections wait at least 2.5-5 s after
+  0x89 Server Busy (`busyBackoffMs`), and the library's at least 30 s after 0x9F or 0x97 (`rateBackoffMs`), drawn at
+  random as every reconnect - a fleet told busy together spreads. A connection told 0x9C Use Another Server or 0x9D
+  Server Moved with a Server Reference goes there next (`MqttClient::serverReference()`).
+
 ## [0.1.19]
 
 The disk, the machine and the edge. A gateway on an SD card or eMMC: under 10,000 values a second the server writes

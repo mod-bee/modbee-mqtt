@@ -4,6 +4,10 @@
 // ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
 
 #include "Authority.h"
+#include <iterator>
+#include <fstream>
+
+#include <algorithm>
 #include "ServerOs.h"
 
 #include "AuthHash.h"
@@ -43,6 +47,7 @@ uint8_t reasonFor(AuthorityRefusal refusal) {
     case AuthorityRefusal::Banned: return MQ_REASON_BANNED;
     case AuthorityRefusal::Quota: return MQ_REASON_QUOTA_EXCEEDED;
     case AuthorityRefusal::Unavailable: return MQ_REASON_SERVER_UNAVAILABLE;
+    case AuthorityRefusal::Busy: return MQ_REASON_SERVER_BUSY;
     case AuthorityRefusal::NotAuthorized: break;
     }
     return MQ_REASON_NOT_AUTHORIZED;
@@ -54,6 +59,7 @@ uint8_t disconnectReasonFor(AuthorityRefusal refusal) {
     switch (refusal) {
     case AuthorityRefusal::Quota: return MQ_REASON_QUOTA_EXCEEDED;
     case AuthorityRefusal::Unavailable: return MQ_REASON_SERVER_BUSY;
+    case AuthorityRefusal::Busy: return MQ_REASON_SERVER_BUSY;
     default: break;
     }
     return MQ_REASON_NOT_AUTHORIZED;
@@ -233,6 +239,7 @@ struct Authority::Shard {
 
     struct Outcome {
         bool unavailable = true;
+        bool busy = false;               // with unavailable: the application said busy (0x89)
         AuthorityDecision decision;
         std::string key;
         std::string login;               // the CONNECT's user name
@@ -322,6 +329,10 @@ bool Authority::begin(size_t shards, std::string& error) {
         error = "authority: the kernel gave no random bytes";
         return false;
     }
+    struct Load {
+        Authority& self;
+        ~Load() { self.load(); }               // once the shards exist
+    } load{*this};
     _shards.clear();
     for (size_t index = 0; index < shards; index++) {
         std::unique_ptr<Shard> shard(new Shard());
@@ -469,7 +480,7 @@ bool Authority::connect(Shard& shard, const MqttBrokerRequest& request, uint8_t&
         if (answered != shard.answers.end()) {
             Shard::Outcome outcome = std::move(answered->second);
             shard.answers.erase(answered);
-            if (outcome.unavailable) return fromStale(false);
+            if (outcome.unavailable) return fromStale(outcome.busy);
             return apply(request, outcome.decision, reasonCode);
         }
     }
@@ -504,21 +515,60 @@ bool Authority::connect(Shard& shard, const MqttBrokerRequest& request, uint8_t&
 
 // --- The hub ---------------------------------------------------------------
 
+Authority::Instance* Authority::instanceOf(AuthorityStream* stream) {
+    for (Instance& one : _streams) {
+        if (one.stream == stream) return &one;
+    }
+    return nullptr;
+}
+
+// WAITING QUESTIONS TO INSTANCES WITH ROOM: a named listener's first (a
+// gateway's link never waits behind a herd of devices on the main ports),
+// then in the order they came; each instance asked in turn, never past its
+// max-in-flight. One whose time ran out while it waited is never asked.
+void Authority::dispatchLocked() {
+    while (!_waitingFirst.empty() || !_waiting.empty()) {
+        Instance* room = nullptr;
+        for (size_t tries = 0; tries < _streams.size(); tries++) {
+            Instance& one = _streams[_nextStream++ % _streams.size()];
+            if (one.maxInFlight == 0 || one.inFlight < one.maxInFlight) {
+                room = &one;
+                break;
+            }
+        }
+        if (room == nullptr) return;
+        std::deque<uint64_t>& from = !_waitingFirst.empty() ? _waitingFirst : _waiting;
+        const uint64_t id = from.front();
+        from.pop_front();
+        auto found = _pending.find(id);
+        if (found == _pending.end() || found->second.on != nullptr) continue;   // gone, or asked already
+        found->second.on = room->stream;
+        room->inFlight++;
+        room->stream->ask(found->second.question);
+    }
+}
+
 Authority::Asked Authority::ask(uint32_t shard, uint64_t ticket, const std::string& key,
                                 const AuthorityQuestion& question) {
     std::lock_guard<std::mutex> guard(_hub);
     if (_streams.empty()) return Asked::NobodyToAsk;
-    if (_pending.size() >= _config.maxPending) return Asked::Full;
+    // max-pending bounds what waits; a named listener's have a quarter more
+    // beside it, so a herd that fills it cannot turn a gateway away.
+    const bool first = !question.listenerName.empty();
+    const size_t most = first ? _config.maxPending + _config.maxPending / 4 + 16 : _config.maxPending;
+    if (_pending.size() >= most) return Asked::Full;
     Pending pending;
     pending.shard = shard;
     pending.ticket = ticket;
     pending.key = key;
     pending.question = question;
     pending.question.id = _nextId++;
-    pending.on = _streams[_nextStream++ % _streams.size()];
-    pending.deadline = Clock::now() + std::chrono::milliseconds(_config.timeoutMs);
-    auto placed = _pending.emplace(pending.question.id, std::move(pending)).first;
-    placed->second.on->ask(placed->second.question);
+    pending.askedAt = Clock::now();
+    pending.deadline = pending.askedAt + std::chrono::milliseconds(_config.timeoutMs);
+    const uint64_t id = pending.question.id;
+    _pending.emplace(id, std::move(pending));
+    (first ? _waitingFirst : _waiting).push_back(id);
+    dispatchLocked();
     return Asked::Yes;
 }
 
@@ -528,11 +578,13 @@ void Authority::answer(const Pending& pending, const AuthorityDecision* decision
     Shard::Outcome outcome;
     outcome.key = pending.key;
     outcome.login = pending.question.username;
-    if (decision != nullptr &&
-        (decision->allow || decision->refusal != AuthorityRefusal::Unavailable)) {
+    if (decision != nullptr && (decision->allow || (decision->refusal != AuthorityRefusal::Unavailable &&
+                                                    decision->refusal != AuthorityRefusal::Busy))) {
         outcome.unavailable = false;
         outcome.decision = *decision;
     }
+    // Busy: 0x89, never kept - an earlier answer still serves.
+    outcome.busy = decision != nullptr && !decision->allow && decision->refusal == AuthorityRefusal::Busy;
     {
         std::lock_guard<std::mutex> guard(shard.lock);
         shard.arrivals.emplace_back(pending.ticket, std::move(outcome));
@@ -540,12 +592,17 @@ void Authority::answer(const Pending& pending, const AuthorityDecision* decision
     shard.wake();
 }
 
-void Authority::attach(AuthorityStream* stream) {
+void Authority::attach(AuthorityStream* stream, uint32_t maxInFlight) {
     std::lock_guard<std::mutex> guard(_hub);
-    for (AuthorityStream* known : _streams) {
-        if (known == stream) return;
+    if (Instance* known = instanceOf(stream)) {
+        known->maxInFlight = maxInFlight;
+    } else {
+        Instance one;
+        one.stream = stream;
+        one.maxInFlight = maxInFlight;
+        _streams.push_back(one);
     }
-    _streams.push_back(stream);
+    dispatchLocked();
 }
 
 void Authority::detach(AuthorityStream* stream) {
@@ -554,15 +611,16 @@ void Authority::detach(AuthorityStream* stream) {
         std::lock_guard<std::mutex> guard(_hub);
         bool known = false;
         for (size_t at = 0; at < _streams.size(); at++) {
-            if (_streams[at] == stream) {
+            if (_streams[at].stream == stream) {
                 _streams.erase(_streams.begin() + (long)at);
                 known = true;
                 break;
             }
         }
         if (!known) return;
-        // What it was asked and did not answer goes to another instance,
-        // once; with none, or asked twice already, it is unavailable.
+        // What it was asked and did not answer is asked again of another
+        // instance, once and first in line; with none, or asked twice
+        // already, it is unavailable.
         for (auto at = _pending.begin(); at != _pending.end();) {
             Pending& pending = at->second;
             if (pending.on != stream) {
@@ -571,8 +629,8 @@ void Authority::detach(AuthorityStream* stream) {
             }
             if (!_streams.empty() && !pending.resent) {
                 pending.resent = true;
-                pending.on = _streams[_nextStream++ % _streams.size()];
-                pending.on->ask(pending.question);
+                pending.on = nullptr;
+                _waitingFirst.push_front(at->first);
                 _resent++;
                 ++at;
             } else {
@@ -580,20 +638,43 @@ void Authority::detach(AuthorityStream* stream) {
                 at = _pending.erase(at);
             }
         }
+        if (_streams.empty()) {
+            // Nobody left to ask what was waiting either.
+            for (auto at = _pending.begin(); at != _pending.end();) {
+                unanswered.push_back(std::move(at->second));
+                at = _pending.erase(at);
+            }
+            _waitingFirst.clear();
+            _waiting.clear();
+        }
+        dispatchLocked();
     }
     for (const Pending& pending : unanswered) answer(pending, nullptr);
 }
 
-void Authority::decided(AuthorityStream*, const AuthorityDecision& decision) {
+void Authority::decided(AuthorityStream* from, const AuthorityDecision& decision) {
     Pending pending;
     {
         std::lock_guard<std::mutex> guard(_hub);
         auto found = _pending.find(decision.id);
-        if (found == _pending.end()) return;     // late, or never asked
+        if (found == _pending.end()) return;     // late, withdrawn, or never asked
         pending = std::move(found->second);
         _pending.erase(found);
+        if (Instance* one = instanceOf(pending.on ? pending.on : from)) {
+            if (one->inFlight > 0) one->inFlight--;
+        }
+        const uint64_t us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - pending.askedAt).count();
+        const uint32_t sample = (uint32_t)std::min<uint64_t>(us, 0xFFFFFFFFu);
+        if (_latency.size() < 1024) {
+            _latency.push_back(sample);
+        } else {
+            _latency[_latencyNext] = sample;
+            _latencyNext = (_latencyNext + 1) % 1024;
+        }
+        dispatchLocked();
     }
     _answered++;
+    if (!decision.allow && decision.refusal == AuthorityRefusal::Busy) _busyAnswers++;
     answer(pending, &decision);
 }
 
@@ -606,13 +687,26 @@ void Authority::timeouts() {
         std::vector<Pending> expired;
         for (auto at = _pending.begin(); at != _pending.end();) {
             if (at->second.deadline <= now) {
-                expired.push_back(std::move(at->second));
+                Pending& pending = at->second;
+                if (pending.on != nullptr) {
+                    // Asked, and no answer is waited for now: its instance
+                    // is told, so the work can be skipped.
+                    if (Instance* one = instanceOf(pending.on)) {
+                        if (one->inFlight > 0) one->inFlight--;
+                        one->stream->withdraw(at->first);
+                    }
+                    _withdrawn++;
+                } else {
+                    _expiredWaiting++;           // never asked: nothing to skip
+                }
+                expired.push_back(std::move(pending));
                 at = _pending.erase(at);
             } else {
                 ++at;
             }
         }
         if (expired.empty()) continue;
+        dispatchLocked();
         guard.unlock();
         for (const Pending& pending : expired) {
             _timeouts++;
@@ -731,6 +825,190 @@ void Authority::forget(const std::string& login, std::function<void(const Author
     broadcast(command);
 }
 
+// =============================================================================
+// THE ANSWERS KEPT, ACROSS A RESTART (AuthorityConfig::keepFile)
+// =============================================================================
+// "MBAK1", the salt (the keys hold the passwords' hashes salted with it), when
+// it was written (UTC ms), then each answer: its key, login, decision, scope,
+// and the milliseconds it had left fresh and stale. Read back less the time
+// the server was down; one with nothing left is dropped. Binary and 0600: it
+// holds salted password hashes.
+
+namespace {
+
+void putU32(std::string& out, uint32_t v) {
+    for (int i = 0; i < 4; i++) out.push_back((char)(v >> (8 * i)));
+}
+void putU64(std::string& out, uint64_t v) {
+    for (int i = 0; i < 8; i++) out.push_back((char)(v >> (8 * i)));
+}
+void putText(std::string& out, const std::string& v) {
+    putU32(out, (uint32_t)v.size());
+    out += v;
+}
+void putList(std::string& out, const std::vector<std::string>& v) {
+    putU32(out, (uint32_t)v.size());
+    for (const std::string& one : v) putText(out, one);
+}
+
+struct Reader {
+    const std::string& in;
+    size_t at = 0;
+    bool ok = true;
+    uint64_t number(int bytes) {
+        if (at + (size_t)bytes > in.size()) {
+            ok = false;
+            return 0;
+        }
+        uint64_t v = 0;
+        for (int i = 0; i < bytes; i++) v |= (uint64_t)(uint8_t)in[at + (size_t)i] << (8 * i);
+        at += (size_t)bytes;
+        return v;
+    }
+    std::string text() {
+        const uint32_t n = (uint32_t)number(4);
+        if (!ok || at + n > in.size()) {
+            ok = false;
+            return std::string();
+        }
+        std::string v = in.substr(at, n);
+        at += n;
+        return v;
+    }
+    std::vector<std::string> list() {
+        const uint32_t n = (uint32_t)number(4);
+        std::vector<std::string> v;
+        for (uint32_t i = 0; i < n && ok; i++) v.push_back(text());
+        return v;
+    }
+};
+
+int64_t utcNowMs() {
+    return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+}  // namespace
+
+bool Authority::save(std::string& error) {
+    if (_config.keepFile.empty()) return true;
+    const Clock::time_point now = Clock::now();
+    std::string out = "MBAK1";
+    out.append((const char*)_salt, sizeof _salt);
+    putU64(out, (uint64_t)utcNowMs());
+    uint64_t count = 0;
+    std::string entries;
+    for (const std::unique_ptr<Shard>& shard : _shards) {
+        // Least recently used first: read back in this order, the newest end up first.
+        for (auto it = shard->order.rbegin(); it != shard->order.rend(); ++it) {
+            auto found = shard->kept.find(*it);
+            if (found == shard->kept.end()) continue;
+            const Shard::Kept& k = found->second;
+            if (k.stale <= now) continue;
+            const AuthorityDecision& d = k.decision;
+            putText(entries, found->first);
+            putText(entries, k.login);
+            entries.push_back(d.allow ? 1 : 0);
+            entries.push_back((char)d.refusal);
+            putU32(entries, d.ttlSeconds);
+            entries.push_back(d.hasLogin ? 1 : 0);
+            putText(entries, d.login);
+            entries.push_back(d.replaceSession ? 1 : 0);
+            const bool scoped = d.scope != nullptr;
+            entries.push_back(scoped ? 1 : 0);
+            if (scoped) {
+                const AuthorityScope& sc = *d.scope;
+                putList(entries, sc.publish);
+                putList(entries, sc.subscribe);
+                putList(entries, sc.subscribeWide);
+                putList(entries, sc.deny);
+                entries.push_back(sc.hasMaxSessions ? 1 : 0);
+                putU32(entries, sc.maxSessions);
+                entries.push_back(sc.hasMaxRetained ? 1 : 0);
+                putU32(entries, sc.maxRetained);
+                putText(entries, sc.tag);
+            }
+            const auto left = [&](Clock::time_point t) {
+                return (uint64_t)std::max<int64_t>(
+                    0, (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(t - now).count());
+            };
+            putU64(entries, left(k.fresh));
+            putU64(entries, left(k.stale));
+            count++;
+        }
+    }
+    putU64(out, count);
+    out += entries;
+    return server_os::writeFileAtomically(_config.keepFile, out, error, 0600);
+}
+
+void Authority::load() {
+    if (_config.keepFile.empty() || _shards.empty()) return;
+    std::ifstream file(_config.keepFile, std::ios::binary);
+    if (!file) return;
+    const std::string in((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (in.size() < 5 + sizeof _salt + 16 || in.compare(0, 5, "MBAK1") != 0) return;
+    Reader r{in, 5};
+    std::memcpy(_salt, in.data() + 5, sizeof _salt);
+    r.at += sizeof _salt;
+    const int64_t savedAt = (int64_t)r.number(8);
+    const uint64_t count = r.number(8);
+    const int64_t down = std::max<int64_t>(0, utcNowMs() - savedAt);
+    const Clock::time_point now = Clock::now();
+    for (uint64_t i = 0; i < count && r.ok; i++) {
+        const std::string key = r.text();
+        const std::string login = r.text();
+        AuthorityDecision d;
+        d.allow = r.number(1) != 0;
+        d.refusal = (AuthorityRefusal)r.number(1);
+        d.ttlSeconds = (uint32_t)r.number(4);
+        d.hasLogin = r.number(1) != 0;
+        d.login = r.text();
+        d.replaceSession = r.number(1) != 0;
+        if (r.number(1) != 0) {
+            std::shared_ptr<AuthorityScope> sc(new AuthorityScope());
+            sc->publish = r.list();
+            sc->subscribe = r.list();
+            sc->subscribeWide = r.list();
+            sc->deny = r.list();
+            sc->hasMaxSessions = r.number(1) != 0;
+            sc->maxSessions = (uint32_t)r.number(4);
+            sc->hasMaxRetained = r.number(1) != 0;
+            sc->maxRetained = (uint32_t)r.number(4);
+            sc->tag = r.text();
+            sc->settle();
+            d.scope = sc;
+        }
+        const int64_t fresh = (int64_t)r.number(8) - down;
+        const int64_t stale = (int64_t)r.number(8) - down;
+        if (!r.ok || stale <= 0) continue;
+        // Its shard now: the client id leads the key (the shard count may have changed).
+        const size_t end = key.find('\0');
+        const std::string clientId = key.substr(0, end);
+        const uint32_t owner =
+            ShardedBroker::ownerOf((const uint8_t*)clientId.data(), clientId.size(), _shards.size());
+        Shard& shard = *_shards[owner < _shards.size() ? owner : 0];
+        if (shard.capacity == 0) continue;
+        while (shard.kept.size() >= shard.capacity && !shard.order.empty()) {
+            shard.kept.erase(shard.order.back());
+            shard.order.pop_back();
+        }
+        auto placed = shard.kept.find(key);
+        if (placed != shard.kept.end()) {
+            shard.order.erase(placed->second.place);
+            shard.kept.erase(placed);
+        }
+        shard.order.push_front(key);
+        Shard::Kept& k = shard.kept[key];
+        k.place = shard.order.begin();
+        k.login = login;
+        k.decision = d;
+        k.fresh = now + std::chrono::milliseconds(std::max<int64_t>(0, fresh));
+        k.stale = now + std::chrono::milliseconds(stale);
+        _restored++;
+    }
+}
+
 AuthorityStatus Authority::status() const {
     AuthorityStatus out;
     out.asked = _asked.load();
@@ -742,8 +1020,21 @@ AuthorityStatus Authority::status() const {
     out.resent = _resent.load();
     out.fixed = _fixed.load();
     out.busy = _busy.load();
+    out.busyAnswers = _busyAnswers.load();
+    out.withdrawn = _withdrawn.load();
+    out.expiredWaiting = _expiredWaiting.load();
     std::lock_guard<std::mutex> guard(_hub);
     out.streams = _streams.size();
     out.pending = _pending.size();
+    for (const auto& one : _pending) {
+        if (one.second.on == nullptr) out.waiting++;
+    }
+    if (!_latency.empty()) {
+        std::vector<uint32_t> sorted = _latency;
+        std::sort(sorted.begin(), sorted.end());
+        out.answerP50Us = sorted[(sorted.size() - 1) / 2];
+        out.answerP99Us = sorted[std::min(sorted.size() - 1, sorted.size() * 99 / 100)];
+        out.answerMaxUs = sorted.back();
+    }
     return out;
 }

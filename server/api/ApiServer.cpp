@@ -4,6 +4,7 @@
 // ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
 
 #include "ApiServer.h"
+#include "auth/AuthHash.h"
 #include "SparkplugCodec.h"
 #include "ServerConfig.h"   // apiAddressIsLoopback
 #include "Authority.h"
@@ -84,12 +85,37 @@ grpc::Status noAuthority() {
 
 // --- Between the wire and Authority.h -------------------------------------------
 
+// This run of the server: when it started, and an id new at every start
+// (HelloReply.run_id) - what an application that restarts checks before it
+// takes the server over.
+struct ThisRun {
+    int64_t startedMs = 0;
+    std::string id;
+};
+const ThisRun& thisRun() {
+    static const ThisRun run = [] {
+        ThisRun r;
+        r.startedMs = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch()).count();
+        uint8_t bytes[12] = {0};
+        auth::randomBytes(bytes, sizeof bytes);
+        static const char hex[] = "0123456789abcdef";
+        for (uint8_t b : bytes) {
+            r.id.push_back(hex[b >> 4]);
+            r.id.push_back(hex[b & 15]);
+        }
+        return r;
+    }();
+    return run;
+}
+
 AuthorityRefusal refusalOf(v1::Refusal refusal) {
     switch (refusal) {
     case v1::REFUSAL_BAD_CREDENTIALS: return AuthorityRefusal::BadCredentials;
     case v1::REFUSAL_BANNED: return AuthorityRefusal::Banned;
     case v1::REFUSAL_QUOTA: return AuthorityRefusal::Quota;
     case v1::REFUSAL_UNAVAILABLE: return AuthorityRefusal::Unavailable;
+    case v1::REFUSAL_BUSY: return AuthorityRefusal::Busy;
     default: break;
     }
     return AuthorityRefusal::NotAuthorized;
@@ -1259,6 +1285,14 @@ public:
             reply->set_authority_asked(a.asked);
             reply->set_authority_cached(a.cached);
             reply->set_authority_stale(a.stale);
+            reply->set_authority_pending(a.pending);
+            reply->set_authority_waiting(a.waiting);
+            reply->set_authority_timeouts(a.timeouts);
+            reply->set_authority_busy_answers(a.busyAnswers);
+            reply->set_authority_withdrawn(a.withdrawn);
+            reply->set_authority_expired_waiting(a.expiredWaiting);
+            reply->set_authority_answer_p50_us(a.answerP50Us);
+            reply->set_authority_answer_p99_us(a.answerP99Us);
         }
         done(grpc::Status::OK);
     }
@@ -1310,6 +1344,20 @@ public:
         StartWrite(next);
     }
 
+    void withdraw(uint64_t id) override {
+        v1::AuthorityDown* next = nullptr;
+        {
+            std::lock_guard<std::mutex> guard(_lock);
+            if (_ending) return;
+            _queue.emplace_back();
+            _queue.back().mutable_withdrawn()->set_id(id);
+            if (_writing) return;
+            _writing = true;
+            next = &_queue.front();
+        }
+        StartWrite(next);
+    }
+
     void OnReadDone(bool ok) override {
         if (!ok) {
             // The instance has gone, or closed its side: what it was asked is
@@ -1319,7 +1367,7 @@ public:
             return;
         }
         if (_up.has_open()) {
-            _authority.attach(this);
+            _authority.attach(this, _up.open().max_in_flight());
         } else if (_up.has_decision()) {
             _authority.decided(this, decisionOf(_up.decision()));
         }
@@ -1632,6 +1680,9 @@ private:
         subscriptionsOf(wire, options);
         options.connection = wire.connection();
         options.maxInFlight = wire.max_in_flight() ? wire.max_in_flight() : 1000;
+        options.maxInFlightBytes = wire.max_in_flight_bytes();
+        options.budget = wire.budget();
+        options.budgetBytes = wire.budget_bytes();
         options.pick = wire.pick() == v1::PICK_ROUND_ROBIN ? AppPick::RoundRobin : AppPick::Publisher;
         options.events = wire.events();
         options.expirySeconds = wire.expiry_seconds() ? wire.expiry_seconds() : 86400;
@@ -1996,6 +2047,9 @@ public:
         reply->set_api_version(kApiVersion);
         reply->set_server_version(_config.serverVersion);
         reply->set_server_id(_config.serverId);
+        reply->set_pid((uint32_t)server_os::processId());
+        reply->set_started_ms(thisRun().startedMs);
+        reply->set_run_id(thisRun().id);
         if (_authority) reply->add_features("authority");
         if (_messages) reply->add_features("messages");
         if (_connections) reply->add_features("connections");
@@ -3021,6 +3075,33 @@ public:
         return reactor;
     }
 
+    grpc::ServerUnaryReactor* TuneEdgeNode(grpc::CallbackServerContext* context,
+                                           const v1::SparkplugEdgeNodeTuning* request,
+                                           v1::SparkplugEdgeNodeInfo* reply) override {
+        grpc::ServerUnaryReactor* reactor = context->DefaultReactor();
+        if (!ready(context, reactor)) return reactor;
+        AppConnections::EdgeTuning t;
+        t.hasHistoryRate = request->has_history_rate();
+        t.historyRate = request->history_rate();
+        t.hasHistoryMax = request->has_history_max();
+        t.historyMax = request->history_max();
+        t.hasHistoryMaxBytes = request->has_history_max_bytes();
+        t.historyMaxBytes = request->history_max_bytes();
+        t.hasHistoryMaxAgeMs = request->has_history_max_age_ms();
+        t.historyMaxAgeMs = request->history_max_age_ms();
+        t.hasReplayWindow = request->has_replay_window();
+        t.replayWindow = request->replay_window();
+        AppSparkplugEdgeNodeInfo info;
+        std::string error;
+        if (!_connections->tuneEdgeNode(request->id(), t, &info, error)) {
+            reactor->Finish(grpc::Status(grpc::StatusCode::NOT_FOUND, error));
+            return reactor;
+        }
+        edgeInfoTo(info, *reply);
+        reactor->Finish(grpc::Status::OK);
+        return reactor;
+    }
+
     grpc::ServerUnaryReactor* RebirthEdgeNode(grpc::CallbackServerContext* context,
                                               const v1::SparkplugEdgeNodeRef* request, v1::Empty*) override {
         grpc::ServerUnaryReactor* reactor = context->DefaultReactor();
@@ -3542,6 +3623,7 @@ ApiServer::ApiServer() : _impl(new Impl()) {}
 ApiServer::~ApiServer() { stop(); }
 
 bool ApiServer::start(const ApiServerConfig& config, const Services& services, std::string& error) {
+    (void)thisRun();     // started now, not at the first Hello
     Impl& self = *_impl;
     self.config = config;
     self.services = services;

@@ -70,6 +70,14 @@ std::atomic<unsigned long long> g_stateWritten{0};
 
 unsigned long long stateFilesWritten() { return g_stateWritten.load(std::memory_order_relaxed); }
 
+unsigned long processId() {
+#if defined(_WIN32)
+    return (unsigned long)GetCurrentProcessId();
+#else
+    return (unsigned long)::getpid();
+#endif
+}
+
 unsigned long long processWrittenBytes() {
 #if defined(__linux__)
     std::ifstream io("/proc/self/io");

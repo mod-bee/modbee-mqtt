@@ -910,7 +910,14 @@ together spread across the whole interval instead of returning in one burst.
 The backoff starts again from `reconnectInitialMs` only once a connection has
 stayed up for 30 s (`MQ_RECONNECT_STABLE_MS`); a broker that accepts a client
 and drops it at once is retried at a doubling interval, not every second. A
-refused credential is separate: it waits `rejectedCredentialsRetryMs`.
+refused credential is separate: it waits `rejectedCredentialsRetryMs`. A
+server that says "not now" is not asked again at once: after a CONNACK of
+`0x89` Server Busy the wait is drawn from at least `busyBackoffMs` (5 s; from
+half of it), after `0x9F` Connection Rate Exceeded or `0x97` Quota Exceeded
+from at least `rateBackoffMs` (30 s) - a fleet told so together spreads over
+that. `0x9C` Use Another Server and `0x9D` Server Moved leave the server to
+use in `serverReference()`; the client does not follow it by itself (its
+transport is yours), so an application that can, connects there.
 
 **`topicAliasMaximum` is capped at what the table holds.** The CONNECT
 advertises at most `MQTT_MAX_ALIASES` (256 on a host, 8 on a board), whatever is configured,

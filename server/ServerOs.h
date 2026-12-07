@@ -75,6 +75,8 @@ unsigned long long residentBytes();
 // write_bytes; Windows' write transfers, files and more). 0: not known here.
 // Flash wears by it: Admin.Stats says it, so a gateway's can be watched.
 unsigned long long processWrittenBytes();
+// This process's id.
+unsigned long processId();
 // Of that, the state files written whole (writeFileAtomically): connections,
 // edge nodes and hosts, settings - what this server asked to write.
 unsigned long long stateFilesWritten();

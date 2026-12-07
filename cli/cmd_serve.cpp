@@ -859,6 +859,9 @@ int cmdServe(int argc, char** argv) {
         a.staleForSeconds = (uint32_t)s.staleForSeconds;
         a.cacheSize = (size_t)s.cacheSize;
         a.maxPending = (size_t)s.maxPending;
+        // In the data folder, its answers outlive a restart (written once, at
+        // a clean stop): devices coming back are answered from them.
+        if (!data.empty()) a.keepFile = cliInFolder(data, "authority.keep");
         config.broker.maxSessionsPerLogin = (uint32_t)file.authentication.maxSessionsPerLogin;
         config.broker.maxRetainedPerLogin = (uint32_t)file.authentication.maxRetainedPerLogin;
         a.logins.push_back(std::make_pair(internalUser, internalPassword));
@@ -944,6 +947,13 @@ int cmdServe(int argc, char** argv) {
     if (!extensions.empty()) config.extension = &extensions;
 
     cliInstallSignalHandlers();
+#if defined(SIGHUP)
+    // THE SERVER OUTLIVES WHAT STARTED IT: a hang-up - its terminal closed, the
+    // session of the program that started it gone - is not a reason to stop.
+    // The devices it holds stay connected while an application restarts and
+    // takes it over again (docs/app-api.md, "Adopting a running server").
+    std::signal(SIGHUP, SIG_IGN);
+#endif
     if (!server.start(config)) {
         diagnostics::error("server", "modbee-mqtt serve: %s\n", server.lastError().c_str());
         return 3;
@@ -1303,6 +1313,13 @@ int cmdServe(int argc, char** argv) {
     if (connections) connections->stop();
 #endif
     server.stop();
+#if defined(MODBEE_HAVE_APP_API)
+    if (authority) {
+        // Once, at the clean stop: the answers kept, for the restart.
+        std::string why;
+        if (!authority->save(why)) std::fprintf(stderr, "modbee-mqtt serve: the authority's answers were not kept: %s\n", why.c_str());
+    }
+#endif
     diagnosticsLog.stop();     // last: what the shards said on the way out is written
     return 0;
 }

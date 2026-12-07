@@ -811,6 +811,10 @@ void MqttClient::handlePacket(const MqttFixedHeader& header, const MqttPacket& p
         // reconnecting blindly to the second would fight for the session for
         // ever.
         _status.lastReasonCode = packet.disconnect.reasonCode;
+        {
+            const MqttDisconnect& disconnect = packet.disconnect;
+            keepServerReference(disconnect.reasonCode, &MQ_PROPERTIES(packet, disconnect));
+        }
         const MqttResult reason =
             mq_reasonToResult(packet.disconnect.reasonCode, MQ_PKT_DISCONNECT);
         closeConnection(reason == MqttResult::Ok ? MqttResult::ConnectionLost : reason);
@@ -850,6 +854,7 @@ void MqttClient::handleConnAck(const MqttPacket& packet) {
     const MqttConnAck& connack = packet.connack;
     _status.lastReasonCode = connack.reasonCode;
     _status.connectReasonCode = connack.reasonCode;
+    if (connack.version != MqttVersion::V311) keepServerReference(connack.reasonCode, &MQ_PROPERTIES(packet, connack));
 
     // THE VERSION IS WHAT THE ANSWER WAS SHAPED LIKE, not what we asked for.
     // This is how a fallback finds out: we sent a level 5 CONNECT and a
@@ -1886,6 +1891,20 @@ void MqttClient::closeConnection(MqttResult reason) {
     }
 }
 
+void MqttClient::keepServerReference(uint8_t reasonCode, const MqttProperties* properties) {
+    _serverReference[0] = '\0';
+    if (reasonCode != 0x9C && reasonCode != 0x9D) return;   // Use Another Server, Server Moved
+    if (properties == nullptr || properties->serverReference.length == 0) return;
+    size_t length = properties->serverReference.length;
+    if (length >= sizeof _serverReference) {
+        // Cut at a space: whole servers only.
+        length = sizeof _serverReference - 1;
+        while (length > 0 && properties->serverReference.data[length] != ' ') length--;
+    }
+    memcpy(_serverReference, properties->serverReference.data, length);
+    _serverReference[length] = '\0';
+}
+
 void MqttClient::scheduleReconnect() {
     // Deterministic jitter, keyed on WHICH DEVICE this is and how many
     // reconnects it has already made.
@@ -1918,9 +1937,22 @@ void MqttClient::scheduleReconnect() {
     if (ceiling > kLongestWait) ceiling = kLongestWait;
     if (ceiling < (mq_time_t)MQ_RECONNECT_FLOOR_MS) ceiling = (mq_time_t)MQ_RECONNECT_FLOOR_MS;
     if (_reconnectDelay == 0) _reconnectDelay = (mq_time_t)MQ_RECONNECT_FLOOR_MS;
+    // "NOT NOW", SAID BY THE SERVER: never asked again sooner than it can take
+    // (MqttClientConfig::busyBackoffMs, rateBackoffMs). 5.0 codes only: 3.1.1's
+    // 3 also means a server that is simply down.
+    mq_time_t notNow = 0;
+    if (_activeVersion != MqttVersion::V311) {
+        const uint8_t said = _status.connectReasonCode;
+        if (said == MQ_REASON_SERVER_BUSY) notNow = _behaviour.busyBackoffMs;
+        if (said == 0x9F || said == MQ_REASON_QUOTA_EXCEEDED) notNow = _behaviour.rateBackoffMs;
+        if (notNow > ceiling) notNow = ceiling;
+        if (notNow > _reconnectDelay) _reconnectDelay = notNow;
+    }
     if (_reconnectDelay > ceiling) _reconnectDelay = ceiling;
-    const mq_time_t least = _reconnectDelay < (mq_time_t)MQ_RECONNECT_FLOOR_MS
-                                ? _reconnectDelay : (mq_time_t)MQ_RECONNECT_FLOOR_MS;
+    mq_time_t least = _reconnectDelay < (mq_time_t)MQ_RECONNECT_FLOOR_MS
+                          ? _reconnectDelay : (mq_time_t)MQ_RECONNECT_FLOOR_MS;
+    // Told "not now": from half of it, still spread - never straight back.
+    if (notNow / 2 > least) least = notNow / 2;
     _reconnectAt = mq_millis() + least + spread(seed, _reconnectDelay - least + 1);
 
     _reconnectDelay = _reconnectDelay > ceiling / 2 ? ceiling : _reconnectDelay * 2;

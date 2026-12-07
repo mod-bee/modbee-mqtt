@@ -35,6 +35,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -72,6 +73,7 @@ enum class AuthorityRefusal : uint8_t {
     Banned,              // 0x8A (3.1.1: 5)
     Quota,               // 0x97 (3.1.1: 3)
     Unavailable,         // 0x88 (3.1.1: 3) - could not check; never kept
+    Busy,                // 0x89 (3.1.1: 3) - too busy to check now; never kept
 };
 
 struct AuthorityQuestion {
@@ -106,6 +108,9 @@ class AuthorityStream {
 public:
     virtual ~AuthorityStream() {}
     virtual void ask(const AuthorityQuestion& question) = 0;
+    // No answer is waited for any more - its time ran out: the work it would
+    // take can be skipped. Same rules as ask().
+    virtual void withdraw(uint64_t id) { (void)id; }
 };
 
 struct AuthorityConfig {
@@ -115,6 +120,12 @@ struct AuthorityConfig {
     uint32_t staleForSeconds = 86400;
     size_t cacheSize = 1000000;       // whole server
     size_t maxPending = 10000;         // whole server
+    // KEPT ACROSS A RESTART: the answers kept, written here once at a clean
+    // stop (save()) and read back at start - a restarted server answers the
+    // devices coming back from them, as it would have, rather than asking the
+    // application a hundred thousand questions at once. Never written while it
+    // runs. "": none kept.
+    std::string keepFile;
 };
 
 struct AuthorityStatus {
@@ -127,8 +138,15 @@ struct AuthorityStatus {
     uint64_t busy = 0;           // refused 0x89: max-pending CONNECTs were waiting already
     uint64_t resent = 0;         // asked again of another instance
     uint64_t fixed = 0;          // fixed logins from the configuration
+    uint64_t busyAnswers = 0;    // the application answered busy (0x89, never kept)
+    uint64_t withdrawn = 0;      // asked, then withdrawn: its time ran out
+    uint64_t expiredWaiting = 0; // timed out before they were asked: never sent
     size_t streams = 0;          // application instances serving now
-    size_t pending = 0;
+    size_t pending = 0;          // waiting for an answer, asked or not yet
+    size_t waiting = 0;          // of those, not asked yet: every instance at its max-in-flight
+    // How long an answer took, from the CONNECT to the decision (the last
+    // 1024 answered), microseconds.
+    uint32_t answerP50Us = 0, answerP99Us = 0, answerMaxUs = 0;
 };
 
 // The outcome of revoke / regrant / forget, summed over the shards.
@@ -159,8 +177,11 @@ public:
 
     // --- The application's side, from any thread ---
 
-    // An instance that opened Authority.Serve, and its end.
-    void attach(AuthorityStream* stream);
+    // An instance that opened Authority.Serve, and its end. `maxInFlight`:
+    // the questions it takes at once, unanswered; the rest wait here, those
+    // through a named listener first (a gateway's link is never kept waiting
+    // behind a herd of devices). 0: every question as it comes.
+    void attach(AuthorityStream* stream, uint32_t maxInFlight = 0);
     void detach(AuthorityStream* stream);
     // Its answer to a question it was asked.
     void decided(AuthorityStream* stream, const AuthorityDecision& decision);
@@ -175,6 +196,10 @@ public:
     void forget(const std::string& login, std::function<void(const AuthorityChange&)> done);
 
     AuthorityStatus status() const;
+    // The answers kept, to keepFile; after the shards have stopped. False: not
+    // written (the reason in `error`).
+    bool save(std::string& error);
+    size_t restored() const { return _restored; }   // answers read back at start
 
     struct Shard;
 
@@ -182,6 +207,8 @@ private:
     AuthorityConfig _config;
     std::vector<std::unique_ptr<Shard>> _shards;
     uint8_t _salt[32];
+    size_t _restored = 0;
+    void load();
 
     // --- The hub: instances, and what they have been asked ---
     struct Pending {
@@ -189,12 +216,24 @@ private:
         uint64_t ticket = 0;
         std::string key;
         AuthorityQuestion question;
-        AuthorityStream* on = nullptr;
+        AuthorityStream* on = nullptr;   // asked of; null: waiting to be
         bool resent = false;
+        std::chrono::steady_clock::time_point askedAt;
         std::chrono::steady_clock::time_point deadline;
     };
+    struct Instance {
+        AuthorityStream* stream = nullptr;
+        uint32_t maxInFlight = 0;        // 0: no limit
+        uint32_t inFlight = 0;
+    };
     mutable std::mutex _hub;
-    std::vector<AuthorityStream*> _streams;
+    std::vector<Instance> _streams;
+    // Not asked yet (every instance full), by id: a named listener's first.
+    std::deque<uint64_t> _waitingFirst, _waiting;
+    std::vector<uint32_t> _latency;      // answer times, microseconds, a ring
+    size_t _latencyNext = 0;
+    void dispatchLocked();               // waiting questions to instances with room
+    Instance* instanceOf(AuthorityStream* stream);
     size_t _nextStream = 0;
     uint64_t _nextId = 1;
     std::unordered_map<uint64_t, Pending> _pending;
@@ -204,6 +243,7 @@ private:
 
     std::atomic<uint64_t> _asked{0}, _answered{0}, _cached{0}, _stale{0}, _unavailable{0};
     std::atomic<uint64_t> _timeouts{0}, _resent{0}, _fixed{0}, _busy{0};
+    std::atomic<uint64_t> _busyAnswers{0}, _withdrawn{0}, _expiredWaiting{0};
 
     std::shared_ptr<const AuthorityScope> _adminScope, _everythingScope;
 

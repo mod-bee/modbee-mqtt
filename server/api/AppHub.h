@@ -111,6 +111,14 @@ struct AppConsumeOptions {
     std::vector<uint8_t> subscribeOptions;
     std::string connection;
     uint32_t maxInFlight = 100;
+    // FLOW IN BYTES as well: what this member holds unacknowledged, topics and
+    // payloads, at most this much (0: no byte limit); and a budget several
+    // members share - every group of one process, say - by name, its size set
+    // by the first that gives one (later ones may change it). A member always
+    // has one in flight, so a message larger than either still goes.
+    uint64_t maxInFlightBytes = 0;
+    std::string budget;
+    uint64_t budgetBytes = 0;
     AppPick pick = AppPick::Publisher;
     bool events = false;
     uint32_t expirySeconds = 86400;
@@ -275,6 +283,13 @@ private:
     // The groups, and their members: one lock for them all - a member's stream,
     // a shard offering a message and the timer all go through it.
     mutable std::mutex _lock;
+    // Byte budgets members share (AppConsumeOptions::budget), by name.
+    struct Budget {
+        uint64_t limit = 0, used = 0;
+        std::vector<Member*> members;
+    };
+    std::map<std::string, Budget> _budgets;
+    void pumpBudget(Budget* budget, Member* except);   // its members, room freed
     std::map<std::string, std::unique_ptr<Group>> _groups;    // by "<connection>\0<group>"
     uint64_t _nextPrivate = 1;
 

@@ -437,6 +437,16 @@ public:
                    std::vector<std::string>& refused, std::string& error);
     bool deviceState(const std::string& id, const std::string& device, bool online, std::string& error);
     bool rebirthEdgeNode(const std::string& id, std::string& error);
+    // What an edge node keeps and how fast it sends it, while it runs: no
+    // birth, its devices untouched. Each set field taken; the rest kept.
+    struct EdgeTuning {
+        bool hasHistoryRate = false, hasHistoryMax = false, hasHistoryMaxBytes = false;
+        bool hasHistoryMaxAgeMs = false, hasReplayWindow = false;
+        uint32_t historyRate = 0, replayWindow = 0;
+        uint64_t historyMax = 0, historyMaxBytes = 0, historyMaxAgeMs = 0;
+    };
+    bool tuneEdgeNode(const std::string& id, const EdgeTuning& tuning, AppSparkplugEdgeNodeInfo* info,
+                      std::string& error);
     // One device of an edge node declared again - `metrics` its own, `templates`
     // definitions they use that the node lacks - or added: its DDEATH if it was
     // born, and its DBIRTH, in the same session. A new or changed definition is

@@ -94,6 +94,12 @@ typedef void (*MqttSessionFn)(void* context, bool sessionPresent);
 
 typedef void (*MqttStateFn)(void* context, MqttState state, MqttResult reason);
 
+#ifndef MQ_SERVER_REFERENCE_MAX
+// The longest Server Reference kept (MqttClient::serverReference()); a longer
+// one is cut at a space, so whole servers are kept.
+#define MQ_SERVER_REFERENCE_MAX 256
+#endif
+
 class MqttClient;
 
 // =============================================================================
@@ -503,6 +509,12 @@ public:
 
     // --- Polled state ---
     const MqttStatus& status() const { return _status; }
+    // THE SERVER TO USE INSTEAD, as the last CONNACK or DISCONNECT gave it with
+    // 0x9C Use Another Server or 0x9D Server Moved (its Server Reference,
+    // [V5:3.2.2.3.16]): "host", "host:port", or several separated by spaces.
+    // "" when none was given. The client does not follow it by itself - its
+    // transport is the application's - so an application that can, does.
+    const char* serverReference() const { return _serverReference; }
     // Bytes written and read since begin(), every packet whole (TLS: before
     // encryption and after decryption): running totals.
     uint64_t bytesSent() const { return _link.bytesSent(); }
@@ -597,6 +609,8 @@ private:
     mq_time_t _stateSince = 0;
     mq_time_t _reconnectAt = 0;
     mq_time_t _reconnectDelay = 0;
+    char _serverReference[MQ_SERVER_REFERENCE_MAX] = {0};
+    void keepServerReference(uint8_t reasonCode, const MqttProperties* properties);
 
     // The connection has stayed up for MQ_RECONNECT_STABLE_MS. Decided WHILE
     // it is up, on the poll, rather than by subtracting at the moment it

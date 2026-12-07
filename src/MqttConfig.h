@@ -268,6 +268,16 @@ struct MqttClientConfig {
     // application with an operator standing next to it, not a default.
     mq_time_t rejectedCredentialsRetryMs = 300000;
 
+    // A SERVER THAT SAID "NOT NOW" IS NOT ASKED AGAIN AT ONCE. After a CONNACK
+    // of 0x89 Server Busy the next wait is drawn from at least busyBackoffMs
+    // (full jitter, as every reconnect); after 0x9F Connection Rate Exceeded
+    // or 0x97 Quota Exceeded, from at least rateBackoffMs. A fleet that comes
+    // back together and is told the server is busy spreads itself over that
+    // instead of asking again inside the second - the storm a server says it
+    // cannot take. The doubling carries on from there.
+    mq_time_t busyBackoffMs = 5000;
+    mq_time_t rateBackoffMs = 30000;
+
     // HOW LONG TO WAIT FOR A QoS>0 ACKNOWLEDGEMENT BEFORE GIVING UP ON IT.
     //
     // NOT A RETRANSMISSION TIMER. Nothing is ever resent:

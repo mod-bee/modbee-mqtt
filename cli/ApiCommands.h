@@ -50,6 +50,7 @@ static const ApiCommand kApiCommands[] = {
     {"sparkplug-nodes", "set", "Sparkplug.SetValues", ""},
     {"sparkplug-nodes", "device", "Sparkplug.SetDeviceState", ""},
     {"sparkplug-nodes", "rebirth", "Sparkplug.RebirthEdgeNode", ""},
+    {"sparkplug-nodes", "tune", "Sparkplug.TuneEdgeNode", ""},
     {"sparkplug-nodes", "watch", "Sparkplug.WatchEdgeNodes", ""},
     {"sparkplug-devices", "put", "Sparkplug.PutDevice", ""},
     {"sparkplug-devices", "delete", "Sparkplug.DeleteDevice", ""},

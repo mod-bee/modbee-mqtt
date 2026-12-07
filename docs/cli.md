@@ -441,6 +441,7 @@ modbee-mqtt messages consume --group console --filters 'plant/#' --count 10
 | `modbee-mqtt sparkplug-nodes set` | `Sparkplug.SetValues` | - |
 | `modbee-mqtt sparkplug-nodes device` | `Sparkplug.SetDeviceState` | - |
 | `modbee-mqtt sparkplug-nodes rebirth` | `Sparkplug.RebirthEdgeNode` | - |
+| `modbee-mqtt sparkplug-nodes tune` | `Sparkplug.TuneEdgeNode` | - |
 | `modbee-mqtt sparkplug-nodes watch` | `Sparkplug.WatchEdgeNodes` | - |
 | `modbee-mqtt sparkplug-devices put` | `Sparkplug.PutDevice` | - |
 | `modbee-mqtt sparkplug-devices delete` | `Sparkplug.DeleteDevice` | - |

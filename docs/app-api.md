@@ -162,7 +162,7 @@ call.on('data', (down) => {
 | **The group outlives its instances** | With none connected, a named group keeps collecting, and what waited arrives marked `replay` when one is back. One nobody opens for `expiry_seconds` (a day by default) is dropped |
 | **And the server, with `sessions: store: file`** | A named group and every message it holds that nobody has acknowledged are kept beside the sessions (`groups.db`), and a QoS 1 or 2 device's acknowledgement waits until its message is written - so a restart, an upgrade or modbee killed outright loses none of them. After it the group is collecting again before any instance opens it, and what it held arrives marked `replay` and `redelivered` (the server cannot know which had been sent). Without it, a restart starts every group afresh. A stream of its own (`group: ""`) is never kept |
 | **The group must take it** | A group holding `api.max-queued` messages (100,000) refuses more: a device publishing at QoS 1 or 2 is told `0x97` Quota exceeded and keeps the message to send again; QoS 0 is dropped and counted. With `on_full: ON_FULL_DROP`, it is dropped instead |
-| **Flow** | An instance is given at most `max_in_flight` unacknowledged messages at once (1000 by default); acknowledge to get more |
+| **Flow** | An instance is given at most `max_in_flight` unacknowledged messages at once (1000 by default), and at most `max_in_flight_bytes` of them in bytes (topic and payload; 0: no byte limit); acknowledge to get more. Several groups of one process can share one byte limit: `budget` names it and `budget_bytes` sizes it - births of megabytes cannot pile up past the memory the application has. An instance always has one in flight, so a message larger than either still goes |
 | **Not now** | `retry` with an `after_ms` sends one again later, to any instance |
 
 Each delivery says who published it, which a device cannot fake: its
@@ -235,6 +235,7 @@ Sparkplug is kept once, here: your application needs no Sparkplug codec of its o
 | **A value's quality** | `SetValues` takes a `Quality` property with a value (Int32: 192 Good, 0 Bad, 500 Stale - the codes Sparkplug allows), when it changes: a point whose read failed goes Bad and its device stays born. Published with the value in its NDATA or DDATA - a change of quality alone is news, whatever the deadband - and in every data message while it is not Good; kept with it as history; in the next birth; and kept across a restart. Any other property, `metadata`, or another quality code is `refused` ("name: why"), never dropped |
 | **Properties in the births** | `SparkplugMetricDeclaration.properties`: Description, Format, readOnly, keys of your own - any type a property can be, PropertySets too, as long as they are (nothing cut) - published in every NBIRTH or DBIRTH beside engUnit (`units`), engLow / engHigh (`low` / `high`) and Quality. Not `Quality` (a value's), nor a key `units`, `low` or `high` already gives: `INVALID_ARGUMENT` |
 | **Devices, changed while it runs** | `Sparkplug.PutDevice` adds a device, or replaces its metrics, in the session the node has: its DDEATH if it was born, then a DBIRTH with what it is now - the same bdSeq, new aliases from the node's one counter (never one an old declaration used), the values of metrics kept with the same name and datatype. Born unless `SetDeviceState` took it offline. `DeleteDevice`: its DDEATH, and it is gone. `PutEdgeNode` again with the same connection, group, node and primary host does the same for every device it changes, and a change to the node's own metrics or `templates` is a rebirth in the session (NBIRTH and every DBIRTH, the same bdSeq), as a host's Rebirth is; deadbands, `history_first` and the history settings need no birth. A Template definition a device needs that the node lacks is in the NBIRTH only: `PutDevice` with it births the node again. What was kept of a metric removed, or declared again as another datatype, is dropped and counted in `history_lost`; of every other metric it goes after the new birth, in its order, with its timestamps. A rebirth while history is being sent - a host's, `RebirthEdgeNode`, a redeclaration - withdraws the data still queued, as Sparkplug requires: what was sent and not yet confirmed goes again after the new birth, so a value may arrive twice, never not at all. Live data withdrawn this way is not sent again: the birth carries each metric's current value |
+| **Tuned while it runs** | `Sparkplug.TuneEdgeNode` changes how fast it sends what it kept (`history_rate`), how much it keeps (`history_max`, `history_max_bytes`, `history_max_age_ms`) and its `replay_window`, on the node as it runs: no birth, its devices untouched (`PutEdgeNode` would replace them). Twenty gateways back at once can be told to send their history slower, and faster again once the platform has caught up |
 | **Store and forward's limits** | What it keeps while not born is at most `history_max` values (100000), `history_max_bytes` bytes and `history_max_age_ms` old (0: no limit of that kind). Past one, the oldest go - samples first, `history_first`'s only when no sample is left - counted in `history_lost`, with a line in the server's log when dropping starts (and when what it kept is empty again) and `history_dropping` in `GetEdgeNode` and `WatchEdgeNodes`. `history_bytes`: what it takes on disk. In the state directory's `outbox.db`, not encrypted: protect the data folder |
 | **History and live data** | Once born, what it kept goes out at `history_rate` values a second (1000; 0: as fast as the link takes it), at most 64 a message; live values never wait behind it - `SetValues` publishes them at once. Live values are kept until their delivery is proven (the replay window: from twice its metrics, at least 4096, growing as values flow up to `replay_window` or `sparkplug: replay-window-max`; `replay_lost` counts any let go; `replay_size`, `replay_held`, `replay_written` say what it is doing). `values_sent` and `values_kept` count what `SetValues` published and kept; `set_values_wait` and `set_values_run` time its last 1,024 calls, and written to the disk only if one waits 5 s unproven ([what is written](kafka.md#what-is-written-to-the-disk)). Several values of one metric in one `SetValues` (a second of a fast tag) each go, in order, with their own timestamps, in one data message where they fit; each is held to the deadband, and "the same value again" is not sent, against the one before it; the metric's current value is the last one given; `sent` counts what was published. A declaration with `history_first` (an event: a rule's notification, a link failing) drains before the rest, oldest first in each |
 | **Watching** | `Sparkplug.WatchEdgeNodes`: every change of the edge nodes named (all, for none) as it happens - born, its primary host, births, bdSeq, devices online, `history_dropping`, a `deleted` one - and their history's counts at most once a second, starting with each one's state now; its spec without metrics or templates (`GetEdgeNode` has them). A server stream, ended by cancelling it; `modbee-mqtt sparkplug-nodes watch` |
@@ -280,7 +281,7 @@ preference, the client id, login, TLS, keep-alive, session, Will.
 | | |
 | --- | --- |
 | **Failover** | An attempt that fails moves to the next server. Connected to any but the first, it checks the first every `primary_check_seconds` (60) and goes back to it once it answers; when going back did not last, it checks half as often each time (a load balancer that takes TCP for a broker that is down does not move the connection every minute) |
-| **Reconnecting** | As the library's own client does: a backoff from 1 s doubling to 60 s, each wait drawn at random from all of it (full jitter, so a site's gateways do not come back in step after an outage), started afresh only after a connection that stayed up 30 s - a broker that accepts and drops at once is not asked again every moment. `0x97` quota exceeded and `0x9F` connection rate exceeded wait at least a minute |
+| **Reconnecting** | As the library's own client does: a backoff from 1 s doubling to 60 s, each wait drawn at random from all of it (full jitter, so a site's gateways do not come back in step after an outage), started afresh only after a connection that stayed up 30 s - a broker that accepts and drops at once is not asked again every moment. `0x97` quota exceeded and `0x9F` connection rate exceeded wait at least a minute; `0x89` Server Busy between 2.5 and 5 s, never at once. `0x9C` Use Another Server or `0x9D` Server Moved with a Server Reference (in the CONNACK, or a DISCONNECT): the next attempt goes there, soon, and is said in the log - then back to its `servers` as before |
 | **Kept** | Written to `connections.json` in `api.state-directory` (`/var/lib/modbee`), readable by the server's user only, and opened again when the server starts. `Put` again with a change reconnects; with none, nothing happens. `Delete` closes and forgets it |
 | **Messages in** | A `Consume` stream with `connection` set to its id: the group's filters become the connection's subscriptions, and what the other broker sends arrives as any delivery does, its `connection` set |
 | **Messages in, at load** | Read as fast as the other broker sends them. While a group on the connection that refuses when full (`ON_FULL_REFUSE`, the default) is full - your application is behind - the connection **stops reading**: what it is behind by waits where it is kept, in the other broker's queue for the session, or in Kafka for a link over Kafka, and is read when the group has room. Nothing is taken and dropped. A group with `ON_FULL_DROP` never holds a connection back. A group kept on disk whose writer has fallen behind counts as full until it catches up. `ConnectionInfo.reading_held` says it is holding back now, `read_holds` and `read_held_ms` how often and for how long |
@@ -435,6 +436,28 @@ curl -X POST localhost:9464/v1/sessions/pump-1:kick
 
 ---
 
+### Adopting a running server
+
+An application that starts the server itself need not stop it when the
+application restarts - an update, a crash - and every device with it. The
+server keeps running when what started it goes (a hang-up does not stop it);
+its devices stay connected, logins it has answered before are let in from
+what it kept (`stale-for`), and a named consumer group keeps what arrives
+until a member opens it again. So an application coming back:
+
+1. Calls `Hello` on the server's API. Same `server_version` as it would start,
+   and the `run_id` it last saw (or simply the server it expects, by
+   `server_id`): **take it over** - `Attach`, `Authority.Serve`, its `Consume`
+   groups, its watches - and nothing restarts. Another version, or a server
+   that does not answer: stop it (SIGTERM; it writes what it keeps) and start
+   the new one.
+2. Starts the server so it is not stopped with the application: in its own
+   session (`setsid`, Node's `detached: true` with its own output files), and
+   in a container under an init (`tini`, `--init`) rather than as a child of
+   the application's PID 1 - or as its own service or container.
+
+`Hello` says this run: `pid`, `started_ms`, `run_id` (new at every start).
+
 ## Logins decided by your application
 
 ```yaml
@@ -474,6 +497,19 @@ waits on your application.
 
 While a CONNECT is asked, nothing waits: that connection is parked until the
 answer comes, and every other connection carries on.
+
+**As many at once as your application takes.** `open` may say how many
+questions an instance takes unanswered (`max_in_flight` - its pool of
+database connections, say); the rest wait in the server, **those through a
+[named listener](#named-listeners) first** - a gateway's link is never kept
+waiting behind a herd of devices on the main ports - then in the order they
+came. One whose time (`timeout-ms`) runs out while it waits is never asked;
+one asked whose time runs out is **withdrawn** (`AuthorityDown.withdrawn`,
+its id): skip the work, the client has been told 0x88 and an answer still
+sent is ignored. Too busy to check now? Answer `REFUSAL_BUSY`: the client is
+told `0x89` Server Busy and comes back; it is never kept, and an answer kept
+from before still serves. `Admin.Stats` says how many wait, how many were
+withdrawn or answered busy, and how long answers take (p50, p99).
 
 ### The answer
 
@@ -545,6 +581,7 @@ A platform's shapes, as an example:
 | Several instances connected | Questions are dealt round them |
 | An instance stops with questions it has not answered | They are asked of another, once |
 | It comes back | It is asked again as before |
+| The server restarts | With `--data`, the answers kept are written once at a clean stop (`authority.keep`, 0600: it holds salted password hashes) and read back at the start, less the time it was down: the devices coming back are answered from them, not asked of your application all at once |
 
 ```yaml
 authentication:
@@ -553,6 +590,7 @@ authentication:
     stale-for: 86400         # seconds an expired answer still serves while your application is away
     cache-size: 1000000      # answers kept, whole server
     max-pending: 10000       # CONNECTs waiting for an answer at once; one more is told 0x89 Server busy (3.1.1: 3)
+                             # (a named listener's have a quarter more beside it)
 ```
 
 ### Changing a login while it is connected
