@@ -1185,17 +1185,7 @@ void MqttClient::handlePublish(const MqttPacket& packet) {
                                  ? &MQ_PROPERTIES(packet, publish) : nullptr;
         _status.received++;
 
-        // Handles first, then the callback. A caller that polls and a caller
-        // that registers a handler must see the same message, and the polled
-        // copy has to be in place before application code runs - a handler
-        // that reads its own handle would otherwise see the previous message.
-        _topics.noteMessage(message.topic, message.payload);
-        bool taken = false;
-        for (MqttClientHook* hook = _hooks; hook != nullptr && !taken;
-             hook = hook->_nextHook) {
-            taken = hook->message(message);
-        }
-        if (!taken && _onMessage) _onMessage(_messageContext, message);
+        dispatchMessage(message);
     }
 
     // --- Acknowledge ---
@@ -2168,6 +2158,24 @@ MqttResult MqttClient::unsubscribe(const char* filter,
     op.onComplete = onComplete;
     op.context = context;
     return _operations.add(op);
+}
+
+// Handles first, then the callback. A caller that polls and a caller that
+// registers a handler must see the same message, and the polled copy has to be
+// in place before application code runs - a handler that reads its own handle
+// would otherwise see the previous message.
+void MqttClient::dispatchMessage(const MqttMessage& message) {
+    _topics.noteMessage(message.topic, message.payload);
+    bool taken = false;
+    for (MqttClientHook* hook = _hooks; hook != nullptr && !taken; hook = hook->_nextHook) {
+        taken = hook->message(message);
+    }
+    if (!taken && _onMessage) _onMessage(_messageContext, message);
+}
+
+void MqttClient::handOn(const MqttMessage& message) {
+    _status.received++;
+    dispatchMessage(message);
 }
 
 // DISCONNECT WITH WILL MESSAGE AT 3.1.1, which has no such reason code: the

@@ -68,8 +68,11 @@ public:
     void configure(size_t buckets, size_t reserveEntries);
     bool configured() const { return !_heads.empty(); }
 
-    void add(uint32_t session, const std::string& filter);
-    void remove(uint32_t session, const std::string& filter);
+    // `tell`: the observer hears of it (other shards route to this one for
+    // it). A shard-local session's filters are not told: they match only
+    // what is published on this shard (MqttBrokerSession::shardLocal).
+    void add(uint32_t session, const std::string& filter, bool tell = true);
+    void remove(uint32_t session, const std::string& filter, bool tell = true);
 
     // Appends every session that MIGHT have a filter matching the topic.
     // May repeat a session; the caller removes repeats.

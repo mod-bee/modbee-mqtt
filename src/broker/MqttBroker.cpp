@@ -972,11 +972,23 @@ size_t MqttBroker::publishForwarded(const MqttBrokerRouted& message, size_t* dro
     }
     size_t dropped = 0;
     _routingConfirm = message.confirm;
+    _routingForwarded = true;
     const size_t matched = route(message.topic, message.payload, message.qos,
                                  message.retain, properties, nullptr, &dropped);
+    _routingForwarded = false;
     _routingConfirm = 0;
     if (droppedOut) *droppedOut = dropped;
     return matched;
+}
+
+// A shard-local session (MqttBrokerConfig::shardLocalLogins): its login is one
+// of them, and its client id names a shard - "local-s<k>-...".
+bool MqttBroker::shardLocalFor(const std::string& owner, const std::string& clientId) const {
+    if (_config.shardLocalLogins.empty() || clientId.compare(0, 7, "local-s") != 0) return false;
+    for (const std::string& name : _config.shardLocalLogins) {
+        if (name == owner) return true;
+    }
+    return false;
 }
 
 uint64_t MqttBroker::openDeferred(MqttBrokerConnection& connection, uint16_t packetId,
@@ -1272,6 +1284,9 @@ bool MqttBroker::restoreSession(const MqttBrokerSessionImage& image) {
     session->version = image.version;
     session->expiryInterval = image.expiryInterval;
     session->setOwner(image.owner);
+#if defined(MQTT_PLATFORM_HOST)
+    session->shardLocal = shardLocalFor(image.owner, session->clientId());    // before its filters come back
+#endif
     session->connected = false;
 
     const mq_time_t now = mq_millis();
@@ -3299,6 +3314,10 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
     session->traffic.connects++;
 #endif
     session->setOwner(owner);
+#if defined(MQTT_PLATFORM_HOST)
+    // Before its first subscription: a resumed one has its filters already, added the way it was then.
+    if (session->subscriptionCount() == 0) session->shardLocal = shardLocalFor(owner, session->clientId());
+#endif
     session->retainedLimit = retainedLimit;
     session->connectionSlot = (uint32_t)(&connection - _connections.data());
 #if defined(MQTT_PLATFORM_HOST)
@@ -3618,6 +3637,11 @@ size_t MqttBroker::route(const MqttSpan& topic, const MqttSpan& payload,
     for (size_t candidate = 0; candidate < _routeCandidates.size(); candidate++) {
         MqttBrokerSession& session = _sessions[_routeCandidates[candidate]];
         if (!session.inUse()) continue;
+#if defined(MQTT_PLATFORM_HOST)
+        // Sent only what was published on its own shard: another shard's
+        // copy went to that shard's session of the same connection.
+        if (_routingForwarded && session.shardLocal) continue;
+#endif
 
         // One copy per session, carrying the highest QoS of the matching
         // subscriptions [V5:MQTT-3.3.4-2] and the identifiers of all of them
@@ -4825,6 +4849,12 @@ void MqttBroker::handleSubscribe(MqttBrokerConnection& connection,
                     // at subscribe time [V5:4.8.2]: "Shared Subscriptions do
                     // not receive retained messages".
                     if (isShared) sendRetained[index] = false;
+#if defined(MQTT_PLATFORM_HOST)
+                    // Every shard holds every retained message, and a
+                    // connection has a shard-local session on each: shard
+                    // 0's alone is sent them, or each came once per shard.
+                    if (session->shardLocal && _config.shardIndex != 0) sendRetained[index] = false;
+#endif
                 } else {
                     // Past its subscription quota: counted and said, as a
                     // refusal by the permission hook is - it was neither.

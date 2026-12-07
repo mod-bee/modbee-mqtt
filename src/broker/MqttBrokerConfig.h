@@ -98,6 +98,17 @@ struct MqttBrokerConfig {
     // are reserved as they are used unless reserveUpFront. A board's broker
     // uses none of it.
     std::vector<std::string> deepQueueLogins;
+    // SHARD-LOCAL SESSIONS. A session of one of these logins whose client id
+    // is "local-s<k>-..." (and so lives on shard k) is sent only what is
+    // published on its own shard, and its filters are not told to the other
+    // shards; only shard 0's is sent retained messages when it subscribes. A
+    // server's own connection to itself opens one on every shard: each shard
+    // then delivers its own publishers' messages, where one session took
+    // every shard's - the busiest shard, twice the others. Each publisher is on
+    // one shard, so its messages still come in order.
+    std::vector<std::string> shardLocalLogins;
+    // This broker's place among a multi-core server's (ShardedBroker sets it).
+    uint32_t shardIndex = 0;
     size_t deepQueueMessages = 0;
     size_t deepQueueBytes = 0;
     // And their subscriptions, when more than maxSubscriptionsPerSession: a

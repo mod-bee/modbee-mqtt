@@ -599,6 +599,11 @@ public:
     // Its queue is a deep one (MqttBrokerConfig::deepQueueLogins): kept when
     // the broker's limits change for every other session.
     bool deepQueue = false;
+    // SHARD-LOCAL (MqttBrokerConfig::shardLocalLogins): it is sent only what
+    // is published on this shard, and its filters are not told to the others.
+    // Set before its first subscription and never while it has one - what was
+    // added one way is removed the same way.
+    bool shardLocal = false;
     void setPooled(bool pooled) {
         if (pooled == _pooled) return;
         _pooled = pooled;

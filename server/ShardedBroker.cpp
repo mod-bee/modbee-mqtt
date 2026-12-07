@@ -542,13 +542,15 @@ void RemoteRelease::release(MqttTransport* transport) {
 
 uint32_t ShardedBroker::ownerOf(const uint8_t* identifier, size_t length, size_t shards) {
     if (shards <= 1) return 0;
-    // An identifier THIS server assigned names its shard: "auto-s<k>-...".
-    static const char kAssigned[] = "auto-s";
-    const size_t prefix = sizeof kAssigned - 1;
-    if (length > prefix && std::memcmp(identifier, kAssigned, prefix) == 0) {
+    // An identifier THIS server assigned names its shard: "auto-s<k>-...";
+    // so does a shard-local session's, "local-s<k>-..." (its own connection
+    // to itself, one on every shard: MqttBrokerConfig::shardLocalLogins).
+    for (const char* named : {"auto-s", "local-s"}) {
+        const size_t prefix = std::strlen(named);
+        if (length <= prefix || std::memcmp(identifier, named, prefix) != 0) continue;
         uint32_t shard = 0;
         size_t at = prefix;
-        while (at < length && identifier[at] >= '0' && identifier[at] <= '9') {
+        while (at < length && identifier[at] >= '0' && identifier[at] <= '9' && shard < 1000000) {
             shard = shard * 10 + (uint32_t)(identifier[at] - '0');
             at++;
         }
@@ -1168,6 +1170,7 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
         s.config = config.broker;
         std::snprintf(s.prefix, sizeof s.prefix, "auto-s%u-", s.index);
         s.config.assignedIdPrefix = s.prefix;
+        s.config.shardIndex = s.index;
         // The pools grow when max connections is raised (changeListeners).
         const size_t pool = s.config.maxConnections;
 

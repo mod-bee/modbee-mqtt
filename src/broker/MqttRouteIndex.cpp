@@ -51,7 +51,7 @@ uint32_t MqttRouteIndex::keyOfFilter(const std::string& filter) {
     return keyOf(false, data, filter.size());
 }
 
-void MqttRouteIndex::add(uint32_t session, const std::string& filter) {
+void MqttRouteIndex::add(uint32_t session, const std::string& filter, bool tell) {
     if (_heads.empty()) return;
     uint32_t entry;
     if (_free != kNone) {
@@ -68,10 +68,10 @@ void MqttRouteIndex::add(uint32_t session, const std::string& filter) {
     _pool[entry].next = _heads[bucket];
     _heads[bucket] = entry;
     _entries++;
-    if (_observer) _observer(_observerContext, key, +1);
+    if (_observer && tell) _observer(_observerContext, key, +1);
 }
 
-void MqttRouteIndex::remove(uint32_t session, const std::string& filter) {
+void MqttRouteIndex::remove(uint32_t session, const std::string& filter, bool tell) {
     if (_heads.empty()) return;
     const uint32_t key = keyOfFilter(filter);
     const size_t bucket = key & _mask;
@@ -87,7 +87,7 @@ void MqttRouteIndex::remove(uint32_t session, const std::string& filter) {
             _pool[gone].next = _free;
             _free = gone;
             if (_entries > 0) _entries--;
-            if (_observer) _observer(_observerContext, key, -1);
+            if (_observer && tell) _observer(_observerContext, key, -1);
             return;
         }
         link = &candidate.next;

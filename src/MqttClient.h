@@ -438,6 +438,13 @@ public:
     // --- Handlers ---
     void onMessage(MqttMessageFn handler, void* context);
 
+    // A message another client received for this one - a second link to the
+    // same server, the subscriptions copied - handed to this client's hooks
+    // and handler exactly as one it received itself: counted, kept for
+    // message(), offered to every hook, then the handler. The other client
+    // acknowledged it already. On the caller's thread, the one that polls.
+    void handOn(const MqttMessage& message);
+
     // No completion handler is called with `context` again: what it queued
     // still goes, and concludes without a call. For an object that passed
     // itself as the context and is being destroyed while this client lives on.
@@ -646,6 +653,7 @@ private:
 
     // disconnect()/restart() with MQ_REASON_DISCONNECT_WITH_WILL at 3.1.1.
     void sendWillAt311(uint8_t reasonCode);
+    void dispatchMessage(const MqttMessage& message);   // to the hooks, then the handler
     // Topics by number, and the state a polled reader watches. Its own type
     // since the API review: a registry of topics with counters attached is a
     // self-contained idea, and MqttClient had enough to do.

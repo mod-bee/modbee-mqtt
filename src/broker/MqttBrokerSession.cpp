@@ -95,6 +95,9 @@ void MqttBrokerSession::adopt(const MqttSpan& clientId) {
 #endif
     will.clear();
     clearSubscriptions();
+#if defined(MQTT_PLATFORM_HOST)
+    shardLocal = false;      // after its filters left the way they came
+#endif
     clearInbound();
     for (size_t index = 0; index < _queue.size(); index++) discard(_queue[index]);
     _queueExtent = 0;
@@ -128,6 +131,9 @@ void MqttBrokerSession::release() {
     connectionSlot = kNoConnection;
     will.clear();
     clearSubscriptions();
+#if defined(MQTT_PLATFORM_HOST)
+    shardLocal = false;      // after its filters left the way they came
+#endif
     clearInbound();
     for (size_t index = 0; index < _queue.size(); index++) discard(_queue[index]);
     _queueExtent = 0;
@@ -204,7 +210,7 @@ bool MqttBrokerSession::addSubscription(const MqttSpan& filter, uint8_t options,
     // A replacement keeps its filter text, so its place in the routing index
     // is unchanged; only a new filter is added.
     if (_routes && !replacedExisting) {
-        _routes->add(_self, entry.effective);
+        _routes->add(_self, entry.effective, !shardLocal || entry.shared());
         if (entry.shared()) _routes->shareMembership(entry.shareName, entry.effective, +1);
     }
     if (_journal) _journal->subscriptionAdded(*this, entry);
@@ -223,7 +229,7 @@ bool MqttBrokerSession::removeSubscription(const MqttSpan& filter) {
 #if defined(MQTT_PLATFORM_HOST)
     if (_routes) {
         const MqttBrokerSubscription& leaving = _subscriptions[(size_t)index];
-        _routes->remove(_self, leaving.effective);
+        _routes->remove(_self, leaving.effective, !shardLocal || leaving.shared());
         if (leaving.shared()) _routes->shareMembership(leaving.shareName, leaving.effective, -1);
     }
 #endif
@@ -259,7 +265,7 @@ void MqttBrokerSession::clearSubscriptions() {
     if (_routes) {
         for (size_t index = 0; index < _subscriptionsUsed; index++) {
             const MqttBrokerSubscription& leaving = _subscriptions[index];
-            _routes->remove(_self, leaving.effective);
+            _routes->remove(_self, leaving.effective, !shardLocal || leaving.shared());
             if (leaving.shared()) _routes->shareMembership(leaving.shareName, leaving.effective, -1);
         }
     }

@@ -709,6 +709,9 @@ int cmdServe(int argc, char** argv) {
     // node's data, a group's connection held back while its application is
     // behind) queue deeper than a device: 100,000 messages, 256 MB, their own.
     config.broker.deepQueueLogins.push_back(internalUser);
+    // And a session of it on each shard, for each of those connections, each
+    // taking that shard's publishers' messages (MqttBrokerConfig::shardLocalLogins).
+    config.broker.shardLocalLogins.push_back(internalUser);
     config.broker.deepQueueMessages = (size_t)b.internalQueue;
     if (b.internalQueueBytes < 0) {
         const unsigned long long quarter = server_os::usableMemoryBytes() / 4;
@@ -858,6 +861,7 @@ int cmdServe(int argc, char** argv) {
             where.hasLogin = internalLogin;
             where.user = internalUser;
             where.password = internalPassword;
+            where.shards = (uint32_t)server.shardCount();
             return where.port != 0;
         });
 #if defined(MODBEE_HAVE_KAFKA)

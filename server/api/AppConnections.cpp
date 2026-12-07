@@ -802,6 +802,27 @@ struct AppConnections::Connection {
         void sessionEstablished(bool) override { connection->owner->subscribeFilters(*connection, true); }
     } filters;
     MqttClient client;
+    // THIS SERVER, A SESSION ON EVERY SHARD. `client`'s is shard 0's
+    // ("local-s0-<id>"); one more client a shard takes what that shard's
+    // publishers send (MqttBrokerConfig::shardLocalLogins), each message handed
+    // on to `client` (MqttClient::handOn), so every hook - the host's, the
+    // edge node's - sees it as its own. Their subscriptions are `client`'s,
+    // copied (copySubscriptions); no Will, nothing published. One session took
+    // every shard's messages, and the shard that held it did the delivering
+    // for all of them: twice the others' work at a platform's storm.
+    struct Receiver {
+        Connection* main = nullptr;
+        std::unique_ptr<MqttTransport> transport;     // before the client: it goes after it
+        std::string clientId;
+        MqttClient client;
+        std::vector<std::pair<std::string, uint8_t>> copied;    // filter and options, as asked of it
+        static void got(void* context, const MqttMessage& message) {
+            static_cast<Receiver*>(context)->main->client.handOn(message);
+        }
+    };
+    std::vector<std::unique_ptr<Receiver>> receivers;
+    std::string ownId;                         // its client id on shard 0, "local-s0-..."
+    Clock::time_point copiedAt;
 
     AppConnectionState state = AppConnectionState::Connecting;
     uint32_t serverIndex = 0;
@@ -1193,6 +1214,7 @@ void AppConnections::run() {
         for (auto& one : _connections) {
             service(*one.second);
             if (one.second->client.moreToRead()) more = true;
+            for (const auto& r : one.second->receivers) more = more || r->client.moreToRead();
         }
         guard.lock();
         if (more || !_commands.empty() || _quit) continue;
@@ -1210,6 +1232,10 @@ void AppConnections::run() {
             const MqttTransport* transport = one.second->transport.get();
             const int handle = transport ? transport->waitHandle() : -1;
             if (handle >= 0) ready.watch(handle, false);
+            for (const auto& r : one.second->receivers) {
+                const int more = r->transport ? r->transport->waitHandle() : -1;
+                if (more >= 0) ready.watch(more, false);
+            }
         }
         ready.wait(5);
         guard.lock();
@@ -1235,13 +1261,21 @@ void AppConnections::open(Connection& c) {
         connection.password.assign(c.spec.password.begin(), c.spec.password.end());
         connection.hasPassword = true;
     }
+    c.receivers.clear();
+    uint32_t shards = 1;
     if (c.spec.thisServer) {
         ThisServer where;
         if (_thisServer && _thisServer(where)) {
             c.here = AppEndpoint{where.host, where.port};
             c.hereTls = where.tls;
             loginOf(where, connection);
+            shards = where.shards;
         }
+    }
+    if (shards > 1) {
+        // Named for its shard: "local-s0-<its client id, or its id>".
+        c.ownId = "local-s0-" + (c.spec.clientId.empty() ? c.spec.id : c.spec.clientId);
+        connection.clientId = c.ownId.c_str();
     }
     if (c.spec.kafka) {
         // Its own broker, bridged to Kafka: made now (or kept, its link unchanged).
@@ -1324,8 +1358,69 @@ void AppConnections::open(Connection& c) {
     c.state = AppConnectionState::Connecting;
     c.nextAttempt = Clock::now();
     c.filtersChanged = true;
+    for (uint32_t shard = 1; shard < shards; shard++) openReceiver(c, shard, connection, behaviour);
     startHost(c);
     startEdgeNode(c);
+}
+
+// One more session of a connection to this server, on `shard` (Connection::Receiver).
+void AppConnections::openReceiver(Connection& c, uint32_t shard, const MqttConnectionConfig& main,
+                                  const MqttClientConfig& mainBehaviour) {
+    std::unique_ptr<Connection::Receiver> r(new Connection::Receiver());
+    r->main = &c;
+    r->clientId = "local-s" + std::to_string(shard) + c.ownId.substr(std::strlen("local-s0"));
+    MqttConnectionConfig connection = main;
+    connection.clientId = r->clientId.c_str();
+    connection.will.enabled = false;           // the host's STATE is the main session's
+    connection.host = c.here.host.c_str();
+    connection.port = c.here.port;
+    MqttClientConfig behaviour = mainBehaviour;
+    behaviour.autoReconnect = true;            // its own: always this server, always this shard
+    behaviour.queueCapacity = 256;             // its subscriptions, nothing else
+#if MQTT_TLS_SOCKETS
+    if (c.hereTls) {
+        MqttTlsTransport* tls = new MqttTlsTransport();
+        tls->setInsecureNoCertificateValidation();     // this server, over loopback
+        tls->configure(c.here.host.c_str(), c.here.port);
+        r->transport.reset(tls);
+    } else
+#endif
+    {
+        MqttTcpTransport* tcp = new MqttTcpTransport();
+        tcp->configure(c.here.host.c_str(), c.here.port);
+        r->transport.reset(tcp);
+    }
+    r->client.begin(*r->transport, connection, behaviour);
+    r->client.onMessage(&Connection::Receiver::got, r.get());
+    r->client.connect();
+    c.receivers.push_back(std::move(r));
+}
+
+// The main session's subscriptions, on every other shard's: what a hook
+// subscribed (the host's, the edge node's, the groups' filters), as it asked.
+// A client keeps its own and makes them again after a reconnect.
+void AppConnections::copySubscriptions(Connection& c) {
+    const MqttSession& session = c.client.session();
+    std::vector<std::pair<std::string, uint8_t>> want;
+    for (size_t i = 0; i < session.subscriptionCount(); i++) {
+        const MqttStoredSubscription* held = session.subscriptionAt(i);
+        if (held == nullptr) continue;
+        want.emplace_back(std::string((const char*)held->filter.data(), held->filter.size()), held->options);
+    }
+    for (std::unique_ptr<Connection::Receiver>& r : c.receivers) {
+        if (r->copied == want) continue;
+        for (const auto& had : r->copied) {
+            bool kept = false;
+            for (const auto& w : want) kept = kept || w.first == had.first;
+            if (!kept) r->client.unsubscribe(had.first.c_str());
+        }
+        for (const auto& w : want) {
+            bool same = false;
+            for (const auto& had : r->copied) same = same || had == w;
+            if (!same) r->client.subscribeWithOptions(w.first.c_str(), w.second);
+        }
+        r->copied = want;
+    }
 }
 
 // ROWS THE OUTBOX COULD NOT READ, and dropped (ConnectionOutbox::next). They
@@ -1917,10 +2012,24 @@ void AppConnections::close(Connection& c) {
         c.edge.reset();
     }
     if (c.client.isConnected()) c.client.disconnect();
-    for (int pass = 0; pass < 20 && c.client.isConnected(); pass++) {
+    for (std::unique_ptr<Connection::Receiver>& r : c.receivers) {
+        if (r->client.isConnected()) r->client.disconnect();
+    }
+    for (int pass = 0; pass < 20; pass++) {
+        bool up = c.client.isConnected();
         c.client.poll();
+        for (std::unique_ptr<Connection::Receiver>& r : c.receivers) {
+            r->client.poll();
+            up = up || r->client.isConnected();
+        }
+        if (!up) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
+    for (std::unique_ptr<Connection::Receiver>& r : c.receivers) {
+        r->client.end();
+        if (r->transport) r->transport->end();
+    }
+    c.receivers.clear();
     c.client.end();
     if (c.transport) c.transport->end();
     if (c.probe) c.probe->end();
@@ -2089,6 +2198,14 @@ void AppConnections::service(Connection& c) {
     c.held = hold;
     c.client.holdReceive(hold);
     c.client.poll();
+    for (std::unique_ptr<Connection::Receiver>& r : c.receivers) {
+        r->client.holdReceive(hold);
+        r->client.poll();
+    }
+    if (!c.receivers.empty() && now - c.copiedAt >= std::chrono::milliseconds(50)) {
+        c.copiedAt = now;
+        copySubscriptions(c);
+    }
     if (c.stateReleasing && now >= c.stateReleaseAt) {
         c.stateReleasing = false;
         if (c.client.state() != MqttState::Idle) c.client.disconnect();

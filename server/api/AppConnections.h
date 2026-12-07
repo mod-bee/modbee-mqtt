@@ -314,6 +314,10 @@ struct AppLocalAddress {
     bool tls = false;
     bool hasLogin = false;
     std::string user, password;
+    // This server's shards: a connection to it holds a session on each
+    // (MqttBrokerConfig::shardLocalLogins), so each shard delivers its own
+    // publishers' messages. 1: one session.
+    uint32_t shards = 1;
 };
 
 // What makes a Kafka link's broker (server/kafka/KafkaLinks), where Kafka is
@@ -465,6 +469,9 @@ private:
 
     void run();
     void open(Connection& connection);
+    void openReceiver(Connection& connection, uint32_t shard, const MqttConnectionConfig& main,
+                      const MqttClientConfig& behaviour);
+    void copySubscriptions(Connection& connection);
     void close(Connection& connection);
     void service(Connection& connection);
     void subscribeFilters(Connection& connection, bool fresh);

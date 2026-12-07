@@ -19,6 +19,15 @@ minor version may change the API or the configuration, and says how here.
   id. Still settable, for a broker shared by several customers; the server's `max-sessions` and `max-retained` bound
   every login as before. **Changed on upgrade**: set them back to 8 and 1000 to keep the old limits.
 
+- **A connection to this server takes each shard's messages on that shard** (`this_server`: a Sparkplug host or edge
+  node on the server's own devices). It held one session, so every device's message went to the one shard holding
+  it, which did the delivering for all the others - twice the others' work at a platform's storm of 410 nodes, the
+  next limit at scale. It now holds a session on every shard (`local-s<k>-<client id>`, the internal login's,
+  "shard-local"): each is sent only what its own shard's devices publish, so each shard delivers its own, nothing
+  crosses between them for it, and a device's messages still come in order; retained messages once, through shard
+  0's. Measured at 10,000 Sparkplug messages a second through such a host: the server's CPU 1.6 cores to 1.0, p99
+  17-32 ms to 16 ms; at 4,100 the busiest shard 2.3 times the others to even.
+
 ### Fixed
 
 - **A CONNECT an application's authority refused, or had no answer for in time, was in no log**: the events left

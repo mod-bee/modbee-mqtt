@@ -948,6 +948,8 @@ private:
     MqttBrokerConfirmFn _onConfirm = nullptr;
     void* _confirmContext = nullptr;
     uint64_t _routingConfirm = 0;              // the confirm id of the message being routed
+    bool _routingForwarded = false;            // ...and it came from another shard (publishForwarded)
+    bool shardLocalFor(const std::string& owner, const std::string& clientId) const;
     // CONNECTIONS HELD BACK (heldBack), waiting for room rather than relisted
     // on every pass: that kept the thread from sleeping for as long as a
     // subscriber stayed behind - continuously, for one slow but alive. Put
