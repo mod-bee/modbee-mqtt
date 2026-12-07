@@ -990,6 +990,12 @@ struct ShardedBroker::ConnectRate : MqttAcceptLimit {
     std::atomic<uint32_t> perSecond{0};
     double tokens = 0;
     std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now();
+    // In progress (ShardedBrokerConfig::maxConnecting): counted whatever the
+    // cap, so a cap set or lifted while connections are in progress stays
+    // true; held: times one waited for room.
+    std::atomic<uint32_t> most{0};
+    std::atomic<uint32_t> connecting{0};
+    std::atomic<uint64_t> held{0};
 
     void set(uint32_t rate) {
         std::lock_guard<std::mutex> guard(lock);
@@ -998,6 +1004,28 @@ struct ShardedBroker::ConnectRate : MqttAcceptLimit {
         at = std::chrono::steady_clock::now();
     }
     bool take(mq_time_t& retryInMs) override {
+        const uint32_t cap = most.load(std::memory_order_relaxed);
+        uint32_t now = connecting.load(std::memory_order_relaxed);
+        do {
+            if (cap != 0 && now >= cap) {
+                // As soon as one is answered: a TLS handshake or a CONNECT is
+                // a millisecond or so.
+                retryInMs = 2;
+                held.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+        } while (!connecting.compare_exchange_weak(now, now + 1, std::memory_order_relaxed));
+        if (!takeRate(retryInMs)) {
+            connecting.fetch_sub(1, std::memory_order_relaxed);
+            return false;
+        }
+        return true;
+    }
+    void admitted() override {
+        uint32_t now = connecting.load(std::memory_order_relaxed);
+        while (now != 0 && !connecting.compare_exchange_weak(now, now - 1, std::memory_order_relaxed)) {}
+    }
+    bool takeRate(mq_time_t& retryInMs) {
         if (perSecond.load(std::memory_order_relaxed) == 0) return true;
         std::lock_guard<std::mutex> guard(lock);
         const double rate = perSecond.load(std::memory_order_relaxed);
@@ -1013,6 +1041,7 @@ struct ShardedBroker::ConnectRate : MqttAcceptLimit {
         return false;
     }
     void giveBack() override {
+        admitted();
         std::lock_guard<std::mutex> guard(lock);
         const double rate = perSecond.load(std::memory_order_relaxed);
         if (rate != 0) tokens = std::min(rate, tokens + 1);
@@ -1022,6 +1051,9 @@ struct ShardedBroker::ConnectRate : MqttAcceptLimit {
 ShardedBroker::ShardedBroker() : _connectRate(new ConnectRate()) {}
 
 uint32_t ShardedBroker::connectRate() const { return _connectRate->perSecond.load(); }
+uint32_t ShardedBroker::maxConnecting() const { return _connectRate->most.load(); }
+uint32_t ShardedBroker::connectingNow() const { return _connectRate->connecting.load(); }
+uint64_t ShardedBroker::connectsHeld() const { return _connectRate->held.load(); }
 
 ShardedBroker::~ShardedBroker() { stop(); }
 
@@ -1075,6 +1107,7 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
     _batchMicros = config.batchMicros;
     if (_running) return false;
     _connectRate->set(config.connectRate);
+    _connectRate->most = config.maxConnecting;
     size_t count = config.shards;
     if (count == 0) count = server_os::usableCpus();
 
@@ -1783,6 +1816,7 @@ bool ShardedBroker::changeListeners(const ListenerChange& change, std::string& e
     if (change.setQueueBytes) _maxQueuedBytes = change.queueBytes;
     if (change.setQueueBytesTotal) _maxQueuedBytesTotal = change.queueBytesTotal;
     if (change.setConnectRate) _connectRate->set(change.connectRate);
+    if (change.setMaxConnecting) _connectRate->most = change.maxConnecting;
     return true;
 }
 

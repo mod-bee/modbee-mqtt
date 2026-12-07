@@ -5,6 +5,7 @@
 
 #include "ServerOs.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +24,8 @@
     #include <sys/stat.h>
     #include <unistd.h>
     #include <pthread.h>
+    #include <sys/resource.h>
+    #include <climits>
     #if defined(__linux__)
         #include <sched.h>
         #include <sys/random.h>
@@ -61,7 +64,32 @@ bool replaceFile(const std::string& from, const std::string& to) {
 #endif
 }
 
+namespace {
+std::atomic<unsigned long long> g_stateWritten{0};
+}
+
+unsigned long long stateFilesWritten() { return g_stateWritten.load(std::memory_order_relaxed); }
+
+unsigned long long processWrittenBytes() {
+#if defined(__linux__)
+    std::ifstream io("/proc/self/io");
+    std::string key;
+    unsigned long long n = 0;
+    while (io >> key >> n) {
+        if (key == "write_bytes:") return n;
+    }
+    return 0;
+#elif defined(_WIN32)
+    IO_COUNTERS counters;
+    if (GetProcessIoCounters(GetCurrentProcess(), &counters)) return (unsigned long long)counters.WriteTransferCount;
+    return 0;
+#else
+    return 0;
+#endif
+}
+
 bool writeFileAtomically(const std::string& path, const std::string& data, std::string& error, int mode) {
+    g_stateWritten.fetch_add(data.size(), std::memory_order_relaxed);
     const std::string temporary = path + ".new";
 #if defined(_WIN32)
     (void)mode;
@@ -196,6 +224,74 @@ unsigned quotaCpus() {
 }
 } // namespace
 #endif
+
+#if defined(__linux__)
+namespace {
+// A memory.stat counter (`key`), 0 when it is not there.
+unsigned long long statOf(const char* file, const char* key) {
+    std::ifstream stat(file);
+    std::string name;
+    unsigned long long n = 0;
+    while (stat >> name >> n) {
+        if (name == key) return n;
+    }
+    return 0;
+}
+}  // namespace
+#endif
+
+bool containerMemory(unsigned long long& used, unsigned long long& limit) {
+    used = limit = 0;
+#if defined(__linux__)
+    // THE WORKING SET, as the kernel's OOM decision and Kubernetes see it:
+    // what is used less the file cache it can drop (inactive_file) - a
+    // container whose page cache filled it is not near being killed.
+    {
+        std::ifstream max("/sys/fs/cgroup/memory.max"), current("/sys/fs/cgroup/memory.current");
+        std::string text;
+        if (max >> text && text != "max" && current >> used) {
+            limit = std::strtoull(text.c_str(), nullptr, 10);
+            const unsigned long long cache = statOf("/sys/fs/cgroup/memory.stat", "inactive_file");
+            used = used > cache ? used - cache : 0;
+            return limit != 0;
+        }
+    }
+    {
+        std::ifstream max("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+            current("/sys/fs/cgroup/memory/memory.usage_in_bytes");
+        unsigned long long n = 0;
+        // v1 says "no limit" with a number near 2^63.
+        if (max >> n && n < (1ull << 60) && current >> used) {
+            limit = n;
+            const unsigned long long cache = statOf("/sys/fs/cgroup/memory/memory.stat", "total_inactive_file");
+            used = used > cache ? used - cache : 0;
+            return limit != 0;
+        }
+    }
+#endif
+    used = limit = 0;
+    return false;
+}
+
+unsigned long long raiseOpenFilesLimit() {
+#if defined(_WIN32)
+    return 0;
+#else
+    struct rlimit files;
+    if (getrlimit(RLIMIT_NOFILE, &files) != 0) return 0;
+    if (files.rlim_cur != files.rlim_max) {
+        struct rlimit raised = files;
+        raised.rlim_cur = files.rlim_max;
+#if defined(__APPLE__)
+        // macOS refuses more than OPEN_MAX for files (setrlimit(2)).
+        if (raised.rlim_cur == RLIM_INFINITY || raised.rlim_cur > (rlim_t)OPEN_MAX) raised.rlim_cur = (rlim_t)OPEN_MAX;
+#endif
+        if (setrlimit(RLIMIT_NOFILE, &raised) == 0) files.rlim_cur = raised.rlim_cur;
+    }
+    if (files.rlim_cur == RLIM_INFINITY) return 0;
+    return (unsigned long long)files.rlim_cur;
+#endif
+}
 
 unsigned long long usableMemoryBytes() {
     unsigned long long machine = 0;

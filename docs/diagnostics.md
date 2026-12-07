@@ -135,6 +135,28 @@ Without a log it answers `FAILED_PRECONDITION`.
 
 ---
 
+## On disk only what is wrong
+
+**A client connecting, going, subscribing and unsubscribing** (`connected`,
+`disconnected`, `subscribed`, `unsubscribed`) is **kept in memory only** - the
+newest `memory-entries` (20,000) of every kind, which `modbee-mqtt log` and
+`Admin.ListLog` read together with the file - so a busy server's comings and
+goings never wear its disk, an SD card or eMMC least of all. Everything else
+- refusals, failed handshakes, warnings and errors, sign-ups, admin changes,
+links, starts and stops - goes to the file as well, **backed off**:
+
+- **The same again within a minute** - the same kind, client, code and reason
+  - is counted, not written; once the minute is out it is written once more,
+  with how many more there were. A device refused a thousand times a second
+  is a line a minute.
+- **At most `disk-per-minute` (120) a minute** go to the file; past it they
+  stay in memory, and one warning says how many.
+- **In batches** (`write-every-ms`, below).
+
+`activity-on-disk: true` puts the comings and goings in the file too - a full
+record, on a server whose disk can take it. `Admin.ListLog` counts what was
+kept back from the file (`repeated`, `over_rate`).
+
 ## How long it is kept
 
 ```yaml
@@ -143,6 +165,10 @@ diagnostics:
   keep-days: 7         # 0: no age limit
   max-size-mb: 100     # the file stays at this; the oldest entries make room
   max-rows: 1000000    # 0: no row limit
+  write-every-ms: 10000  # written in batches, at most this often
+  memory-entries: 20000  # the newest of every kind, in memory
+  disk-per-minute: 120   # to the file, at most, a minute (0: no cap)
+  activity-on-disk: false  # connects, disconnects, subscriptions to the file too
   file: ""             # "": in the data folder (above)
 ```
 
@@ -161,6 +187,12 @@ stored setting (`modbee-mqtt config set diagnostics.keep-days=30`,
 - **Rows.** Past `max-rows`, the oldest go.
 - **An entry is at most a few kB**: a reason past 1 kB, or a detail past
   2 kB, is cut.
+- **Written in batches** (`write-every-ms`, 10 s): every write to the file
+  costs 30-40 kB of its write-ahead log whatever it holds, so entries wait
+  in memory and go together, at most that often (or once 2,048 wait). Looking
+  at the log writes what waits first, so nothing is missing from what you
+  see; a crash loses at most that much of the newest. On flash (an SD card,
+  eMMC) that is a handful of writes a minute; `enabled: false` writes none.
 
 **Changed while it runs.** `config.set` of `diagnostics.enabled`,
 `keep-days`, `max-size-mb` or `max-rows` applies at once, with no restart: a

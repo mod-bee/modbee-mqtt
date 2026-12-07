@@ -1192,6 +1192,7 @@ void AppConnections::stop() {
     _signal.signal();
     if (_thread.joinable()) _thread.join();
     _hub.attachConnections(nullptr);
+    saveHosts(Save::Everything);             // devices with them, as they are now: a clean stop keeps them
     for (auto& one : _connections) close(*one.second);
 }
 
@@ -1614,7 +1615,13 @@ void AppConnections::serviceEdgeNode(Connection& c) {
         e.dropping = false;
         e.droppedSince = 0;
     }
-    writeJournal(e, _syncFull);              // sync full: every value at once, as a power cut must lose none
+    // What waited write-after-ms unproven, under either sync setting: sync
+    // full is for what a client handed the server (a QoS 1/2 publish, a
+    // group's message), on the disk before it is acknowledged. The node's own
+    // live values, all of them written at once under it, cost a gateway most
+    // of a core and its flash at 10,000 a second - for a loss that needs a
+    // power cut at the moment its link also died unseen.
+    writeJournal(e, false);
     if (_edgeWatched) announceEdge(e, false);
 }
 
@@ -1878,9 +1885,12 @@ void AppConnections::saveEdgeState(EdgeNode& e, bool now) {
     const bool moved = bdSeq != e.savedBdSeq;
     if (!moved && !e.valuesChanged) return;
     // A new bdSeq at once - its CONNECT has gone, and a restart now must not
-    // use it again - values at most once a second, a failed write a second on.
+    // use it again - a failed write a second on. VALUES ONLY WITH IT, or at a
+    // clean stop (`now`): they were written once a second while they changed,
+    // 86,400 rewrites a day on a gateway's flash. A server killed births with
+    // those last written, and its application's next values.
     const Clock::time_point at = Clock::now();
-    if (!now && at - e.savedAt < std::chrono::seconds(1) && (!moved || e.saveFailed)) return;
+    if (!now && (!moved || (e.saveFailed && at - e.savedAt < std::chrono::seconds(1)))) return;
     std::string values = "[";
     bool first = true;
     for (const AppSparkplugMetricDeclaration& m : e.spec.metrics) {
@@ -3494,7 +3504,7 @@ void AppConnections::redeclare(Connection& c, const AppSparkplugEdgeNodeSpec& ne
     for (const std::string& d : added) node.deviceOnline(d.c_str());
 }
 
-bool AppConnections::applyEdgeNode(const AppSparkplugEdgeNodeSpec& spec, std::string& error) {
+bool AppConnections::applyEdgeNode(const AppSparkplugEdgeNodeSpec& spec, std::string& error, bool devicesOnly) {
     auto on = _connections.find(spec.connection);
     if (on != _connections.end() && on->second->spec.reconnectWhenAsked) {
         error = whenAskedRefusal(on->second->spec, "edge node");
@@ -3520,7 +3530,7 @@ bool AppConnections::applyEdgeNode(const AppSparkplugEdgeNodeSpec& spec, std::st
     auto had = _edgeNodes.find(spec.id);
     const std::string before = had == _edgeNodes.end() ? std::string() : had->second.connection;
     _edgeNodes[spec.id] = spec;
-    saveHosts();
+    saveHosts(devicesOnly ? Save::DevicesChanged : Save::Runtime);
     // Running, in the session it keeps: its declarations changed there.
     if (on != _connections.end() && on->second->edge && on->second->edge->spec.id == spec.id &&
         sameSession(on->second->edge->spec, spec)) {
@@ -3591,7 +3601,7 @@ bool AppConnections::putDevice(const std::string& id, const std::string& device,
             if (same == next.templates.end()) next.templates.push_back(t);
             else *same = t;
         }
-        if (!checkEdgeSpec(next, error) || !applyEdgeNode(next, error)) return;
+        if (!checkEdgeSpec(next, error) || !applyEdgeNode(next, error, true)) return;
         auto at = _connections.find(next.connection);
         online = at != _connections.end() && at->second->edge && at->second->edge->library->deviceIsOnline(device.c_str());
         ok = true;
@@ -3616,7 +3626,7 @@ bool AppConnections::removeDevice(const std::string& id, const std::string& devi
         next.metrics.erase(std::remove_if(next.metrics.begin(), next.metrics.end(),
                                           [&](const AppSparkplugMetricDeclaration& m) { return m.device == device; }),
                            next.metrics.end());
-        ok = applyEdgeNode(next, error);
+        ok = applyEdgeNode(next, error, true);
     });
     return ok;
 }
@@ -3830,7 +3840,7 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
         if (!last.empty()) node.publishChanged();
         // What went live and is not proven within write-after-ms goes to the
         // disk then (serviceEdgeNode): a power cut loses at most that much.
-        writeJournal(*e, _syncFull);
+        writeJournal(*e, false);
     });
     return found;
 }
@@ -3952,8 +3962,10 @@ void AppConnections::announceEdgeInfo(const AppSparkplugEdgeNodeInfo& info) {
     for (auto& one : tell) one(info);
 }
 
-void AppConnections::saveHosts() {
+void AppConnections::saveHosts(Save what) {
     if (_directory.empty()) return;
+    if (what == Save::DevicesChanged) return;    // at the clean stop
+    const bool devicesToo = what == Save::Everything;
     std::string text = "[";
     bool first = true;
     for (const auto& one : _hosts) {
@@ -3967,7 +3979,10 @@ void AppConnections::saveHosts() {
         text += (first ? "\n" : ",\n") + o.str();
         first = false;
     }
-    writePrivate(_directory + "/sparkplug-hosts.json", text + "\n]\n");
+    {
+        const size_t hash = std::hash<std::string>()(text);
+        if (hash != _hostsSaved && writePrivate(_directory + "/sparkplug-hosts.json", text + "\n]\n")) _hostsSaved = hash;
+    }
     text = "[";
     first = true;
     for (const auto& one : _edgeNodes) {
@@ -3979,10 +3994,12 @@ void AppConnections::saveHosts() {
         o.add("historyRate", (long long)n.historyRate);
         if (n.replayWindow) o.add("replayWindow", (long long)n.replayWindow);
         if (n.rebirthOnHostOnline) o.add("rebirthOnHostOnline", true);
-        o.raw("devices", json::array(n.devices));
+        o.raw("devices", json::array(devicesToo ? n.devices : std::vector<std::string>()));
         std::string metrics = "[";
+        bool firstMetric = true;
         for (size_t i = 0; i < n.metrics.size(); i++) {
             const AppSparkplugMetricDeclaration& m = n.metrics[i];
+            if (!devicesToo && !m.device.empty()) continue;
             json::Object d;
             d.add("name", m.name).add("device", m.device).add("datatype", (long long)m.datatype);
             d.add("writable", m.writable).add("units", m.units).add("hasRange", m.hasRange);
@@ -3990,7 +4007,8 @@ void AppConnections::saveHosts() {
             d.add("deadband", std::to_string(m.deadband)).add("deadbandPercent", std::to_string(m.deadbandPercent));
             if (!m.properties.empty()) d.add("properties", hexOf(m.properties));
             if (m.historyFirst) d.add("historyFirst", true);
-            metrics += (i ? "," : "") + d.str();
+            metrics += (firstMetric ? "" : ",") + d.str();
+            firstMetric = false;
         }
         o.raw("metrics", metrics + "]");
         std::string defs = "[";
@@ -4003,7 +4021,10 @@ void AppConnections::saveHosts() {
         text += (first ? "\n" : ",\n") + o.str();
         first = false;
     }
-    writePrivate(_directory + "/sparkplug-nodes.json", text + "\n]\n");
+    // The same again - an application putting its node as it reconnects -
+    // is not written.
+    const size_t hash = std::hash<std::string>()(text);
+    if (hash != _nodesSaved && writePrivate(_directory + "/sparkplug-nodes.json", text + "\n]\n")) _nodesSaved = hash;
 }
 
 bool AppConnections::loadHosts(std::string& error) {

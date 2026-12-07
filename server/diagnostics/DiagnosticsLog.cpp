@@ -5,6 +5,8 @@
 
 #include "DiagnosticsLog.h"
 
+#include <cstdint>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdarg>
@@ -133,6 +135,16 @@ bool DiagnosticsLog::start(const std::string& path, const DiagnosticsSettings& s
         closeFile();
         return false;
     }
+    if (_db != nullptr) {
+        // Ids go on from the file's, whatever the clock did meanwhile.
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(_db, "SELECT max(id) FROM log", -1, &st, nullptr) == SQLITE_OK &&
+            sqlite3_step(st) == SQLITE_ROW) {
+            std::lock_guard<std::mutex> lock(_mutex);
+            _lastId = std::max<int64_t>(_lastId, (int64_t)sqlite3_column_int64(st, 0));
+        }
+        sqlite3_finalize(st);
+    }
     {
         std::lock_guard<std::mutex> lock(_mutex);
         _settings = settings;
@@ -163,6 +175,41 @@ void DiagnosticsLog::stop() {
     _reader = nullptr;
 }
 
+bool DiagnosticsLog::isActivity(const std::string& kind) {
+    return kind == "connected" || kind == "disconnected" || kind == "subscribed" || kind == "unsubscribed";
+}
+
+void DiagnosticsLog::queueLocked(DiagnosticsEntry entry) {
+    _recorded++;
+    if (_queue.size() >= _settings.queue) {
+        _dropped++;
+        _done++;
+        return;
+    }
+    _queue.push_back(std::move(entry));
+    if (_queue.size() == kBatch) _wake.notify_one();
+}
+
+// Repeats whose minute is out: the newest of them written, with how many
+// more there were - a fault that stopped is said once more, with its count.
+void DiagnosticsLog::sweepLocked(int64_t now) {
+    for (auto it = _repeats.begin(); it != _repeats.end();) {
+        Repeat& r = it->second;
+        if (now - r.at < _settings.repeatWindowMs) {
+            ++it;
+            continue;
+        }
+        if (r.more > 0) {
+            DiagnosticsEntry e = r.last;
+            cut(e.detail += std::string(e.detail.empty() ? "" : "; ") + std::to_string(r.more) +
+                            " more like it in the minute before, not written one by one",
+                kDetailBytes);
+            queueLocked(std::move(e));
+        }
+        it = _repeats.erase(it);
+    }
+}
+
 void DiagnosticsLog::record(DiagnosticsEntry entry) {
     if (entry.timeMs == 0) entry.timeMs = nowMs();
     cut(entry.clientId, kNameBytes);
@@ -170,19 +217,61 @@ void DiagnosticsLog::record(DiagnosticsEntry entry) {
     cut(entry.address, kNameBytes);
     cut(entry.reason, kReasonBytes);
     cut(entry.detail, kDetailBytes);
-    bool wake = false;
-    {
-        std::lock_guard<std::mutex> lock(_mutex);
-        if (!_started || _quit || !_settings.enabled) return;
-        if (_queue.size() >= _settings.queue) {
-            _dropped++;
-            return;
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (!_started || _quit || !_settings.enabled) return;
+    // Its id: one past the last, carrying on from the file's (start()), so
+    // the file's and memory's page together, and rise across a restart.
+    entry.id = ++_lastId;
+    _memory.push_back(entry);
+    while (_memory.size() > std::max<size_t>(1, _settings.memoryEntries)) _memory.pop_front();
+    if (isActivity(entry.kind) && !_settings.activityOnDisk) return;
+
+    // THE SAME AGAIN within a minute: counted, written once the minute is out.
+    const std::string key = entry.kind + '\0' + entry.clientId + '\0' + std::to_string(entry.reasonCode) + '\0' +
+                            entry.reason;
+    if (_settings.repeatWindowMs <= 0) {
+        // Every one written.
+    } else if (_repeats.count(key) && entry.timeMs - _repeats[key].at < _settings.repeatWindowMs) {
+        Repeat& r = _repeats[key];
+        r.more++;
+        r.last = entry;
+        _repeated++;
+        return;
+    } else {
+        Repeat& r = _repeats[key];
+        if (r.more > 0) {
+            cut(entry.detail += std::string(entry.detail.empty() ? "" : "; ") + std::to_string(r.more) +
+                                " more like it in the minute before, not written one by one",
+                kDetailBytes);
         }
-        _queue.push_back(std::move(entry));
-        _recorded++;
-        wake = _queue.size() == kBatch;
+        r.at = entry.timeMs;
+        r.more = 0;
+        if (_repeats.size() > 20000) sweepLocked(entry.timeMs);
     }
-    if (wake) _wake.notify_one();
+
+    // AT MOST diskPerMinute A MINUTE to the file; the rest in memory, said once.
+    if (entry.timeMs - _minuteStart >= 60000) {
+        if (_minuteOver > 0) {
+            DiagnosticsEntry over;
+            over.id = ++_lastId;
+            over.timeMs = entry.timeMs;
+            over.kind = "warning";
+            over.reason = std::to_string(_minuteOver) + " diagnostics entries in the minute before were kept in memory "
+                          "only, past diagnostics.disk-per-minute (" + std::to_string(_settings.diskPerMinute) + ")";
+            over.detail = "server";
+            queueLocked(std::move(over));
+        }
+        _minuteStart = entry.timeMs;
+        _minuteWritten = 0;
+        _minuteOver = 0;
+    }
+    if (_settings.diskPerMinute > 0 && _minuteWritten >= _settings.diskPerMinute) {
+        _minuteOver++;
+        _overRate++;
+        return;
+    }
+    _minuteWritten++;
+    queueLocked(std::move(entry));
 }
 
 void DiagnosticsLog::configure(const DiagnosticsSettings& settings) {
@@ -218,6 +307,9 @@ DiagnosticsStatus DiagnosticsLog::status() const {
     s.dropped = _dropped;
     s.failed = _failed;
     s.removed = _removed;
+    s.repeated = _repeated;
+    s.overRate = _overRate;
+    s.inMemory = _memory.size();
     s.lastError = _lastError;
     return s;
 }
@@ -266,8 +358,8 @@ bool DiagnosticsLog::openFile(std::string& error) {
         return false;
     }
     if (sqlite3_prepare_v2(_db,
-                           "INSERT INTO log (time, kind, client, login, address, code, reason, detail)"
-                           " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                           "INSERT OR IGNORE INTO log (id, time, kind, client, login, address, code, reason, detail)"
+                           " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            -1, &_insert, nullptr) != SQLITE_OK) {
         error = "cannot set up the diagnostics log " + _path + ": " + sqlite3_errmsg(_db);
         closeFile();
@@ -304,15 +396,16 @@ bool DiagnosticsLog::writeBatch(std::vector<DiagnosticsEntry>& batch) {
         int rc = SQLITE_DONE;
         for (const DiagnosticsEntry& e : batch) {
             sqlite3_reset(_insert);
-            sqlite3_bind_int64(_insert, 1, e.timeMs);
-            bindText(_insert, 2, e.kind);
-            bindText(_insert, 3, e.clientId);
-            bindText(_insert, 4, e.login);
-            bindText(_insert, 5, e.address);
-            if (e.reasonCode < 0) sqlite3_bind_null(_insert, 6);
-            else sqlite3_bind_int(_insert, 6, e.reasonCode);
-            bindText(_insert, 7, e.reason);
-            bindText(_insert, 8, e.detail);
+            sqlite3_bind_int64(_insert, 1, e.id);
+            sqlite3_bind_int64(_insert, 2, e.timeMs);
+            bindText(_insert, 3, e.kind);
+            bindText(_insert, 4, e.clientId);
+            bindText(_insert, 5, e.login);
+            bindText(_insert, 6, e.address);
+            if (e.reasonCode < 0) sqlite3_bind_null(_insert, 7);
+            else sqlite3_bind_int(_insert, 7, e.reasonCode);
+            bindText(_insert, 8, e.reason);
+            bindText(_insert, 9, e.detail);
             rc = sqlite3_step(_insert);
             if (rc != SQLITE_DONE) break;
         }
@@ -441,8 +534,9 @@ void DiagnosticsLog::run() {
     bool reportedOpen = false;
     bool trimmedOnce = false;
     for (;;) {
-        _wake.wait_for(lock, std::chrono::milliseconds(250),
+        _wake.wait_for(lock, std::chrono::milliseconds(std::max<int64_t>(50, _settings.writeEveryMs)),
                        [&] { return _quit || _flushWanted || _queue.size() >= kBatch; });
+        sweepLocked(_quit ? INT64_MAX / 2 : nowMs());   // at the stop, every count said
         std::vector<DiagnosticsEntry> batch;
         batch.swap(_queue);
         const bool quit = _quit;
@@ -493,7 +587,45 @@ void DiagnosticsLog::run() {
     _written.notify_all();
 }
 
+// Whether `e` is one `q` asks for (as runQuery's WHERE).
+static bool matches(const DiagnosticsQuery& q, const DiagnosticsEntry& e) {
+    if (!q.clientId.empty() && e.clientId != q.clientId) return false;
+    if (!q.login.empty() && e.login != q.login) return false;
+    if (!q.kinds.empty() && std::find(q.kinds.begin(), q.kinds.end(), e.kind) == q.kinds.end()) return false;
+    if (q.sinceMs > 0 && e.timeMs < q.sinceMs) return false;
+    if (q.untilMs > 0 && e.timeMs >= q.untilMs) return false;
+    if (q.beforeId > 0 && e.id >= q.beforeId) return false;
+    if (q.forward && e.id <= q.afterId) return false;
+    return true;
+}
+
+// FROM MEMORY AND THE FILE TOGETHER: the newest of every kind are in memory,
+// what is wrong (and older) in the file; an entry in both is the same id.
 bool DiagnosticsLog::query(const DiagnosticsQuery& q, std::vector<DiagnosticsEntry>& out, std::string& error) {
+    flush(1000);                 // what waits for its batch, written: looked at, it is there
+    const size_t limit = q.limit == 0 ? 100 : q.limit;
+    std::vector<DiagnosticsEntry> fromFile;
+    if (!queryDisk(q, fromFile, error)) return false;
+    std::vector<DiagnosticsEntry> all;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        for (const DiagnosticsEntry& e : _memory) {
+            if (matches(q, e)) all.push_back(e);
+        }
+    }
+    all.insert(all.end(), std::make_move_iterator(fromFile.begin()), std::make_move_iterator(fromFile.end()));
+    std::sort(all.begin(), all.end(), [&](const DiagnosticsEntry& a, const DiagnosticsEntry& b) {
+        return q.forward ? a.id < b.id : a.id > b.id;
+    });
+    for (DiagnosticsEntry& e : all) {
+        if (out.size() >= limit) break;
+        if (!out.empty() && out.back().id == e.id) continue;
+        out.push_back(std::move(e));
+    }
+    return true;
+}
+
+bool DiagnosticsLog::queryDisk(const DiagnosticsQuery& q, std::vector<DiagnosticsEntry>& out, std::string& error) {
     std::lock_guard<std::mutex> lock(_readMutex);
     if (_reader == nullptr) {
         if (_path.empty() || !fileExists(_path)) return true;     // nothing written yet

@@ -131,6 +131,7 @@ void MqttBrokerConnection::recycle() {
     session = nullptr;
     connectSeen = false;
     closing = false;
+    admitting = false;
     cleanStart = true;
     sessionExpiryRevised = false;
     version = MqttVersion::V5;
@@ -1090,9 +1091,19 @@ void MqttBroker::finishDeferred(uint64_t deferral) {
     queueWork(connection);
 }
 
+void MqttBroker::admittedNow(MqttBrokerConnection& connection) {
+    if (!connection.admitting) return;
+    connection.admitting = false;
+#if defined(MQTT_PLATFORM_HOST)
+    if (_acceptLimit != nullptr) _acceptLimit->admitted();
+#endif
+}
+
 void MqttBroker::handOff(MqttBrokerConnection& connection, int target) {
     MqttTransport* transport = connection.transport;
     MqttListener* origin = connection.origin;
+    // Still in progress, on the broker it goes to (adopt()): not told here.
+    connection.admitting = false;
     // Off this broker's books BEFORE the hand-off: the descriptor must leave
     // this epoll set before another broker registers it in its own, and the
     // slot is free here from this moment. The transport is NOT ended - it is
@@ -1362,6 +1373,9 @@ bool MqttBroker::adopt(MqttTransport& transport, MqttListener* origin,
     slot->recycle();
     slot->transport = &transport;
     slot->origin = origin;
+    // Still in progress, as it was on the broker that took it (handOff()):
+    // this one tells the accept limit when it is answered.
+    slot->admitting = pool == nullptr && _acceptLimit != nullptr;
     if (!slot->refuseOnly && !_freeConnections.empty() &&
         _freeConnections.back() == slotOf(*slot)) {
         _freeConnections.pop_back();
@@ -1576,7 +1590,7 @@ void MqttBroker::pauseListeners(bool pause) {
     if (!pause && _acceptHeld) pause = true;     // a slot came free, but the accept limit still holds
     if (pause == _listenersPaused) {
         // The broker's own listeners are where they should be; one with its
-        // own pool follows the accept limit, which may just have changed.
+        // own pool follows its pool, which may just have changed.
         for (size_t index = 0; index < _listeners.size(); index++) {
             if (_listeners[index] != nullptr && _listeners[index]->connectionPool() != nullptr) placeListener(index);
         }
@@ -1588,16 +1602,15 @@ void MqttBroker::pauseListeners(bool pause) {
 
 // In the readiness set or out of it, as it should be now. The broker's own
 // listeners are out while no slot is free or the accept limit holds; one with
-// its own pool is not held back by the broker being full - only by the accept
-// limit, or by its own pool and the refusing slot being taken.
+// its own pool is held back by neither - only by its own pool and the
+// refusing slot being taken.
 void MqttBroker::placeListener(size_t index) {
     if (!_eventDriven || _readiness == nullptr || index >= _listeners.size()) return;
     MqttListener* const listener = _listeners[index];
     if (listener == nullptr || listener->waitHandle() < 0) return;
     if (_listenerOut.size() < _listeners.size()) _listenerOut.resize(_listeners.size(), 1);
     if (_listenerBlocked.size() < _listeners.size()) _listenerBlocked.resize(_listeners.size(), 0);
-    const bool out = listener->connectionPool() != nullptr ? (_acceptHeld || _listenerBlocked[index] != 0)
-                                                           : _listenersPaused;
+    const bool out = listener->connectionPool() != nullptr ? _listenerBlocked[index] != 0 : _listenersPaused;
     if (out == (_listenerOut[index] != 0)) return;
     if (out) _readiness->remove(listener->waitHandle());
     else _readiness->add(listener->waitHandle(), kListenerToken, false);
@@ -1637,10 +1650,16 @@ void MqttBroker::acceptNew() {
 #if defined(MQTT_PLATFORM_HOST)
     // Overloaded: new connections wait in the kernel's backlog until it passes.
     if (_overload != nullptr && _overload->load(std::memory_order_relaxed)) return;
+    // Held by the accept limit: the broker's own listeners wait; one with its
+    // own pool (a named listener) is not paced, and goes on.
+    bool mainHeld = false;
     if (_acceptHeld) {
-        if (mq_isFuture(mq_millis(), _acceptHeldUntil)) return;
-        _acceptHeld = false;
-        pauseListeners(false);
+        if (mq_isFuture(mq_millis(), _acceptHeldUntil)) {
+            mainHeld = true;
+        } else {
+            _acceptHeld = false;
+            pauseListeners(false);
+        }
     }
 #endif
 #if defined(MQTT_PLATFORM_HOST)
@@ -1666,6 +1685,7 @@ void MqttBroker::acceptNew() {
         // A listener with its own pool: looked at again every poll, since its
         // pool is shared with other brokers and frees without telling this one.
         MqttConnectionPool* const pool = listener->connectionPool();
+        if (mainHeld && pool == nullptr) continue;
         if (pool != nullptr && listenerIndex < _listenerBlocked.size() && _listenerBlocked[listenerIndex]) {
             _listenerBlocked[listenerIndex] = 0;
             placeListener(listenerIndex);
@@ -1727,24 +1747,32 @@ void MqttBroker::acceptNew() {
             }
 
 #if defined(MQTT_PLATFORM_HOST)
+            // A named listener has its own room and is not held by the pace:
+            // a herd of devices on the main ports never keeps a gateway's
+            // link out.
             mq_time_t retryInMs = 0;
-            if (_acceptLimit != nullptr && !_acceptLimit->take(retryInMs)) {
+            const bool paced = _acceptLimit != nullptr && pool == nullptr;
+            if (paced && !_acceptLimit->take(retryInMs)) {
                 _acceptHeld = true;
                 _acceptHeldUntil = mq_millis() + (retryInMs ? retryInMs : 1);
                 pauseListeners(true);
-                return;
+                mainHeld = true;
+                break;
             }
 #endif
             MqttTransport* transport = listener->accept();
             if (transport == nullptr) {
 #if defined(MQTT_PLATFORM_HOST)
-                if (_acceptLimit != nullptr) _acceptLimit->giveBack();
+                if (paced) _acceptLimit->giveBack();
 #endif
                 break;
             }
 
             slot->recycle();
             slot->transport = transport;
+#if defined(MQTT_PLATFORM_HOST)
+            slot->admitting = paced;
+#endif
 #if defined(MQTT_PLATFORM_HOST)
             // Taken now that it holds a connection; see freeConnection().
             if (!slot->refuseOnly && !_freeConnections.empty() &&
@@ -2066,6 +2094,7 @@ void MqttBroker::closeConnection(MqttBrokerConnection& connection,
                                  bool publishWillNow) {
     if (!connection.inUse()) return;
     connection.closing = true;
+    admittedNow(connection);
 
 #if defined(MQTT_PLATFORM_HOST)
     // Gone before a CONNECT because its TLS handshake failed: an untrusted or
@@ -3329,6 +3358,7 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
     session->journalChanged();
 #endif
     connection.session = session;
+    admittedNow(connection);
 
     if (!sendConnAck(connection, isV5 ? MQ_REASON_SUCCESS : MQ_RETURN_ACCEPTED,
                      sessionPresent, didAssign ? &assignedSpan : nullptr)) {

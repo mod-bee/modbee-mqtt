@@ -693,7 +693,7 @@ modbee-mqtt kafka status
 
 | Section | Keys |
 | --- | --- |
-| `broker:` | `address`, `plain`, `port`, `tls: {port, cert, key, client-ca, client-certificates, cert-pem, key-pem, client-ca-pem}` ([below](#tls-for-mqtt)), `shards`, `max-connections`, `max-connect-rate`, `receive-maximum`, `topic-alias-maximum`, `max-sessions`, `max-listener-connections`, `listeners: [{name, port, cert, key, client-ca, cert-pem, key-pem, client-ca-pem, client-certificates, max-connections}]` ([below](#named-listeners)), `max-session-expiry`, `connect-timeout`, `max-keepalive`, `max-packet`, `queue-bytes`, `queue-bytes-total`, `queue`, `subscriptions`, `internal-queue`, `internal-queue-bytes`, `mailbox`, `memory-limit-percent`, `batch-us`, `max-retained`, `pin-threads`, `status-every` ([sizes and safeguards](#sizes-and-safeguards)) |
+| `broker:` | `address`, `plain`, `port`, `tls: {port, cert, key, client-ca, client-certificates, cert-pem, key-pem, client-ca-pem}` ([below](#tls-for-mqtt)), `shards`, `memory`, `max-connections`, `max-connecting`, `max-connect-rate`, `receive-maximum`, `topic-alias-maximum`, `max-sessions`, `max-listener-connections`, `listeners: [{name, port, cert, key, client-ca, cert-pem, key-pem, client-ca-pem, client-certificates, max-connections}]` ([below](#named-listeners)), `max-session-expiry`, `connect-timeout`, `max-keepalive`, `max-packet`, `queue-bytes`, `queue-bytes-total`, `queue`, `subscriptions`, `internal-queue`, `internal-queue-bytes`, `mailbox`, `memory-limit-percent`, `batch-us`, `max-retained`, `pin-threads`, `status-every` ([sizes and safeguards](#sizes-and-safeguards)) |
 | `authentication:` | `database`: device logins in SQLite, managed live ([logins.md](logins.md)), with `username`/`password` (or `password-file`) as the admin. Without `database`: `username`/`password` and `users:` are a fixed set of logins. Any login makes logging in required. `certificate-login`: a verified client certificate logs in as the login its CN names ([logins.md](logins.md#logging-in-with-a-certificate)). `default-topics`: `all` (default) or `none` - what a database login with no rules may use ([logins.md](logins.md#what-a-device-may-do)) |
 | `authentication: authority:` | Logins decided by your application over the Application API: `timeout-ms` (2000), `stale-for` (86400 s), `cache-size`, `max-pending` ([app-api.md](app-api.md#logins-decided-by-your-application)) |
 | `api:` | The Application API: `grpc` (`unix:<path>`, `tcp://<host>:<port>`), `tls: {cert, key, client-ca}`, `token` or `token-file`, `plain` (TCP without TLS where only this machine or a private network reaches it, the token still required), `max-queued` (100000 per consumer group), `max-message-mb` (64: the largest call either way, gRPC and REST), `batch-us` (1000: a Consume stream waits this long for more deliveries and writes them together; 0 writes each at once), `state-directory` (`/var/lib/modbee`, where managed connections, and Kafka changes made live, are kept), `rest` (the Admin calls as JSON on the metrics listener; off loopback only with a token) ([app-api.md](app-api.md)) |
@@ -808,27 +808,54 @@ the same from the command line ([cli.md](cli.md#serving)), and
 ## Sizes and safeguards
 
 Every limit has a setting - a `serve` flag, the same key in `broker:`, and
-the Application API where it can change while the server runs - and a
-default sized for a server, not a device:
+the Application API where it can change while the server runs. Those that
+are a matter of memory are **sized from the machine** unless set: from the
+memory the server may use (`memory`), its CPUs, and the open files it may
+hold - as the large brokers size their threads, and protect at run time
+rather than with fixed counts a small box runs out under and a big one is
+held to. A setting always wins.
 
 | Setting (flag / `broker:` key) | Default | What it is |
 | --- | --- | --- |
+| `memory` | all it detects | THE MEMORY THIS SERVER MAY USE: bytes (`512MB`, `2GB`) or a percent of what it detects (`25%` - its container's limit, else the machine's). Every default below that is a share of memory is a share of this, and the memory guard is a percent of it - a gateway's broker sharing its container with other programs is given its part, not the whole |
+| `max-connections` | from the memory (16 kB a connection) and the open files | The whole server. Never more than the open files the process may hold leave room for: at start the soft limit is raised to the hard one, and a setting past it is lowered to fit - and said |
+| `max-listener-connections` | a tenth of `max-connections` | The room kept for every named listener together |
+| `max-connecting` | 256 a CPU | PACED BY LOAD: connections taken and not yet answered - a TLS handshake, a CONNECT, an authority's answer - at most this many at once; the rest wait in the kernel's backlog, a slower connect rather than a refusal a client would back off from for long. Taken as fast as they are answered, so as fast as the server keeps up, and never a hundred thousand handshakes and authority questions at once after a restart. Named listeners are not held by it. `Admin.PutListeners` `max_connecting`; `Admin.ListListeners` says how many are in progress (`connecting`) and how often one waited (`connects_held`) |
+| `max-connect-rate` | 0: none | A fixed cap on new connections a second as well, if you want one |
 | `max-packet` | 16 MiB | The largest packet taken - a Sparkplug birth of tens of thousands of metrics is megabytes. Buffers start small and grow only for a packet that needs one |
 | `subscriptions` | 1024 | Per session. Slots grow sixteen at a time as a session subscribes |
 | `queue`, `queue-bytes` | 1000, 16 MiB | What one session holds |
-| `queue-bytes-total` | a quarter of the memory it may use | What every session holds together (`-1`, the default; `0`: no cap) |
-| `internal-queue`, `internal-queue-bytes` | 1,000,000, a quarter of memory (at least 256 MB) | Each of the server's own connections to itself - a Sparkplug host on `this_server`, a consumer group's connection held back - with no subscription limit |
+| `queue-bytes-total` | a quarter of `memory` | What every session holds together (`0`: no cap) |
+| `internal-queue`, `internal-queue-bytes` | 1,000,000, a quarter of `memory` (at least 16 MB) | Each of the server's own connections to itself - a Sparkplug host on `this_server`, a consumer group's connection held back - with no subscription limit |
 | `mailbox` | 262144 | Messages one shard holds for the others |
-| `max-retained` | 100000 | Retained topics, the whole server |
+| `max-retained` | a sixteenth of `memory` | Retained topics, the whole server (every shard holds a 216-byte slot for each, reserved at start) |
 | `memory-limit-percent` | 85 | THE MEMORY GUARD, below |
 | `batch-us` | 200 | Woken from idle by a message, a shard waits this long (microseconds) before it works, so one pass - its system calls, its writes to each subscriber - takes several messages. Half the CPU at moderate loads for a median of about half a millisecond; `0` sends every message the moment it arrives, the lowest latency and the most CPU |
-| `max-sessions-per-login`, `max-session-expiry`, `connect-timeout`, `group-queue`, `api-batch-us`, `write-after-ms`, `write-behind-mb`, `retained-save-after-ms`, `replay-window-max` | | As their keys in `authentication:`, `broker:`, `api: max-queued`, `api: batch-us`, `sessions:`, `retained:` and `sparkplug:` |
+| `group-queue` (`api: max-queued`) | an eighth of `memory`, 1 kB a message | A consumer group's queue |
+| `write-behind-mb` (`sessions:`) | an eighth of `memory` | Kept groups' messages waiting for the disk |
+| `authentication: authority: cache-size`, `max-pending` | a sixteenth of `memory` (256 B an answer); `max-connecting` | An authority's answers kept; logins waiting for one |
+| `replay-window-max` (`sparkplug:`) | a 64th of `memory`, 40 B a value | An edge node's replay window, at most |
+| `max-sessions-per-login`, `max-session-expiry`, `connect-timeout`, `api-batch-us`, `write-after-ms`, `retained-save-after-ms` | | As their keys in `authentication:`, `broker:`, `api: batch-us`, `sessions:` and `retained:` |
 
-"The memory it may use" is the container's memory limit when it has one,
-else the machine's; shards default to the CPUs it may use the same way.
+Shards default to the CPUs it may use (a container's CPU quota counts).
+**What it chose is said at start**, with what it saw:
 
-**The memory guard.** Past `memory-limit-percent` of the memory the server
-may use, it takes nothing new in: new connections wait in the kernel's
+```
+modbee-mqtt serve: sized for 2 CPU(s) and 256 MB (memory 25%) of 1.0 GB (its container's limit), 65536 open files:
+  connections 16384, named-listener room 1638, connecting at once 512, retained 17772, queued in sessions 64 MB, ...
+```
+
+`Admin.Stats` gives the memory as it goes - `resident_bytes`, `memory_budget`,
+and the container's `container_memory_used` and `container_memory_limit` -
+and what the server has written to storage since it started
+(`disk_written_bytes`; of it, `state_files_written_bytes`), so a gateway's
+flash wear can be watched.
+
+**The memory guard.** Past `memory-limit-percent` of `memory` - or, in a
+container, past that percent of the container's limit for every process in
+it together (less the file cache the kernel can drop): the kernel kills at
+that limit whichever process filled it, and a gateway's broker was killed
+while its own share was a quarter of it - it takes nothing new in: new connections wait in the kernel's
 backlog, a QoS 1 or 2 publish is refused with 0x97 (Quota exceeded - the
 client keeps it and sends it again; at MQTT 3.1.1, which has no reason code,
 the connection is closed and the client sends it again when it is back) and
@@ -847,13 +874,24 @@ node's live value are written only once they have waited `write-after-ms`
 (5 s) unconfirmed - a backlog, an application that has stopped - so a server
 whose applications keep up writes almost nothing however many messages it
 carries, and a power cut loses at most that much of what was unconfirmed.
-`sessions: sync: full` writes everything at once instead, before it is
-acknowledged. Retained messages are always held in memory; `retained: store: file`
+`sessions: sync: full` writes what a client handed the server - a consumer
+group's message, a QoS 1/2 publish kept for a session - at once instead,
+before it is acknowledged, power loss included. An edge node's own live values
+follow `write-after-ms` under either setting: written at once, every one, they
+cost a gateway most of a core and its flash at 10,000 a second, for a loss
+that needs a power cut at the moment its link also died unseen. Retained messages are always held in memory; `retained: store: file`
 writes the topics that changed, each once, `save-after-ms` (60 s) after the
 first change and at a clean stop - never the whole set. A crash loses at most
 that much of the retained changes (Mosquitto saves every 30 minutes, EMQX
 keeps them in memory only). Store and forward (a connection's `store_and_forward`) writes every
-message it holds - that is what it is for.
+message it holds - that is what it is for. An edge node's state is written
+when it must be: its bdSeq as it moves (a few bytes, once a session), its own
+declaration when `PutEdgeNode` changes it (the same again is not written),
+and its devices and current values at a clean stop - never on every change.
+The diagnostics log keeps comings and goings in memory, and writes what is
+wrong backed off and in batches ([diagnostics.md](diagnostics.md)). A
+gateway-shaped load - 50,000 metrics, 45 devices, 10,000 values a second -
+writes nothing while it runs.
 
 ## Metrics
 

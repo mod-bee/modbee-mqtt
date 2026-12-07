@@ -75,10 +75,30 @@ struct BrokerSection {
     // when offered, and a client that offers none logs in as usual.
     std::string clientCertificates = "required";
     size_t shards = 0;                 // 0: one per core
-    long long maxConnections = 100000; // whole server
+    // THE MEMORY THIS SERVER MAY USE: bytes ("512MB", "2GB") or a share of
+    // what it detects ("25%" of its container's limit, else the machine's).
+    // "": all it detects. Every default below marked "auto" is sized from it,
+    // and the memory guard (memory-limit-percent) is a percent of it - a
+    // gateway's broker sharing a container with its core and drivers is
+    // given its part, not the whole.
+    std::string memory;
+    // AUTO (-1): from the memory (16 kB a connection, the TLS ones and their
+    // queues on average; an idle plain one is about 2.4 kB), and never more
+    // than the open files the process may hold (raised to its hard limit at
+    // start) leave room for.
+    long long maxConnections = -1;     // whole server
     // New connections taken a second, whole server (ShardedBrokerConfig::
-    // connectRate); 0: no limit.
-    long long maxConnectRate = 1000;
+    // connectRate); 0 (the default): no fixed rate - paced by load
+    // (max-connecting) instead.
+    long long maxConnectRate = 0;
+    // PACED BY LOAD: connections taken but not yet answered - their TLS
+    // handshake, their CONNECT, their login asked of an authority - at most
+    // this many at once; the rest wait in the kernel's backlog (a client sees
+    // a slower connect, not a refusal). As fast as the server answers them,
+    // and slower when it is busy, its authority slow or its memory high (the
+    // memory guard holds them all). Auto (-1): 256 a usable CPU, at least 256.
+    // Named listeners have their own room and are not held by it.
+    long long maxConnecting = -1;
     // QoS 1 and 2 PUBLISHes a client may have unacknowledged towards us, stated
     // in CONNACK and enforced (0x93). 1024: on a server of several shards an
     // acknowledgement waits for the others, so a client pipelining a burst
@@ -92,7 +112,8 @@ struct BrokerSection {
     long long maxSessions = 0;         // 0: = maxConnections
     // The room kept at start for every named listener together: their
     // connections and the sessions their clients make, apart from the above.
-    long long maxListenerConnections = 10000;
+    // Auto (-1): a tenth of max-connections' auto, at least 100.
+    long long maxListenerConnections = -1;
     std::vector<NamedListenerSection> listeners;
     // The largest packet taken: a Sparkplug birth of tens of thousands of
     // metrics is megabytes. Buffers start small and grow only for a packet
@@ -143,8 +164,9 @@ struct BrokerSection {
     // Retained topics the server keeps. Every shard holds all of them (a
     // retained message must reach a subscriber on any shard), so the memory
     // is this times the shard count: about 216 bytes a slot, reserved at
-    // start, plus each message's topic and payload once stored.
-    size_t maxRetained = 100000;
+    // start, plus each message's topic and payload once stored. Auto (-1): a
+    // sixteenth of the memory, for those slots and half a kilobyte each.
+    long long maxRetained = -1;
     bool pinThreads = false;
     long long statusEvery = 5;         // seconds between status lines; 0 off
 };
@@ -281,6 +303,13 @@ struct DiagnosticsSection {
     long long keepDays = 7;            // 0: no age limit
     long long maxSizeMb = 100;         // the file stays under this; the oldest entries make room
     long long maxRows = 1000000;       // 0: no row limit
+    long long writeEveryMs = 10000;    // written in batches at most this often (each commit is 30-40 kB on the disk)
+    // Connects, disconnects and subscriptions are kept in memory only (the
+    // newest this many of every kind); what goes to the file is backed off: the
+    // same again within a minute counted, and at most disk-per-minute a minute.
+    long long memoryEntries = 20000;
+    long long diskPerMinute = 120;     // 0: no per-minute limit
+    bool activityOnDisk = false;       // connects, disconnects, subscriptions to the file too
 };
 
 // --- retained: ---------------------------------------------------------------
@@ -334,10 +363,13 @@ struct SessionsSection {
     // one confirmed sooner, as nearly every one is, never does. A power cut
     // loses at most this much of what was unconfirmed. sync: full writes
     // everything at once instead.
+    // (sync: full writes what a client handed us at once instead; an edge
+    // node's own live values follow write-after-ms under either.)
     long long writeAfterMs = 5000;
     // A kept group's messages waiting for the disk, past which the groups
-    // take no more until it catches up (MB).
-    long long writeBehindMb = 256;
+    // take no more until it catches up (MB). Auto (-1): an eighth of the
+    // memory, at least 16.
+    long long writeBehindMb = -1;
 };
 
 // --- authentication: ---------------------------------------------------------
@@ -368,8 +400,8 @@ struct AuthoritySection {
     bool enabled = false;
     long long timeoutMs = 2000;          // a CONNECT asked waits this long for an answer
     long long staleForSeconds = 86400;   // an expired answer still serves this long while the application is away
-    long long cacheSize = 1000000;       // answers kept, whole server
-    long long maxPending = 10000;        // CONNECTs waiting for an answer at once, whole server
+    long long cacheSize = -1;            // answers kept, whole server; auto: a sixteenth of the memory, 256 B each
+    long long maxPending = -1;           // CONNECTs waiting for an answer at once, whole server; auto: max-connecting
 };
 
 struct AuthenticationSection {
@@ -432,7 +464,7 @@ struct ApiSection {
     // still required: for a port only published on 127.0.0.1, or a private
     // network (a Docker network beside the platform).
     bool plain = false;
-    long long maxQueued = 100000;        // per consumer group: past it, the group refuses
+    long long maxQueued = -1;            // per consumer group: past it, the group refuses; auto: an eighth of the memory, 1 kB each
     long long maxMessageMb = 64;         // the largest gRPC message a call sends or receives, MiB
     long long batchUs = 1000;            // a Consume stream's sender waits this long (us) for more before it writes
     std::string stateDirectory = "/var/lib/modbee";   // managed connections are kept here
@@ -529,6 +561,11 @@ std::string renderKafkaSection(const std::vector<KafkaClusterConfig>& clusters,
 // environment variables (they set the file's values, not these). False with
 // every problem in `error`, one per line.
 bool loadKafkaSection(const std::string& text, ServerConfig& out, std::string& error);
+
+// broker.memory as bytes: "" the `detected` itself; "N%" that share of it;
+// bytes with an optional unit (512MB, 2GB; powers of 1024). False, with why,
+// for anything else or under 64 MB.
+bool memoryBudget(const std::string& text, unsigned long long detected, unsigned long long& out, std::string& error);
 
 // The placeholders a mqtt-to-kafka `headers:` list may name, and that
 // `headers: all` writes. Null-terminated.

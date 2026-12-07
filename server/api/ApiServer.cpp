@@ -956,6 +956,9 @@ public:
         reply->set_queue_bytes(_s.server->maxQueuedBytes());
         reply->set_queue_bytes_total(_s.server->maxQueuedBytesTotal());
         reply->set_connect_rate(_s.server->connectRate());
+        reply->set_max_connecting(_s.server->maxConnecting());
+        reply->set_connecting(_s.server->connectingNow());
+        reply->set_connects_held(_s.server->connectsHeld());
         reply->set_listener_connections_ceiling(_s.server->listenerRoom());
         // Connected now, by listener: the shards' counts, refreshed ten times a second.
         const MqttBrokerStatus counts = _s.server->status().total;
@@ -1083,6 +1086,10 @@ public:
             change.setConnectRate = true;
             change.connectRate = request.connect_rate();
         }
+        if (request.has_max_connecting()) {
+            change.setMaxConnecting = true;
+            change.maxConnecting = request.max_connecting();
+        }
         if (request.has_extra()) {
             change.setNamed = true;
             for (const v1::ExtraListener& wire : request.extra().listeners()) {
@@ -1195,7 +1202,10 @@ public:
             out->set_detail(e.detail);
         }
         if (!entries.empty() && entries.size() == q.limit) reply->set_next_page_token(std::to_string(entries.back().id));
-        reply->set_dropped(_s.diagnostics->status().dropped);
+        const DiagnosticsStatus log = _s.diagnostics->status();
+        reply->set_dropped(log.dropped);
+        reply->set_repeated(log.repeated);
+        reply->set_over_rate(log.overRate);
         done(grpc::Status::OK);
     }
 
@@ -1230,6 +1240,15 @@ public:
         reply->set_retained_refused(status.total.retainedRefused);
         reply->set_overloaded(_s.server->overloaded());
         reply->set_overload_refused(status.total.overloadRefused);
+        reply->set_disk_written_bytes(server_os::processWrittenBytes());
+        reply->set_state_files_written_bytes(server_os::stateFilesWritten());
+        reply->set_resident_bytes(server_os::residentBytes());
+        reply->set_memory_budget(_s.memoryBudget);
+        unsigned long long used = 0, limit = 0;
+        if (server_os::containerMemory(used, limit)) {
+            reply->set_container_memory_used(used);
+            reply->set_container_memory_limit(limit);
+        }
         reply->set_refused_connects(status.total.refused);
         reply->set_shards((uint32_t)status.shards);
         reply->set_started_ms(_startedMs);
@@ -1264,10 +1283,16 @@ class AuthorityReactor : public grpc::ServerBidiReactor<v1::AuthorityUp, v1::Aut
 public:
     AuthorityReactor(Authority& authority, bool allowedIn) : _authority(authority) {
         if (!allowedIn) {
+            // Refused: a status and nothing before it (trailers only), so a
+            // refusal is never taken for an accept.
             _finished = true;
             Finish(refusedToken());
             return;
         }
+        // ACCEPTED, SAID AT ONCE: the headers go now, not with the first
+        // question - an authority that is asked nothing for a while sees it
+        // is open (and its reconnect backoff resets).
+        StartSendInitialMetadata();
         StartRead(&_up);
     }
 

@@ -66,6 +66,7 @@ public:
         ShardedBroker* server = nullptr;     // its listeners, TLS and status
         KafkaControl* kafka = nullptr;       // the kafka: section, changed live
         DiagnosticsLog* diagnostics = nullptr;   // Admin.ListLog; null: the server keeps none
+        unsigned long long memoryBudget = 0;     // the memory it may use (broker.memory); Admin.Stats
         // Client events, on or off while it runs (server/events/BrokerEvents.h).
         std::function<bool()> clientEvents;
         std::function<void(bool)> setClientEvents;

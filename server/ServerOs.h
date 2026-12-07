@@ -70,6 +70,29 @@ unsigned long long usableMemoryBytes();
 // The memory this process holds now (resident). 0: unknown.
 unsigned long long residentBytes();
 
+// WHAT THIS PROCESS HAS WRITTEN TO STORAGE since it started, every file and
+// database together, as the system counts it (Linux /proc/self/io
+// write_bytes; Windows' write transfers, files and more). 0: not known here.
+// Flash wears by it: Admin.Stats says it, so a gateway's can be watched.
+unsigned long long processWrittenBytes();
+// Of that, the state files written whole (writeFileAtomically): connections,
+// edge nodes and hosts, settings - what this server asked to write.
+unsigned long long stateFilesWritten();
+
+// THE CONTAINER'S MEMORY, every process in it together: what it uses now and
+// its limit (cgroup v2 memory.current and memory.max; v1 usage_in_bytes and
+// limit_in_bytes). False when there is no limit to know (no cgroup, "max",
+// not Linux): the kernel kills a container's largest process at its limit,
+// whoever filled it - a gateway's broker sharing 1 GB with its core and
+// drivers was killed while its own share was a quarter of it.
+bool containerMemory(unsigned long long& used, unsigned long long& limit);
+
+// HOW MANY FILES THIS PROCESS MAY HOLD OPEN - every connection is one. Its
+// soft limit is raised to the hard one first (what a server is allowed,
+// rather than the 1024 a login shell often starts with), and the result
+// returned. 0: no such limit (Windows).
+unsigned long long raiseOpenFilesLimit();
+
 // Names the calling thread (at most 15 characters; Linux and macOS), so top -H
 // and a profiler say which part of the server a thread's CPU is.
 void nameThisThread(const char* name);

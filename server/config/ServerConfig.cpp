@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -529,8 +530,17 @@ void readBroker(Loader& loader, Section broker, BrokerSection& out) {
     }
     checkTlsText(loader, tls, out);
     if (broker.integer("shards", n, 0, 1024)) out.shards = (size_t)n;
+    broker.text("memory", out.memory);
+    if (!out.memory.empty()) {
+        unsigned long long ignored = 0;
+        std::string why;
+        if (!memoryBudget(out.memory, 1ull << 30, ignored, why)) {
+            loader.problem(broker.find("memory"), broker.pathOf("memory"), why);
+        }
+    }
     broker.integer("max-connections", out.maxConnections, 1, 100000000);
     broker.integer("max-connect-rate", out.maxConnectRate, 0, 10000000);
+    broker.integer("max-connecting", out.maxConnecting, 1, 10000000);
     broker.integer("receive-maximum", out.receiveMaximum, 1, 65535);
     broker.integer("topic-alias-maximum", out.topicAliasMaximum, 0, MQTT_MAX_ALIASES);
     broker.integer("max-sessions", out.maxSessions, 0, 100000000);
@@ -568,7 +578,7 @@ void readBroker(Loader& loader, Section broker, BrokerSection& out) {
     broker.integer("max-session-expiry", out.maxSessionExpiry, 0, 4294967295LL);
     broker.integer("connect-timeout", out.connectTimeout, 1, 300);
     broker.integer("max-keepalive", out.maxKeepAlive, 0, 65535);
-    if (broker.integer("max-retained", n, 0, 100000000)) out.maxRetained = (size_t)n;
+    broker.integer("max-retained", out.maxRetained, 0, 100000000);
     broker.flag("pin-threads", out.pinThreads);
     broker.integer("status-every", out.statusEvery, 0, 86400);
     broker.finish();
@@ -1111,6 +1121,10 @@ bool loadServerConfig(const std::string& yamlText, const ConfigSource& source,
     diagnostics.integer("keep-days", out.diagnostics.keepDays, 0, 3650);
     diagnostics.integer("max-size-mb", out.diagnostics.maxSizeMb, 1, 1000000);
     diagnostics.integer("max-rows", out.diagnostics.maxRows, 0, 1000000000);
+    diagnostics.integer("write-every-ms", out.diagnostics.writeEveryMs, 50, 3600000);
+    diagnostics.integer("memory-entries", out.diagnostics.memoryEntries, 100, 10000000);
+    diagnostics.integer("disk-per-minute", out.diagnostics.diskPerMinute, 0, 1000000);
+    diagnostics.flag("activity-on-disk", out.diagnostics.activityOnDisk);
     if (diagnostics.present()) diagnostics.finish();
 
     // Read whether or not the section is there, so MODBEE_SPARKPLUG_AWARE alone turns it on.
@@ -1539,5 +1553,47 @@ bool loadKafkaSection(const std::string& text, ServerConfig& out, std::string& e
     out.clusters = loaded.clusters;
     out.toKafka = loaded.toKafka;
     out.fromKafka = loaded.fromKafka;
+    return true;
+}
+
+bool memoryBudget(const std::string& text, unsigned long long detected, unsigned long long& out, std::string& error) {
+    out = detected;
+    if (text.empty()) return true;
+    size_t at = 0;
+    while (at < text.size() && (std::isdigit((unsigned char)text[at]) || text[at] == '.')) at++;
+    if (at == 0) {
+        error = "\"" + text + "\": bytes (512MB, 2GB) or a percent (25%) of the memory detected";
+        return false;
+    }
+    const double number = std::strtod(text.substr(0, at).c_str(), nullptr);
+    std::string unit = text.substr(at);
+    for (char& c : unit) c = (char)std::toupper((unsigned char)c);
+    if (!unit.empty() && unit[0] == ' ') unit.erase(0, 1);
+    double bytes = 0;
+    if (unit == "%") {
+        if (number <= 0 || number > 100) {
+            error = "\"" + text + "\": a percent from 1 to 100";
+            return false;
+        }
+        bytes = (double)detected * number / 100.0;
+    } else if (unit.empty() || unit == "B") {
+        bytes = number;
+    } else if (unit == "K" || unit == "KB" || unit == "KIB") {
+        bytes = number * 1024.0;
+    } else if (unit == "M" || unit == "MB" || unit == "MIB") {
+        bytes = number * 1048576.0;
+    } else if (unit == "G" || unit == "GB" || unit == "GIB") {
+        bytes = number * 1073741824.0;
+    } else if (unit == "T" || unit == "TB" || unit == "TIB") {
+        bytes = number * 1099511627776.0;
+    } else {
+        error = "\"" + text + "\": bytes (512MB, 2GB) or a percent (25%) of the memory detected";
+        return false;
+    }
+    if (bytes < 64.0 * 1048576.0) {
+        error = "\"" + text + "\": at least 64MB";
+        return false;
+    }
+    out = (unsigned long long)bytes;
     return true;
 }

@@ -330,6 +330,10 @@ std::string AuthGate::configCommand(const std::string& command, const json::Valu
         d.keepDays = next.diagnostics.keepDays;
         d.maxBytes = next.diagnostics.maxSizeMb * 1024 * 1024;
         d.maxRows = next.diagnostics.maxRows;
+        d.writeEveryMs = next.diagnostics.writeEveryMs;
+        d.memoryEntries = (size_t)next.diagnostics.memoryEntries;
+        d.diskPerMinute = next.diagnostics.diskPerMinute;
+        d.activityOnDisk = next.diagnostics.activityOnDisk;
         _config.diagnostics->configure(d);
     }
     const bool restartNeeded = behind(storedSettings(), next);

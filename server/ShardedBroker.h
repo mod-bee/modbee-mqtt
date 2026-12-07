@@ -213,6 +213,14 @@ struct ShardedBrokerConfig {
     // and session restores that cost the CPU arrive at a pace the server can
     // serve. EMQX's max_conn_rate; HiveMQ's overload protection.
     uint32_t connectRate = 0;
+    // PACED BY LOAD: connections taken and not yet answered - a TLS handshake,
+    // a CONNECT, a login an authority is asked about - at most this many at
+    // once, the whole server's; the rest wait in the backlog as above. Taken
+    // as fast as they are answered: quickly when the server keeps up, slower
+    // when it is busy or its authority slow, so a storm is never a hundred
+    // thousand handshakes and authority questions at once. Named listeners
+    // are not paced (their own room). 0: no cap.
+    uint32_t maxConnecting = 0;
 };
 
 struct ShardedBrokerStatus {
@@ -290,6 +298,8 @@ public:
         size_t queue = 0, queueBytes = 0, queueBytesTotal = 0;
         bool setConnectRate = false;
         uint32_t connectRate = 0;       // new connections a second; 0: no limit
+        bool setMaxConnecting = false;
+        uint32_t maxConnecting = 0;     // connections in progress at once; 0: no cap
         // THE NAMED LISTENERS, the whole set: one named as now keeps its
         // connections - a port that moves too, and material given applies to
         // new handshakes (none given: it keeps what it serves); one not named
@@ -311,6 +321,9 @@ public:
     size_t maxQueuedBytes() const { return _maxQueuedBytes; }         // per session; 0: no cap
     size_t maxQueuedBytesTotal() const { return _maxQueuedBytesTotal; }   // the whole server's; 0: no cap
     uint32_t connectRate() const;                                      // new connections a second; 0: no limit
+    uint32_t maxConnecting() const;                                    // in progress at once; 0: no cap
+    uint32_t connectingNow() const;                                    // taken, not yet answered
+    uint64_t connectsHeld() const;                                     // times one waited for its turn
 
     // The named listeners running now, in the order they were last set.
     std::vector<ShardedNamedListenerInfo> namedListeners() const;

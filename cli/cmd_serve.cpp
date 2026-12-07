@@ -129,33 +129,35 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"client-ca", 0, true, "require client certificates signed by this CA, PEM file (mutual TLS)"},
         {"client-certificates", 0, true, "with --client-ca: required (default) or optional"},
         {"shards", 's', true, "brokers, one per CPU (default: one per CPU this process may use - a container's CPU limit counts)"},
-        {"max-connections", 'c', true, "connections, whole server (default 100000)"},
-        {"max-connect-rate", 0, true, "new connections taken a second, whole server; the rest wait (default 1000, 0 no limit)"},
+        {"memory", 0, true, "the memory this server may use: bytes (512MB, 2GB) or a percent of what it detects (25%); every auto default is sized from it (default: all it detects)"},
+        {"max-connections", 'c', true, "connections, whole server (default auto: from the memory and the open-files limit)"},
+        {"max-connecting", 0, true, "connections taken but not yet answered at once - TLS, CONNECT, an authority's answer; the rest wait (default auto: 256 a CPU)"},
+        {"max-connect-rate", 0, true, "a fixed cap on new connections a second as well, whole server; the rest wait (default 0: none, paced by load)"},
         {"receive-maximum", 0, true, "QoS 1/2 publishes a client may have unacknowledged (default 1024)"},
         {"topic-alias-maximum", 0, true, "topic aliases a client may use, 0 none (default 64, at most 256)"},
         {"max-sessions", 0, true, "sessions, whole server (default = connections)"},
         {"listener", 0, true, "a named TLS listener with its own client CA and cap, apart from the others (repeatable): "
                               "name=NAME,port=N,cert=FILE,key=FILE[,client-ca=FILE][,client-cert=required|optional][,max=N]"},
-        {"max-listener-connections", 0, true, "room kept for every named listener together, whole server (default 10000)"},
+        {"max-listener-connections", 0, true, "room kept for every named listener together, whole server (default auto: a tenth of max-connections, at least 100)"},
         {"max-packet", 0, true, "largest packet accepted, bytes (default 16777216)"},
         {"queue", 0, true, "messages held per session (default 1000)"},
         {"queue-bytes", 0, true, "bytes held per session (default 16777216, 0 no cap)"},
         {"queue-bytes-total", 0, true, "bytes held in every session together, whole server (default -1: a quarter of the memory it may use; 0 no cap)"},
         {"subscriptions", 0, true, "subscriptions per session (default 1024)"},
         {"internal-queue", 0, true, "messages held for the server's own connections to itself, each (default 1000000)"},
-        {"internal-queue-bytes", 0, true, "bytes held for each of them (default -1: a quarter of the memory it may use, at least 256 MB)"},
+        {"internal-queue-bytes", 0, true, "bytes held for each of them (default -1: a quarter of the memory it may use, at least 16 MB)"},
         {"mailbox", 0, true, "messages a shard may hold for the others at once (default 262144)"},
         {"batch-us", 0, true, "woken from idle, a shard waits this long (us) so a pass takes several messages (default 200; 0: lowest latency, most CPU)"},
         {"memory-limit-percent", 0, true, "past this percent of the memory it may use, take nothing new in until 10 points under (default 85, 0 off)"},
-        {"max-retained", 0, true, "retained topics kept, whole server (default 100000)"},
+        {"max-retained", 0, true, "retained topics kept, whole server (default auto: a sixteenth of the memory)"},
         {"max-session-expiry", 0, true, "the longest a disconnected session is kept, seconds (default 3600)"},
         {"connect-timeout", 0, true, "seconds a connection has to send its CONNECT, TLS included (default 10)"},
         {"max-sessions-per-login", 0, true, "sessions one login may hold, per shard (default 0: no limit)"},
         {"min-key-length", 0, true, "the shortest site key a person may type (default 16)"},
-        {"group-queue", 0, true, "messages a consumer group holds (default 100000)"},
+        {"group-queue", 0, true, "messages a consumer group holds (default auto: an eighth of the memory, 1 kB each)"},
         {"api-batch-us", 0, true, "a Consume stream waits this long (us) for more deliveries before it writes (default 1000; 0: at once)"},
         {"write-after-ms", 0, true, "a group's message or an edge node's value is written once unconfirmed this long (default 5000; sync full: at once)"},
-        {"write-behind-mb", 0, true, "group messages waiting for the disk past which groups take no more (default 256)"},
+        {"write-behind-mb", 0, true, "group messages waiting for the disk past which groups take no more, MB (default auto: an eighth of the memory)"},
         {"retained-save-after-ms", 0, true, "--retained-store file: the topics changed, written this long after a change and at a clean stop (default 60000; 600000 is 10 minutes, 1800000 Mosquitto's 30)"},
         {"username", 0, true, "require this MQTT user name of every client (with --password)"},
         {"password", 0, true, "the password for --username"},
@@ -237,6 +239,118 @@ bool readWholeFile(const std::string& path, std::string& into) {
 }
 
 } // namespace
+
+// SIZED FROM THE MACHINE: every limit left at auto, from the memory this
+// server may use (broker.memory; its container's limit, else the machine's),
+// its CPUs and the open files it may hold - what the industry's brokers do
+// with their threads, and protect at run time (the memory guard, admission by
+// load) rather than with fixed counts a small box runs out under and a big
+// one is held to. Whatever is set stays as set; a connection limit the open
+// files cannot hold is lowered to fit, and said. What was chosen is reported
+// at start (sizedReport()).
+struct Sized {
+    unsigned cpus = 1;
+    unsigned long long detected = 0, budget = 0, openFiles = 0;
+    bool containerLimit = false, memoryUnknown = false;
+    std::vector<std::string> chosen, warnings;
+};
+
+static std::string bytesText(unsigned long long n) {
+    char text[32];
+    if (n >= (1ull << 30)) std::snprintf(text, sizeof text, "%.1f GB", n / 1073741824.0);
+    else std::snprintf(text, sizeof text, "%llu MB", n >> 20);
+    return text;
+}
+
+static bool sizeFromMachine(ServerConfig& file, Sized& z, std::string& error) {
+    BrokerSection& b = file.broker;
+    z.cpus = server_os::usableCpus();
+    unsigned long long used = 0, limit = 0;
+    z.containerLimit = server_os::containerMemory(used, limit);
+    z.detected = server_os::usableMemoryBytes();
+    if (z.detected == 0) {
+        z.detected = 1ull << 30;
+        z.memoryUnknown = true;
+    }
+    if (!memoryBudget(b.memory, z.detected, z.budget, error)) {
+        error = "--memory / broker.memory " + error;
+        return false;
+    }
+    if (z.budget > z.detected) {
+        z.warnings.push_back("memory " + bytesText(z.budget) + " is more than the " + bytesText(z.detected) +
+                             " detected: the memory guard and every auto limit assume it is there");
+    }
+    z.openFiles = server_os::raiseOpenFilesLimit();
+    const unsigned long long B = z.budget;
+    const size_t shards = b.shards > 0 ? b.shards : z.cpus;
+    const auto clamp = [](unsigned long long v, long long lo, long long hi) {
+        return (long long)std::max<unsigned long long>((unsigned long long)lo, std::min<unsigned long long>(v, (unsigned long long)hi));
+    };
+    const auto note = [&](const std::string& what, const std::string& value, bool automatic) {
+        z.chosen.push_back(what + " " + value + (automatic ? "" : " (set)"));
+    };
+
+    // Connections: 16 kB each (a TLS one, its buffers and queue, on average),
+    // within the open files - 256 kept for the server's own (its databases,
+    // logs, the API, Kafka).
+    const bool autoConnections = b.maxConnections < 0, autoListeners = b.maxListenerConnections < 0;
+    if (autoConnections) b.maxConnections = clamp(B / 16384, 64, 100000000);
+    if (autoListeners) b.maxListenerConnections = std::max<long long>(100, b.maxConnections / 10);
+    if (z.openFiles != 0) {
+        const long long room = std::max<long long>(64, (long long)z.openFiles - 256);
+        const long long total = b.maxConnections + b.maxListenerConnections;
+        if (total > room) {
+            const long long listeners = std::max<long long>(b.maxListenerConnections ? 1 : 0, room * b.maxListenerConnections / total);
+            const long long main = std::max<long long>(1, room - listeners);
+            if (!autoConnections || !autoListeners) {
+                z.warnings.push_back("max-connections " + std::to_string(b.maxConnections) + " and max-listener-connections " +
+                                     std::to_string(b.maxListenerConnections) + " need " + std::to_string(total + 256) +
+                                     " open files; this process may hold " + std::to_string(z.openFiles) +
+                                     " (raise it: ulimit -n, LimitNOFILE= in its service, --ulimit nofile= in Docker) - lowered to " +
+                                     std::to_string(main) + " and " + std::to_string(listeners));
+            }
+            b.maxConnections = main;
+            b.maxListenerConnections = listeners;
+        }
+    }
+    note("connections", std::to_string(b.maxConnections), autoConnections);
+    note("named-listener room", std::to_string(b.maxListenerConnections), autoListeners);
+    // Logins in progress at once: 256 a CPU - a TLS handshake is a millisecond
+    // or two of one, an authority's answer a few milliseconds of waiting.
+    const bool autoConnecting = b.maxConnecting < 0;
+    if (autoConnecting) b.maxConnecting = clamp(256ull * z.cpus, 256, 16384);
+    b.maxConnecting = std::min(b.maxConnecting, b.maxConnections);
+    note("connecting at once", std::to_string(b.maxConnecting), autoConnecting);
+    if (b.maxConnectRate > 0) note("connect rate", std::to_string(b.maxConnectRate) + "/s", false);
+    // Retained: every shard holds every slot (216 bytes each), plus the message.
+    const bool autoRetained = b.maxRetained < 0;
+    if (autoRetained) b.maxRetained = clamp(B / 16 / (216ull * shards + 512), 1000, 100000000);
+    note("retained", std::to_string(b.maxRetained), autoRetained);
+    const bool autoQueued = b.queueBytesTotal < 0;
+    if (autoQueued) b.queueBytesTotal = (long long)(B / 4);
+    note("queued in sessions", b.queueBytesTotal ? bytesText((unsigned long long)b.queueBytesTotal) : std::string("no cap"), autoQueued);
+    const bool autoInternal = b.internalQueueBytes < 0;
+    if (autoInternal) b.internalQueueBytes = (long long)std::max<unsigned long long>(B / 4, 16ull << 20);
+    note("queued for the server's own", bytesText((unsigned long long)b.internalQueueBytes), autoInternal);
+    const bool autoGroups = file.api.maxQueued < 0;
+    if (autoGroups) file.api.maxQueued = clamp(B / 8 / 1024, 1000, 100000000);
+    note("a group's queue", std::to_string(file.api.maxQueued), autoGroups);
+    const bool autoBehind = file.sessions.writeBehindMb < 0;
+    if (autoBehind) file.sessions.writeBehindMb = std::max<long long>(16, (long long)((B / 8) >> 20));
+    note("write-behind", std::to_string(file.sessions.writeBehindMb) + " MB", autoBehind);
+    AuthoritySection& authority = file.authentication.authority;
+    const bool autoCache = authority.cacheSize < 0, autoPending = authority.maxPending < 0;
+    if (autoCache) authority.cacheSize = clamp(B / 16 / 256, 1000, 100000000);
+    if (autoPending) authority.maxPending = b.maxConnecting;
+    if (authority.enabled) {
+        note("authority answers kept", std::to_string(authority.cacheSize), autoCache);
+        note("authority waiting", std::to_string(authority.maxPending), autoPending);
+    }
+    const bool autoReplay = file.sparkplug.replayWindowMax == 0;
+    if (autoReplay) file.sparkplug.replayWindowMax = (long long)std::max<unsigned long long>(4096, B / 64 / 40);
+    note("replay window", std::to_string(file.sparkplug.replayWindowMax) + " values", autoReplay);
+    return true;
+}
 
 int cmdServe(int argc, char** argv) {
     const std::vector<ArgSpec>& specs = serveSpecs();
@@ -357,15 +471,16 @@ int cmdServe(int argc, char** argv) {
               packet = b.maxPacket, queue = (long long)b.queue,
               subscriptions = (long long)b.subscriptions,
               perLogin = file.authentication.maxSessionsPerLogin,
-              retained = (long long)b.maxRetained;
+              retained = b.maxRetained;
     if (!flag("port", 1883, 0, 65535, port) || !flag("tls-port", 8883, 0, 65535, tlsPort) ||
         !flag("shards", 0, 0, 1024, shards) ||
-        !flag("max-connections", 100000, 1, 100000000, b.maxConnections) ||
-        !flag("max-connect-rate", 1000, 0, 10000000, b.maxConnectRate) ||
+        !flag("max-connections", 0, 1, 100000000, b.maxConnections) ||
+        !flag("max-connect-rate", 0, 0, 10000000, b.maxConnectRate) ||
+        !flag("max-connecting", 0, 1, 10000000, b.maxConnecting) ||
         !flag("receive-maximum", 1024, 1, 65535, b.receiveMaximum) ||
         !flag("topic-alias-maximum", 64, 0, MQTT_MAX_ALIASES, b.topicAliasMaximum) ||
         !flag("max-sessions", 0, 0, 100000000, b.maxSessions) ||
-        !flag("max-listener-connections", 10000, 0, 100000000, b.maxListenerConnections) ||
+        !flag("max-listener-connections", 0, 0, 100000000, b.maxListenerConnections) ||
         !flag("max-packet", 16777216, 64, 268435455, packet) ||
         !flag("queue", 1000, 1, 1000000, queue) ||
         !flag("subscriptions", 1024, 1, 1000000, subscriptions) ||
@@ -374,16 +489,16 @@ int cmdServe(int argc, char** argv) {
         !flag("mailbox", 262144, 4096, 1LL << 28, b.mailbox) ||
         !flag("memory-limit-percent", 85, 0, 99, b.memoryLimitPercent) ||
         !flag("batch-us", 200, 0, 100000, b.batchUs) ||
-        !flag("max-retained", 100000, 0, 100000000, retained) ||
+        !flag("max-retained", 0, 0, 100000000, retained) ||
         !flag("max-session-expiry", 3600, 0, 4294967295LL, b.maxSessionExpiry) ||
         !flag("connect-timeout", 10, 1, 300, b.connectTimeout) ||
         !flag("max-sessions-per-login", 0, 0, 1000000, perLogin) ||
         !flag("min-key-length", 16, 8, 1024, file.authentication.minKeyLength) ||
-        !flag("group-queue", 100000, 1, 100000000, file.api.maxQueued) ||
+        !flag("group-queue", 0, 1, 100000000, file.api.maxQueued) ||
         !flag("api-batch-us", 1000, 0, 100000, file.api.batchUs) ||
         !flag("write-after-ms", 5000, 0, 3600000, file.sessions.writeAfterMs) ||
         !flag("replay-window-max", 0, 0, 1LL << 32, file.sparkplug.replayWindowMax) ||
-        !flag("write-behind-mb", 256, 1, 1LL << 20, file.sessions.writeBehindMb) ||
+        !flag("write-behind-mb", 0, 1, 1LL << 20, file.sessions.writeBehindMb) ||
         !flag("retained-save-after-ms", 60000, 0, 3600000, file.retained.saveAfterMs) ||
         !flag("status-every", 5, 0, 86400, b.statusEvery) ||
         !flag("queue-bytes", 16777216, 0, 1LL << 40, b.queueBytes) ||
@@ -399,7 +514,8 @@ int cmdServe(int argc, char** argv) {
     b.queue = (size_t)queue;
     b.subscriptions = (size_t)subscriptions;
     file.authentication.maxSessionsPerLogin = perLogin;
-    b.maxRetained = (size_t)retained;
+    b.maxRetained = retained;
+    if (args.has("memory")) b.memory = args.get("memory");
     if (args.has("metrics-port")) {
         long long metricsPort = 0;
         if (!args.getInt("metrics-port", 9464, 0, 65535, metricsPort)) {
@@ -514,6 +630,17 @@ int cmdServe(int argc, char** argv) {
         return 2;
     }
 
+    // Every limit left at auto, from this machine (sizeFromMachine), before
+    // anything is made of them.
+    Sized sized;
+    {
+        std::string why;
+        if (!sizeFromMachine(file, sized, why)) {
+            std::fprintf(stderr, "modbee-mqtt serve: %s\n", why.c_str());
+            return 2;
+        }
+    }
+
     ShardedBrokerConfig config;
     config.address = b.address;
     config.port = b.port;
@@ -536,6 +663,7 @@ int cmdServe(int argc, char** argv) {
     config.broker.maxConnections = ShardedBroker::perShard((size_t)b.maxConnections, count);
     config.maxConnectionsTotal = (size_t)b.maxConnections;
     config.connectRate = (uint32_t)b.maxConnectRate;
+    config.maxConnecting = (uint32_t)b.maxConnecting;
     config.broker.receiveMaximum = (uint16_t)b.receiveMaximum;
     config.broker.topicAliasMaximum = (uint16_t)b.topicAliasMaximum;
     const long long totalSessions = b.maxSessions > 0 ? b.maxSessions : b.maxConnections;
@@ -561,11 +689,6 @@ int cmdServe(int argc, char** argv) {
     config.broker.maximumPacketSize = b.maxPacket;
     config.broker.maxQueuedPerSession = b.queue;
     config.broker.maxQueuedBytesPerSession = (size_t)b.queueBytes;
-    // -1: a quarter of the memory the server may use (64 MB if that is unknown).
-    if (b.queueBytesTotal < 0) {
-        const unsigned long long memory = server_os::usableMemoryBytes();
-        b.queueBytesTotal = memory ? (long long)(memory / 4) : 67108864LL;
-    }
     config.broker.maxQueuedBytesTotal = (size_t)((b.queueBytesTotal + (long long)count - 1) / (long long)count);
     config.maxQueuedBytesTotal = (size_t)b.queueBytesTotal;
     config.mailboxCapacity = (size_t)b.mailbox;
@@ -664,6 +787,10 @@ int cmdServe(int argc, char** argv) {
         d.keepDays = file.diagnostics.keepDays;
         d.maxBytes = file.diagnostics.maxSizeMb * 1024 * 1024;
         d.maxRows = file.diagnostics.maxRows;
+        d.writeEveryMs = file.diagnostics.writeEveryMs;
+        d.memoryEntries = (size_t)file.diagnostics.memoryEntries;
+        d.diskPerMinute = file.diagnostics.diskPerMinute;
+        d.activityOnDisk = file.diagnostics.activityOnDisk;
         std::string why;
         if (diagnosticsLog.start(diagnosticsPath, d, why)) {
             diagnosticsOn = true;
@@ -717,10 +844,6 @@ int cmdServe(int argc, char** argv) {
     // taking that shard's publishers' messages (MqttBrokerConfig::shardLocalLogins).
     config.broker.shardLocalLogins.push_back(internalUser);
     config.broker.deepQueueMessages = (size_t)b.internalQueue;
-    if (b.internalQueueBytes < 0) {
-        const unsigned long long quarter = server_os::usableMemoryBytes() / 4;
-        b.internalQueueBytes = (long long)std::max<unsigned long long>(quarter, 256ull << 20);
-    }
     config.broker.deepQueueBytes = (size_t)b.internalQueueBytes;
     config.broker.deepQueueSubscriptions = 1000000;     // a host's filters, every group's: not a device's quota
     if (file.authentication.authority.enabled) {
@@ -855,16 +978,9 @@ int cmdServe(int argc, char** argv) {
         if (!read) why = "api: a tls file could not be read";
         connections.reset(new AppConnections(*hub, file.api.stateDirectory, file.sessions.syncFull));
         connections->journalAfterMs(file.sessions.writeAfterMs);
-        {
-            // A 64th of what this server may use, 40 bytes a value: 1 GB holds
-            // about 420,000 - 42 s at 10,000 values a second, unproven.
-            unsigned long long most = (unsigned long long)file.sparkplug.replayWindowMax;
-            if (most == 0) {
-                const unsigned long long memory = server_os::usableMemoryBytes();
-                most = memory != 0 ? memory / 64 / 40 : (1ULL << 20);
-            }
-            connections->replayWindowMax((size_t)std::min<unsigned long long>(most, 1ULL << 32));
-        }
+        // sizeFromMachine: a 64th of the memory, 40 bytes a value - 1 GB holds
+        // about 420,000, 42 s at 10,000 values a second unproven.
+        connections->replayWindowMax((size_t)std::min<unsigned long long>((unsigned long long)file.sparkplug.replayWindowMax, 1ULL << 32));
         connections->reachThisServer([&server, internalLogin, internalUser, internalPassword](
                                          AppConnections::ThisServer& where) {
             where.port = server.port() != 0 ? server.port() : server.tlsPort();
@@ -898,6 +1014,7 @@ int cmdServe(int argc, char** argv) {
             if (eventsHub) eventsHub->eventsEnabled(on);
         };
         s.diagnostics = diagnosticsOn ? &diagnosticsLog : nullptr;
+        s.memoryBudget = sized.budget;
         s.sparkplugAware = [&aware] { return aware.enabled(); };
         s.setSparkplugAware = [&aware](bool on) { aware.enable(on); };
         if (!read || !api.start(c, s, why)) {
@@ -916,6 +1033,22 @@ int cmdServe(int argc, char** argv) {
                                                           : ", client certificates required");
     }
     std::printf(", up to %lld connections\n", b.maxConnections);
+    // WHAT IT CHOSE, AND FROM WHAT: no limit a surprise.
+    {
+        std::string line = "modbee-mqtt serve: sized for " + std::to_string(sized.cpus) + " CPU(s) and " +
+                           bytesText(sized.budget) +
+                           (b.memory.empty() ? std::string() : " (memory " + b.memory + ")") + " of " +
+                           bytesText(sized.detected) +
+                           (sized.memoryUnknown ? " (unknown - assumed)" : sized.containerLimit ? " (its container's limit)" : " (the machine's)") +
+                           ", " + (sized.openFiles ? std::to_string(sized.openFiles) + " open files" : std::string("no open-files limit")) +
+                           ":";
+        for (size_t i = 0; i < sized.chosen.size(); i++) line += (i ? ", " : " ") + sized.chosen[i];
+        std::printf("%s\n", line.c_str());
+        for (const std::string& w : sized.warnings) {
+            std::printf("modbee-mqtt serve: warning: %s\n", w.c_str());
+            diagnostics::warning("server", "%s\n", w.c_str());
+        }
+    }
     for (const ShardedNamedListenerInfo& named : server.namedListeners()) {
         std::printf("modbee-mqtt serve: listener %s on tls %u (%s), up to %zu connections\n", named.name.c_str(),
                     named.port,
@@ -1048,24 +1181,39 @@ int cmdServe(int argc, char** argv) {
     mq_time_t lastStatus = started;
     const long long every = b.statusEvery;
     mq_time_t lastTrim = started;
-    // THE MEMORY GUARD (broker.memory-limit-percent): watched every 200 ms.
-    const unsigned long long memoryBudget = server_os::usableMemoryBytes();
+    // THE MEMORY GUARD (broker.memory-limit-percent): watched every 200 ms -
+    // its own memory against what it may use (broker.memory), AND its
+    // container's, every process in it together, against the container's
+    // limit: the kernel kills at that limit whoever filled it, and a gateway's
+    // broker sharing 1 GB with its core and drivers was killed while its own
+    // share was a quarter of it.
+    const unsigned long long memoryBudget = sized.budget;
     const long long guardPercent = file.broker.memoryLimitPercent;
     while (!cliStopRequested()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         if (guardPercent > 0 && memoryBudget > 0) {
             const unsigned long long held = server_os::residentBytes();
             const unsigned long long percent = held * 100 / memoryBudget;
-            if (!server.overloaded() && percent >= (unsigned long long)guardPercent) {
+            unsigned long long boxUsed = 0, boxLimit = 0, boxPercent = 0;
+            if (server_os::containerMemory(boxUsed, boxLimit) && boxLimit != 0) boxPercent = boxUsed * 100 / boxLimit;
+            const unsigned long long worst = std::max(percent, boxPercent);
+            if (!server.overloaded() && worst >= (unsigned long long)guardPercent) {
                 server.overloaded(true);
-                diagnostics::error("server", "OVERLOADED: %llu MB held, %llu%% of the %llu MB it may use - taking nothing new in "
-                                   "(new connections wait, publishes are refused 0x97 or dropped at QoS 0) until under %lld%%\n",
-                                   held >> 20, percent, memoryBudget >> 20, guardPercent - 10);
-            } else if (server.overloaded() && percent + 10 < (unsigned long long)guardPercent) {
+                if (percent >= boxPercent) {
+                    diagnostics::error("server", "OVERLOADED: %llu MB held, %llu%% of the %llu MB it may use - taking nothing new in "
+                                       "(new connections wait, publishes are refused 0x97 or dropped at QoS 0) until under %lld%%\n",
+                                       held >> 20, percent, memoryBudget >> 20, guardPercent - 10);
+                } else {
+                    diagnostics::error("server", "OVERLOADED: its container uses %llu MB, %llu%% of its %llu MB limit (this server "
+                                       "%llu MB of it) - taking nothing new in (new connections wait, publishes are refused "
+                                       "0x97 or dropped at QoS 0) until under %lld%%, so the kernel kills nothing\n",
+                                       boxUsed >> 20, boxPercent, boxLimit >> 20, held >> 20, guardPercent - 10);
+                }
+            } else if (server.overloaded() && worst + 10 < (unsigned long long)guardPercent) {
                 server.overloaded(false);
-                diagnostics::warning("server", "no longer overloaded: %llu MB held (%llu%%) - taking connections and publishes "
-                                     "again; %llu publish(es) were refused or dropped meanwhile\n",
-                                     held >> 20, percent, (unsigned long long)server.status().total.overloadRefused);
+                diagnostics::warning("server", "no longer overloaded: %llu MB held (%llu%%), its container at %llu%% - taking "
+                                     "connections and publishes again; %llu publish(es) were refused or dropped meanwhile\n",
+                                     held >> 20, percent, boxPercent, (unsigned long long)server.status().total.overloadRefused);
             }
         }
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))

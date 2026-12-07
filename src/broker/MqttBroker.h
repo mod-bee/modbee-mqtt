@@ -321,6 +321,9 @@ public:
     virtual bool take(mq_time_t& retryInMs) = 0;
     // A taken turn that found no connection waiting.
     virtual void giveBack() = 0;
+    // A connection taken on a turn is answered - its CONNECT accepted, or it
+    // closed: no longer one of those in progress (admission paced by load).
+    virtual void admitted() {}
 };
 #endif
 
@@ -458,6 +461,10 @@ struct MqttBrokerConnection {
     // the kernel backlog until that filled too and then its SYN was dropped,
     // with nothing counted and nothing said.
     bool refuseOnly = false;
+
+    // Taken on a turn of the accept limit (MqttAcceptLimit) and not answered
+    // yet: told admitted() once, when its CONNECT is accepted or it closes.
+    bool admitting = false;
 
     MqttLink link;
 
@@ -928,6 +935,8 @@ private:
     //
     // Host only, like the readiness set itself: a board has no epoll, and
     // what it never uses it should not carry.
+    // No longer in progress (MqttBrokerConnection::admitting); every build.
+    void admittedNow(MqttBrokerConnection& connection);
 #if defined(MQTT_PLATFORM_HOST)
     bool _eventDriven = false;
     std::vector<uint32_t> _work;       // slots to service on the next pass

@@ -13,6 +13,45 @@ minor version may change the API or the configuration, and says how here.
 
 ### Changed
 
+- **Limits sized from the machine.** Those that are a matter of memory are no longer fixed numbers: `--memory` /
+  `broker.memory` (bytes, or a percent of what is detected: its container's limit, else the machine's; default all
+  of it) is what the server may use, and connections (16 kB each, within the open files), the named listeners' room,
+  retained topics, a consumer group's queue, the write-behind, an authority's cache and an edge node's replay window
+  are each a share of it unless set. A gateway's broker given `--memory 25%` takes a quarter, not the whole
+  container it shares. At start the open-files soft limit is raised to the hard one, a connection limit past what it
+  allows is lowered to fit and said, and one line says what was chosen from what. **Changed on upgrade**: defaults
+  follow the machine - `max-connections` was 100,000, `max-retained` 100,000, `group-queue` 100,000,
+  `write-behind-mb` 256, the authority's `cache-size` 1,000,000 and `max-pending` 10,000; set them to keep those.
+- **New connections paced by load** (`--max-connecting`, `broker.max-connecting`, `Admin.PutListeners`
+  `max_connecting`; 256 a CPU): connections taken and not yet answered - a TLS handshake, a CONNECT, an authority's
+  answer - are at most that many at once, and the rest wait in the kernel's backlog, taken as fast as the server
+  answers them. A restart's storm of devices is admitted at the pace the server keeps up with, never a hundred
+  thousand handshakes and authority questions at once; named listeners are not held by it. The fixed 1,000 a second
+  (`max-connect-rate`) is off by default (0), still settable; 20,000 devices took 20 s to get in under it.
+- **The memory guard watches the container too**: past `memory-limit-percent` of its limit for every process in it
+  together (less the file cache), it takes nothing new in, as for its own share. A gateway's broker was killed by the
+  kernel at the container's limit while its own share was a quarter of it.
+- **The diagnostics log writes only what is wrong, backed off.** Connects, disconnects and subscriptions are kept in
+  memory (the newest 20,000 of every kind, `memory-entries`), read with the file; refusals, warnings and errors,
+  sign-ups, admin changes, links, starts and stops go to the file - the same again within a minute counted and
+  written once with its count, at most `disk-per-minute` (120) a minute, in batches at most every `write-every-ms`
+  (10 s): each commit is 30-40 kB of write-ahead log, and one an entry was a megabyte for 25 entries on a gateway.
+  `activity-on-disk: true` keeps the comings and goings in the file too.
+
+- **`Authority.Serve` says it is open at once**: its response headers go when it accepts the stream, not with the
+  first question, so an authority asked nothing for a while sees it is open (a refusal is still a status alone).
+- **The hosts file is not rewritten when nothing in it changed** (a gateway rewrote an empty one 28 times in 20 s).
+- **An edge node's devices and current values are written at a clean stop, not on every change.** Each `PutDevice`
+  rewrote every declaration of every edge node - 9.6 MB a time for a gateway of 50,000 metrics, its 45 sections
+  about 200 MB at each start and 9.6 MB more whenever a screen began watching a section - and its current values
+  were rewritten once a second while they changed. Now its bdSeq is written as it moves (a few bytes), its node's
+  own declaration when `PutEdgeNode` changes it (the same again is not written), and devices and values at a clean
+  stop; after a kill the application declares its devices again as its stream reconnects.
+- **`sessions: sync: full` no longer writes an edge node's own live values at once**: they follow
+  `write-after-ms`, as under `normal` - on the disk only if one waits unproven. Full is for what a client handed the
+  server (a consumer group's message, a QoS 1/2 publish kept for a session), on the disk before it is acknowledged,
+  as before. Writing every live value cost a gateway at 10,000 values a second most of a core and its flash: a
+  SetValues call 0.19 ms became 0.93, every value written.
 - **No per-login limit by default** (`max-sessions-per-login`, `max-retained-per-login`: 0, as Mosquitto, EMQX and
   HiveMQ have none). They were 8 sessions and 1,000 retained topics a shard: a fleet sharing one login - 410
   Sparkplug nodes on a platform - had 94 refused, a total that hung on the shard count and the hash of each client
@@ -40,6 +79,10 @@ minor version may change the API or the configuration, and says how here.
   a person chose, or from another system) is kept too: at least `authentication: min-key-length` (16,
   `--min-key-length`) characters, found by its whole text, kept as a PBKDF2 hash with the store's own salt. The login
   store gains two columns in place (its shape 4); every key there stays as it was, active.
+- **`Admin.Stats`: the disk and the memory** - what the process has written to storage since it started
+  (`disk_written_bytes`, of it `state_files_written_bytes`), so a gateway's flash wear can be watched; what it holds
+  (`resident_bytes`), may use (`memory_budget`), and its container's use and limit. `Admin.ListListeners`:
+  `max_connecting`, `connecting` now, `connects_held`. `Admin.ListLog`: `repeated`, `over_rate`.
 - **What an edge node the server runs did, in its `SparkplugEdgeNodeInfo`**: its last 1,024 `SetValues` timed
   (`set_values_wait`, waiting for the connections thread; `set_values_run`, run there - p50, p99, max); values sent
   live and kept as history (`values_sent`, `values_kept`); its replay window's size, what it holds, and what it wrote

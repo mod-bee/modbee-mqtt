@@ -515,12 +515,23 @@ private:
     static bool sameSessionOf(const AppSparkplugHostSpec& was, const AppSparkplugHostSpec& now);
     void regroupHost(Host& host, const AppSparkplugHostSpec& spec);   // its new groups, its session kept
     void serviceHost(Connection& connection);
-    void saveHosts();
+    // Hosts and edge nodes to the state directory - what an operator or an
+    // application set, never what runs (online devices, seq, values). Only
+    // what changed: the same text again is not written.
+    //   Runtime: hosts, and each node with its own declarations only.
+    //   DevicesChanged: nothing now. A gateway's sections come and go as
+    //     screens watch them, and each PutDevice rewrote every declaration of
+    //     every node - 9.6 MB a time, 220 MB as a gateway put its 45.
+    //   Everything: devices too - at a clean stop (stop()). After a kill the
+    //     application declares its devices again as its stream reconnects.
+    enum class Save { Runtime, DevicesChanged, Everything };
+    void saveHosts(Save what = Save::Runtime);
+    size_t _nodesSaved = 0, _hostsSaved = 0;   // hashes of what is on the disk
     bool loadHosts(std::string& error);
     void startEdgeNode(Connection& connection);
     void serviceEdgeNode(Connection& connection);
     // What an edge node keeps across a restart (EdgeNode::savedBdSeq):
-    // written when its bdSeq moves, and at most once a second as values do.
+    // written when its bdSeq moves, its values with it and at a clean stop.
     void saveEdgeState(EdgeNode& edge, bool now);
     void loadEdgeState(EdgeNode& edge);
     // Its replay window on the disk (EdgeNode::journal): written before a
@@ -534,7 +545,7 @@ private:
     // A spec stored and applied: where it runs, born anew when its session
     // must change (connection, group, node, primary host), else its
     // declarations changed in the session it has.
-    bool applyEdgeNode(const AppSparkplugEdgeNodeSpec& spec, std::string& error);
+    bool applyEdgeNode(const AppSparkplugEdgeNodeSpec& spec, std::string& error, bool devicesOnly = false);
     void redeclare(Connection& connection, const AppSparkplugEdgeNodeSpec& next);
     // Room for one more value of `bytes` in what it keeps, the oldest dropped
     // for it; and what is older than its age limit, dropped.

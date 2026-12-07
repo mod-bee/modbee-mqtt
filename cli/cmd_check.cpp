@@ -53,8 +53,9 @@ int cmdCheck(int argc, char** argv) {
         std::printf(" - broker on %s", b.address.c_str());
         if (b.plain) std::printf(" port %u", b.port);
         if (b.tls) std::printf(" tls %u", b.tlsPort);
-        std::printf(", %zu shard(s)%s, up to %lld connections", b.shards,
-                    b.shards == 0 ? " (one per core)" : "", b.maxConnections);
+        std::printf(", %zu shard(s)%s, ", b.shards, b.shards == 0 ? " (one per core)" : "");
+        if (b.maxConnections < 0) std::printf("connections sized from the machine at start");
+        else std::printf("up to %lld connections", b.maxConnections);
         if (!config.authentication.database.empty()) {
             const bool fileAdmin = config.authentication.hasAdmin && !config.authentication.accounts.empty();
             std::printf("; MQTT: device logins in %s, admin %s%s%s, default-topics %s",

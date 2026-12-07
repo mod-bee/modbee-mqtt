@@ -35,6 +35,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -58,6 +59,29 @@ struct DiagnosticsSettings {
     int64_t maxBytes = 100LL * 1024 * 1024;  // the file's size, at most
     int64_t maxRows = 1000000;               // 0: no row limit
     size_t queue = 50000;                    // entries waiting to be written, at most
+    // WRITTEN IN BATCHES, at most this often (or once 2048 wait): every commit
+    // writes the row's pages, three indexes' and the file's own - 30-40 kB of
+    // write-ahead log - so one entry a commit was a megabyte for 25 entries on
+    // a gateway's flash. Looking at the log (query()) writes what waits first.
+    int64_t writeEveryMs = 10000;
+    // ON DISK ONLY WHAT IS WRONG, OR RARE AND WORTH KEEPING: refusals, failed
+    // handshakes, warnings and errors, sign-ups, admin changes, links, starts
+    // and stops. A client connecting, going, subscribing (connected,
+    // disconnected, subscribed, unsubscribed) is kept in memory only - the
+    // newest `memoryEntries` of everything, which query() reads with the file -
+    // so a busy server's comings and goings never wear an SD card or eMMC.
+    size_t memoryEntries = 20000;
+    // True: those go to the file as well - a full record of who came and
+    // went, on a server whose disk can take it.
+    bool activityOnDisk = false;
+    // AND BACKED OFF: the same entry again (kind, client, code, reason) within
+    // a minute is counted, not written - once the minute is out it is written
+    // with how many more there were; and at most `diskPerMinute` entries go to
+    // the file a minute - past it they stay in memory, and one warning says
+    // how many. A fault repeating a thousand times a second writes a line a
+    // minute. 0: no per-minute limit.
+    int64_t diskPerMinute = 120;
+    int64_t repeatWindowMs = 60000;          // "the same again" counts within this; 0: every one written
 };
 
 struct DiagnosticsQuery {
@@ -80,6 +104,9 @@ struct DiagnosticsStatus {
     uint64_t dropped = 0;                // the queue was full
     uint64_t failed = 0;                 // a batch the file would not take
     uint64_t removed = 0;                // deleted for age, rows or size
+    uint64_t repeated = 0;               // not written: the same again within a minute (counted on the next)
+    uint64_t overRate = 0;               // not written: past disk-per-minute (in memory)
+    uint64_t inMemory = 0;               // held in memory now
     std::string lastError;
 };
 
@@ -97,8 +124,12 @@ public:
     // Writes what is queued and stops. Safe to call twice.
     void stop();
 
-    // Queues one entry. Never blocks on the file; a full queue drops it.
+    // Takes one entry: in memory, and queued for the file if it is one that
+    // goes there (DiagnosticsSettings::memoryEntries, diskPerMinute). Never
+    // blocks on the file; a full queue drops it from the file.
     void record(DiagnosticsEntry entry);
+    // Whether entries of `kind` go to the file (else memory only).
+    static bool isActivity(const std::string& kind);
 
     // The limits, changed while it runs (config.set diagnostics.*). Turned
     // off, nothing more is recorded; the file and what it holds stay.
@@ -133,6 +164,7 @@ private:
     bool openFile(std::string& error);
     void closeFile();
     bool writeBatch(std::vector<DiagnosticsEntry>& batch);
+    bool queryDisk(const DiagnosticsQuery& query, std::vector<DiagnosticsEntry>& out, std::string& error);
     void trim(bool ageToo);
     void makeRoom(double fraction);   // the oldest `fraction` of the entries go
     int64_t pragma(const char* name);
@@ -160,6 +192,24 @@ private:
 
     std::mutex _readMutex;                   // query()'s own connection
     sqlite3* _reader = nullptr;
+
+    // In memory (record(), query()), under _mutex: the newest entries of every
+    // kind; the last id given (going on from the file's); and
+    // the back-off - each entry's last write, and how many more since.
+    std::deque<DiagnosticsEntry> _memory;
+    int64_t _lastId = 0;
+    struct Repeat {
+        int64_t at = 0;                      // when one was last written
+        uint64_t more = 0;                   // not written since
+        DiagnosticsEntry last;               // the newest of them
+    };
+    std::map<std::string, Repeat> _repeats;
+    int64_t _minuteStart = 0;
+    int64_t _minuteWritten = 0;
+    uint64_t _minuteOver = 0;
+    uint64_t _repeated = 0, _overRate = 0;
+    void queueLocked(DiagnosticsEntry entry);   // to the file's queue, _mutex held
+    void sweepLocked(int64_t now);              // repeats a minute old, written with their count
 };
 
 // =============================================================================

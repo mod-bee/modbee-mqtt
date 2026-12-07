@@ -1343,6 +1343,10 @@ message ListLogReply {
   repeated LogEntry entries = 1;
   string next_page_token = 2;      // more: the next page, or (with after_id) the id to follow from
   uint64 dropped = 3;              // entries the server could not keep up with since it started
+  // Kept in memory, not written to the file, since it started: the same again within a minute (written once the
+  // minute is out, with how many), and past diagnostics.disk-per-minute.
+  uint64 repeated = 4;
+  uint64 over_rate = 5;
 }
 
 message NameRef {
@@ -1498,9 +1502,13 @@ message ListenersChange {
   optional uint32 queue = 6;             // messages per session, 1 to 1000000
   optional uint64 queue_bytes = 7;       // bytes per session; 0: no cap
   optional uint64 queue_bytes_total = 8; // bytes in every session together, the whole server's; 0: no cap
-  // New connections taken a second, the whole server's, as `serve --max-connect-rate`; 0: no limit. Past it the
-  // rest wait in the kernel's backlog - a slower connect, not a refusal.
+  // New connections taken a second, the whole server's, as `serve --max-connect-rate`; 0: no fixed rate (paced by
+  // load, max_connecting). Past it the rest wait in the kernel's backlog - a slower connect, not a refusal.
   optional uint32 connect_rate = 9;
+  // Connections taken and not yet answered (a TLS handshake, a CONNECT, an authority's answer) at once, the whole
+  // server's, as `serve --max-connecting`; 0: no cap. Past it the rest wait in the backlog as above: taken as fast as
+  // the server answers them. Named listeners are not paced.
+  optional uint32 max_connecting = 11;
   // The named listeners, as `serve --listener`: absent, as they are; present, the whole set - one named as now keeps
   // its connections (a port that moves too), one left out is turned off and its connections closed (MQTT 5: 0x98).
   optional ExtraListeners extra = 10;
@@ -1529,8 +1537,11 @@ message Listeners {
   uint32 queue = 5;
   uint64 queue_bytes = 6;
   uint64 queue_bytes_total = 7;
-  uint32 connect_rate = 8;             // new connections a second; 0: no limit
+  uint32 connect_rate = 8;             // new connections a second; 0: no fixed rate
   uint64 listener_connections_ceiling = 9;  // the most every named listener's max_connections may add up to
+  uint32 max_connecting = 10;          // connections in progress at once; 0: no cap
+  uint32 connecting = 11;              // in progress now: taken, not yet answered
+  uint64 connects_held = 12;           // times a new connection waited for its turn (max_connecting, connect_rate)
 }
 message ListenerInfo {
   Listener kind = 1;               // a named listener: TLS
@@ -1600,4 +1611,15 @@ message StatsReply {
   // refused (0x97) or dropped (QoS 0) while it was.
   bool overloaded = 23;
   uint64 overload_refused = 24;
+  // THE DISK: bytes this process has written to storage since it started, every file and database together, as the
+  // system counts them (Linux, Windows; 0 elsewhere) - what wears an SD card or eMMC - and, of them, the state files
+  // written whole (connections, edge nodes and hosts, settings).
+  uint64 disk_written_bytes = 25;
+  uint64 state_files_written_bytes = 26;
+  // THE MEMORY: what it holds now (resident); what it may use (serve --memory: its container's limit, else the
+  // machine's, or a share); and its container's, every process in it together (0 without one).
+  uint64 resident_bytes = 27;
+  uint64 memory_budget = 28;
+  uint64 container_memory_used = 29;
+  uint64 container_memory_limit = 30;
 }
