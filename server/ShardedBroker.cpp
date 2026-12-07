@@ -203,12 +203,22 @@ public:
     // whether it is TLS. Both fixed when that listener was made.
     MqttConnectionPool* connectionPool() const override { return _listener->connectionPool(); }
     bool isSecure() const override { return _listener->isSecure(); }
+    const char* onlyLogin() const override { return _listener->onlyLogin(); }
     MqttListener* listener() const { return _listener; }
 
 private:
     ShardedBroker::Shard* _holder;
     uint32_t _origin;
     MqttListener* _listener;
+};
+
+// One shard's socket for the server's own connections to itself
+// (ShardedBrokerConfig::internalLogin): loopback, an ephemeral port, that login
+// only. Counted as every plain connection is.
+class InternalListener : public MqttTcpListener {
+public:
+    std::string login;
+    const char* onlyLogin() const override { return login.c_str(); }
 };
 
 // One shard's socket for a named listener: TLS, counted in the listener's own
@@ -256,6 +266,7 @@ struct ShardedBroker::Shard {
 #if MQTT_TLS_SOCKETS
     MqttTlsListener tlsListener;
 #endif
+    InternalListener internal;         // ShardedBrokerConfig::internalLogin
     MqttPollSet readiness;
     WakeSignal wake;
     // Waiting, or about to (run()): only then is it signalled (flushWakes()).
@@ -339,6 +350,7 @@ struct ShardedBroker::Shard {
     }
     void endListeners() {
         listener.end();
+        internal.end();
 #if MQTT_TLS_SOCKETS
         tlsListener.end();
         for (NamedTlsListener* listening : named) listening->end();
@@ -1159,6 +1171,8 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
             shard->proxies[origin].push_back(std::unique_ptr<RemoteRelease>(new RemoteRelease(
                 shard.get(), (uint32_t)origin, &_shards[origin]->tlsListener)));
 #endif
+            shard->proxies[origin].push_back(std::unique_ptr<RemoteRelease>(new RemoteRelease(
+                shard.get(), (uint32_t)origin, &_shards[origin]->internal)));
         }
     }
 
@@ -1198,6 +1212,7 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
     _everyShardListens = everyShardListens;
     uint16_t port = config.port;
     uint16_t tlsPort = config.tls.port;
+    uint16_t internalPort = 0;
     for (std::unique_ptr<Shard>& shard : _shards) {
         Shard& s = *shard;
         s.config = config.broker;
@@ -1215,6 +1230,15 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
                 return abandon("shard " + std::to_string(s.index) + ": " + s.listener.lastError());
             }
             if (port == 0) port = s.listener.boundPort();
+        }
+        if (!config.internalLogin.empty() && listens) {
+            s.internal.login = config.internalLogin;
+            s.internal.configure("127.0.0.1", internalPort, pool);
+            s.internal.setReusePort(count > 1);
+            if (!s.internal.begin()) {
+                return abandon("shard " + std::to_string(s.index) + " (internal): " + s.internal.lastError());
+            }
+            if (internalPort == 0) internalPort = s.internal.boundPort();
         }
 #if MQTT_TLS_SOCKETS
         if (config.tls.enabled && listens) {
@@ -1250,6 +1274,7 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
         s.broker.watchOverload(&_overloaded);
         s.broker.setAcceptLimit(_connectRate.get());
         if (config.plain && listens) s.broker.addListener(s.listener);
+        if (!config.internalLogin.empty() && listens) s.broker.addListener(s.internal);
 #if MQTT_TLS_SOCKETS
         if (config.tls.enabled && listens) s.broker.addListener(s.tlsListener);
 #endif
@@ -1315,6 +1340,7 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
     _address = config.address;
     _port = config.plain ? port : 0;
     _tlsPort = config.tls.enabled ? tlsPort : 0;
+    _internalPort = config.internalLogin.empty() ? 0 : internalPort;
     _maxConnections = config.maxConnectionsTotal ? config.maxConnectionsTotal
                                                  : _shards[0]->broker.config().maxConnections * count;
     _maxPacket = _shards[0]->broker.config().maximumPacketSize;

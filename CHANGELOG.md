@@ -26,6 +26,11 @@ minor version may change the API or the configuration, and says how here.
   `FAILED_PRECONDITION` "it is not connected", and an application that restarted and asked at once logged a failure.
   It is taken now: born at once, or by the next birth, with what the node declares then. `NOT_FOUND` only for a node
   that is not running.
+- **A `this_server` connection connects with every device port closed**: it used the plain listener, or the TLS one,
+  so a server started `--no-plain` with no TLS - a gateway whose devices may not connect yet - left it backing off
+  ("this server has no listener to reach it on") and the edge nodes on it never born; and turning the plain listener
+  off disconnected it with the devices. The server's own connections now have a listener of their own: loopback, a
+  port the system picks, its own login only (any other refused, 0x87), up whatever device listeners are open.
 - **`Connections.Reconnect` starts the backoff again** from its first step: an attempt asked for that fails is tried
   again within a second, not after what earlier failures had grown the wait to (up to a minute).
 

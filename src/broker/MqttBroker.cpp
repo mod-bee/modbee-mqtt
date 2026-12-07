@@ -2585,6 +2585,17 @@ bool MqttBroker::authorise(MqttBrokerConnection& connection, MqttBrokerAction ac
                            ) {
     reasonCode = MQ_REASON_NOT_AUTHORIZED;
 
+#if defined(MQTT_PLATFORM_HOST)
+    // A listener for one login only: anyone else is refused here, whatever a
+    // hook would have said.
+    if (action == MqttBrokerAction::Connect && connection.origin != nullptr) {
+        if (const char* only = connection.origin->onlyLogin()) {
+            const size_t length = strlen(only);
+            if (userName.length != length || memcmp(userName.data, only, length) != 0) return false;
+        }
+    }
+#endif
+
     const char* certificateName =
         connection.transport ? connection.transport->peerCertificateName() : "";
     if (certificateName == nullptr) certificateName = "";

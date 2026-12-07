@@ -1133,8 +1133,9 @@ message ConnectionSpec {
   uint32 topic_alias_maximum = 17; // 0: none
   uint32 maximum_packet_size = 18; // the largest it takes; 0: no limit
   // This server itself, as one of its own clients - `servers` not needed: what a Sparkplug host or edge node on the
-  // server's own devices runs on. Over loopback, on the plain listener (or the TLS one), with a login the server
-  // keeps for it - an ordinary one: every topic but the $ ones.
+  // server's own devices runs on. Over loopback, on a listener the server keeps for its own connections (that login
+  // only), so it is up whatever device listeners are open; with a login the server keeps for it - an ordinary one:
+  // every topic but the $ ones.
   bool this_server = 19;
   // Kafka as the link instead (docs/kafka.md, "Kafka as a connection's link"): the connection's client is connected
   // to a broker of its own inside this server, which is bridged to these Kafka topics in the envelope - so Consume,

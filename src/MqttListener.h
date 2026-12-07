@@ -117,5 +117,10 @@ public:
 
     // Whether its connections are TLS - what the permission hook is told.
     virtual bool isSecure() const { return false; }
+
+    // The one login it takes, or null: any. A connection through it that
+    // logs in as anyone else is refused (0x87) before any hook is asked - a
+    // server's listener for its own connections to itself.
+    virtual const char* onlyLogin() const { return nullptr; }
 #endif
 };

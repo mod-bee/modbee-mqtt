@@ -194,6 +194,12 @@ struct ShardedBrokerConfig {
     // added while it runs (changeListeners) up to it. 0: none.
     size_t listenerRoom = 0;
     std::vector<ShardedNamedListener> named;   // at the start
+    // THE SERVER'S OWN CONNECTIONS TO ITSELF (a Sparkplug host or edge node on
+    // its own devices): a listener of their own on loopback, an ephemeral
+    // port, taking this login only - up whatever the device listeners are,
+    // and untouched when they are turned off or moved. Listed nowhere a
+    // client would look (internalPort()). Empty: none.
+    std::string internalLogin;
     size_t shards = 0;                 // 0: one per core
     // Messages waiting in one shard's inbox, from all the other shards
     // together - each sender's ring gets an equal share, a power of two, at
@@ -252,6 +258,7 @@ public:
     void stop();
 
     uint16_t port() const { return _port; }        // 0 if there is no plain listener
+    uint16_t internalPort() const { return _internalPort; }   // 0: none (ShardedBrokerConfig::internalLogin)
     uint16_t tlsPort() const { return _tlsPort; }  // 0 if there is no TLS listener
     const std::string& address() const { return _address; }
     size_t shardCount() const { return _shards.size(); }
@@ -352,6 +359,7 @@ private:
     std::string _address;
     std::atomic<uint16_t> _port{0};
     std::atomic<uint16_t> _tlsPort{0};
+    uint16_t _internalPort = 0;          // set once, at start
     std::atomic<size_t> _maxConnections{0};
     std::atomic<uint32_t> _maxPacket{0};
     std::atomic<size_t> _maxQueued{0}, _maxQueuedBytes{0}, _maxQueuedBytesTotal{0};

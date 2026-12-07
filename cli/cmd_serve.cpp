@@ -835,6 +835,10 @@ int cmdServe(int argc, char** argv) {
         for (int i = 0; i < 48; i++) internalPassword.push_back(digits[random() & 15]);
     }
     bool internalLogin = false;
+    // Reached on a listener of its own (loopback, an ephemeral port, this
+    // login only), so it is up whatever device listeners are open - a
+    // gateway with every device port closed still runs its own edge nodes.
+    config.internalLogin = internalUser;
     config.broker.unlimitedLogins.push_back(internalUser);
     // The server's own connections to itself (a Sparkplug host taking every
     // node's data, a group's connection held back while its application is
@@ -994,6 +998,17 @@ int cmdServe(int argc, char** argv) {
         connections->replayWindowMax((size_t)std::min<unsigned long long>((unsigned long long)file.sparkplug.replayWindowMax, 1ULL << 32));
         connections->reachThisServer([&server, internalLogin, internalUser, internalPassword](
                                          AppConnections::ThisServer& where) {
+            if (server.internalPort() != 0) {
+                where.host = "127.0.0.1";
+                where.port = server.internalPort();
+                where.tls = false;
+                // Always said: with no login checked at all, a name is still taken.
+                where.hasLogin = true;
+                where.user = internalUser;
+                where.password = internalPassword;
+                where.shards = (uint32_t)server.shardCount();
+                return true;
+            }
             where.port = server.port() != 0 ? server.port() : server.tlsPort();
             where.tls = server.port() == 0;
             // Loopback, unless the listener is bound to one address only.
