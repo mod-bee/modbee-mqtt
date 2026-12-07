@@ -11,6 +11,14 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Changed
+
+- **No per-login limit by default** (`max-sessions-per-login`, `max-retained-per-login`: 0, as Mosquitto, EMQX and
+  HiveMQ have none). They were 8 sessions and 1,000 retained topics a shard: a fleet sharing one login - 410
+  Sparkplug nodes on a platform - had 94 refused, a total that hung on the shard count and the hash of each client
+  id. Still settable, for a broker shared by several customers; the server's `max-sessions` and `max-retained` bound
+  every login as before. **Changed on upgrade**: set them back to 8 and 1000 to keep the old limits.
+
 ## [0.1.18]
 
 Limits, safeguards and the disk. Every limit the server has can be set - a `serve` flag, a `modbee.yaml` key, the

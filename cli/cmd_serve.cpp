@@ -150,7 +150,7 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"max-retained", 0, true, "retained topics kept, whole server (default 100000)"},
         {"max-session-expiry", 0, true, "the longest a disconnected session is kept, seconds (default 3600)"},
         {"connect-timeout", 0, true, "seconds a connection has to send its CONNECT, TLS included (default 10)"},
-        {"max-sessions-per-login", 0, true, "sessions one login may hold, per shard (default 8, 0 no limit)"},
+        {"max-sessions-per-login", 0, true, "sessions one login may hold, per shard (default 0: no limit)"},
         {"group-queue", 0, true, "messages a consumer group holds (default 100000)"},
         {"api-batch-us", 0, true, "a Consume stream waits this long (us) for more deliveries before it writes (default 1000; 0: at once)"},
         {"write-after-ms", 0, true, "a group's message or an edge node's value is written once unconfirmed this long (default 5000; sync full: at once)"},
@@ -375,7 +375,7 @@ int cmdServe(int argc, char** argv) {
         !flag("max-retained", 100000, 0, 100000000, retained) ||
         !flag("max-session-expiry", 3600, 0, 4294967295LL, b.maxSessionExpiry) ||
         !flag("connect-timeout", 10, 1, 300, b.connectTimeout) ||
-        !flag("max-sessions-per-login", 8, 0, 1000000, perLogin) ||
+        !flag("max-sessions-per-login", 0, 0, 1000000, perLogin) ||
         !flag("group-queue", 100000, 1, 100000000, file.api.maxQueued) ||
         !flag("api-batch-us", 1000, 0, 100000, file.api.batchUs) ||
         !flag("write-after-ms", 5000, 0, 3600000, file.sessions.writeAfterMs) ||

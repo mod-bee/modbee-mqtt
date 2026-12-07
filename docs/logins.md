@@ -278,13 +278,15 @@ authentication:
 and a login uses only the topics its rules name; one that should use every
 topic is given `#` on purpose.
 
-**One login, one share.** On a shared broker, no login may take what the
-others need:
+**One login, one share.** On a broker shared by several customers, no login
+may take what the others need. Off by default (0 = no limit, as Mosquitto,
+EMQX and HiveMQ have none): a fleet of devices sharing one login is the usual
+case, and the server's own `max-sessions` and `max-retained` still bound it.
 
 ```yaml
 authentication:
-  max-sessions-per-login: 8      # client identifiers one login may hold (0 = no limit)
-  max-retained-per-login: 1000   # retained topics one login may hold (0 = no limit)
+  max-sessions-per-login: 8      # client identifiers one login may hold (default 0 = no limit)
+  max-retained-per-login: 1000   # retained topics one login may hold (default 0 = no limit)
 ```
 
 A CONNECT that would give a login one session more is refused with 0x97

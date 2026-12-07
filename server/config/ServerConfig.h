@@ -391,9 +391,13 @@ struct AuthenticationSection {
     std::string defaultTopics = "all";
 
     // What one login may hold, admins excepted: sessions (client
-    // identifiers), and retained topics. 0 = no limit. Per shard.
-    long long maxSessionsPerLogin = 8;
-    long long maxRetainedPerLogin = 1000;
+    // identifiers), and retained topics. 0 = no limit (the default, as
+    // Mosquitto, EMQX and HiveMQ have none): a fleet that shares one login -
+    // hundreds of Sparkplug nodes, say - was refused past 8 a shard, a total
+    // that hung on the shard count and the hash of each client id. For a
+    // broker shared by several customers. Per shard.
+    long long maxSessionsPerLogin = 0;
+    long long maxRetainedPerLogin = 0;
 
     AuthoritySection authority;
 };
