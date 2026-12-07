@@ -2747,6 +2747,7 @@ void edgeInfoTo(const AppSparkplugEdgeNodeInfo& info, v1::SparkplugEdgeNodeInfo&
     wire.set_replay_written(info.replayWritten);
     wire.set_values_sent(info.valuesSent);
     wire.set_values_kept(info.valuesKept);
+    wire.set_commands_unclaimed(info.commandsUnclaimed);
     const auto latency = [](const AppLatency& l, v1::Latency& out) {
         out.set_samples(l.samples);
         out.set_p50_us(l.p50);

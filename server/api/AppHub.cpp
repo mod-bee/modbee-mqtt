@@ -819,20 +819,25 @@ std::map<std::string, uint8_t> AppHub::filtersFor(const std::string& connection)
     return out;
 }
 
-void AppHub::connectionMessage(const std::string& connection, const std::shared_ptr<const AppMessage>& message) {
+size_t AppHub::connectionMessage(const std::string& connection, const std::shared_ptr<const AppMessage>& message) {
     std::lock_guard<std::mutex> guard(_lock);
     const MqttSpan topic = spanOf(message->topic);
+    size_t groups = 0;
     for (auto& named : _groups) {
         Group& group = *named.second;
         if (group.connection != connection) continue;
         for (const std::string& filter : group.options.filters) {
             if (mq_topicMatches(spanOf(filter), topic)) {
                 // Refused only past the room AppHub::roomFor kept for it.
-                if (!group.options.excludes(topic)) take(group, message);
+                if (!group.options.excludes(topic)) {
+                    take(group, message);
+                    groups++;
+                }
                 break;
             }
         }
     }
+    return groups;
 }
 
 bool AppHub::roomFor(const std::string& connection, size_t more) const {

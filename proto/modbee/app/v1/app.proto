@@ -588,6 +588,10 @@ message SparkplugEdgeNodeInfo {
   // in the connection's queue, on the wire at its next write - or kept).
   Latency set_values_wait = 19;
   Latency set_values_run = 20;
+  // NCMD and DCMD for it that no group on its connection took - the application not attached: dropped, never kept
+  // for later (a write applied late is worse than none). Its node holds their subscriptions for its whole session
+  // and answers a rebirth request itself, attached or not; a named group keeps what comes for its next member.
+  uint64 commands_unclaimed = 21;
 }
 // Microseconds, over a recent window of samples.
 message Latency {

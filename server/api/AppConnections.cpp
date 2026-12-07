@@ -474,6 +474,8 @@ struct AppConnections::EdgeNode {
     // as history (in outbox.db); and live values the replay window wrote to
     // outbox.db for waiting write-after-ms unproven.
     uint64_t valuesSent = 0, valuesKept = 0, replayWritten = 0;
+    // NCMD and DCMD for it that no group on its connection took: dropped.
+    uint64_t commandsUnclaimed = 0;
     // Its last kCalls SetValues, microseconds: waiting for the manager's
     // thread, and run there (published, or kept).
     static const size_t kCalls = 1024;
@@ -1005,7 +1007,9 @@ struct AppConnections::Connection {
         if (message.properties) m->properties.copyForForwarding(*message.properties);
         m->brokerTimeMs = utcNowMs();
         m->connection = self.spec.id;
-        if (self.edge && (m->topic.find("/NCMD/") != std::string::npos || m->topic.find("/DCMD/") != std::string::npos)) {
+        const bool command = self.edge && (m->topic.find("/NCMD/") != std::string::npos ||
+                                           m->topic.find("/DCMD/") != std::string::npos);
+        if (command) {
             // A command to this node names its metrics by the aliases its births gave them.
             const MqttSparkplugNode& node = *self.edge->library;
             std::shared_ptr<AppSparkplugNames> names(new AppSparkplugNames());
@@ -1048,7 +1052,11 @@ struct AppConnections::Connection {
                 }
             }
         }
-        self.owner->_hub.connectionMessage(self.spec.id, m);
+        const size_t taken = self.owner->_hub.connectionMessage(self.spec.id, m);
+        // A command to its edge node no group took - the application not
+        // attached: dropped, never kept (a write applied late is worse than
+        // none), and counted. A rebirth request the node has answered itself.
+        if (command && taken == 0) self.edge->commandsUnclaimed++;
     }
 
     // This server itself, as reachThisServer() says now, or a Kafka link's
@@ -3283,6 +3291,7 @@ AppSparkplugEdgeNodeInfo edgeInfoOf(const AppSparkplugEdgeNodeSpec& spec, const 
     info.replayWritten = e->replayWritten;
     info.valuesSent = e->valuesSent;
     info.valuesKept = e->valuesKept;
+    info.commandsUnclaimed = e->commandsUnclaimed;
     info.setValuesWait = AppLatency::of(e->callWait);
     info.setValuesRun = AppLatency::of(e->callRun);
     for (const std::string& d : spec.devices) {

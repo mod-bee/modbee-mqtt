@@ -43,7 +43,8 @@ minor version may change the API or the configuration, and says how here.
 - **What an edge node the server runs did, in its `SparkplugEdgeNodeInfo`**: its last 1,024 `SetValues` timed
   (`set_values_wait`, waiting for the connections thread; `set_values_run`, run there - p50, p99, max); values sent
   live and kept as history (`values_sent`, `values_kept`); its replay window's size, what it holds, and what it wrote
-  to `outbox.db` (`replay_size`, `replay_held`, `replay_written`). And a connection's bytes both ways
+  to `outbox.db` (`replay_size`, `replay_held`, `replay_written`); commands for it no group took, dropped
+  (`commands_unclaimed`). And a connection's bytes both ways
   (`ConnectionInfo.bytes_in`, `bytes_out`).
 
 ### Fixed
@@ -51,7 +52,9 @@ minor version may change the API or the configuration, and says how here.
 - **An edge node the server runs lost its host's commands while the application's stream was closed** (a restart, a
   broken stream): its NCMD and DCMD were the application's subscriptions, and an MQTT subscription is one per filter,
   so the stream closing unsubscribed the node - born, and deaf to Live Demand and rebirth requests until it was born
-  again. The node holds them for its whole session now, as Sparkplug asks, and a host its own STATE and groups; a
+  again. The node holds them for its whole session now, as Sparkplug asks, and a host its own STATE and groups. It
+  answers a rebirth request itself, the application attached or not; any other command no group takes is dropped
+  and counted (`commands_unclaimed`) - never kept for later, as a write applied late is worse than none - and a
   named group keeps what comes while it has no member, for its next one.
 - **An edge node's replay window let values go every second on a healthy link**: it was sized from the node's own
   metrics (twice them, at least 4,096), and a node declaring 4 whose devices add 50,000 sends 10,000 values a second

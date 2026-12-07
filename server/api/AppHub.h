@@ -239,7 +239,8 @@ public:
     // the retained messages sent if either wants them.
     std::map<std::string, uint8_t> filtersFor(const std::string& connection) const;
     // A message a managed connection received, for its groups.
-    void connectionMessage(const std::string& connection, const std::shared_ptr<const AppMessage>& message);
+    // The groups that took it (0: none on the connection wants it).
+    size_t connectionMessage(const std::string& connection, const std::shared_ptr<const AppMessage>& message);
     // Whether every group on `connection` that refuses when full (on_full:
     // refuse, the default) has room for `more` messages. While one has not,
     // the connection reads nothing more (MqttClient::holdReceive): what it is

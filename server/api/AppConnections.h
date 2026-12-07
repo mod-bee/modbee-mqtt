@@ -314,6 +314,7 @@ struct AppSparkplugEdgeNodeInfo {
     uint64_t replayLost = 0, tooLargeForServer = 0;
     uint64_t replayHeld = 0, replaySize = 0, replayWritten = 0;
     uint64_t valuesSent = 0, valuesKept = 0;
+    uint64_t commandsUnclaimed = 0;        // NCMD and DCMD no group on its connection took: dropped
     AppLatency setValuesWait, setValuesRun;
 };
 
