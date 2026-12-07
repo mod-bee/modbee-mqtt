@@ -2804,6 +2804,10 @@ bool AppConnections::reconnect(const std::string& id, const AppPublish* will, Ap
             }
             c.state = AppConnectionState::Connecting;
             c.asked = true;
+            // Asked for: the backoff starts again from its first step, so an
+            // attempt that fails now is tried again in a second, not after
+            // what the failures before the ask had grown it to.
+            c.backoffMs = 1000;
             if (info) *info = infoOf(c);
             found = true;
         }
@@ -4032,8 +4036,15 @@ bool AppConnections::rebirthEdgeNode(const std::string& id, std::string& error) 
             error = "no edge node \"" + id + "\" running";
             return;
         }
-        done = at->second->edge->library->rebirth();
-        if (!done) error = "it is not connected";
+        // Born again now; or, between sessions (a connection put again, a
+        // link down), by the next session's own birth, which carries what is
+        // declared now; or, its birth not yet sendable (a primary host's STATE
+        // awaited, no room to queue it), by the node as soon as it is. Asked
+        // at any of those moments it is the same answer: a birth with the
+        // aliases it declares now is coming. A gateway's application that
+        // restarted and asked as its connection came back up was refused.
+        at->second->edge->library->rebirth();
+        done = true;
     });
     return done;
 }

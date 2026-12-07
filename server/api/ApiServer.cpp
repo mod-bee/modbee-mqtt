@@ -3114,7 +3114,7 @@ public:
         std::string error;
         reactor->Finish(_connections->rebirthEdgeNode(request->id(), error)
                             ? grpc::Status::OK
-                            : grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, error));
+                            : grpc::Status(grpc::StatusCode::NOT_FOUND, error));
         return reactor;
     }
 

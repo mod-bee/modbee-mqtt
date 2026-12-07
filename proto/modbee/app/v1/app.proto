@@ -515,6 +515,8 @@ service Sparkplug {
   rpc DeleteEdgeNode(SparkplugEdgeNodeRef) returns (Empty);   // its NDEATH first; what it kept is dropped
   rpc SetValues(SparkplugValuesRequest) returns (SparkplugValuesReply);
   rpc SetDeviceState(SparkplugDeviceStateRequest) returns (Empty);  // DBIRTH (online) or DDEATH
+  // Born again: now, or - between sessions, or its birth waiting for a primary host's STATE - as soon as it can be,
+  // with what it declares then. NOT_FOUND only for a node not running.
   rpc RebirthEdgeNode(SparkplugEdgeNodeRef) returns (Empty);
   // What it keeps and how fast it sends it, changed while it runs - no birth, its devices untouched (PutEdgeNode
   // would replace them): the fields given, the rest as they are. Twenty gateways back at once can be told to send

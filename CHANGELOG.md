@@ -21,6 +21,13 @@ minor version may change the API or the configuration, and says how here.
 - **A slow link no longer writes every value to the disk**: an edge node's held values are written only once its link
   has proven nothing for twice `write-after-ms` (dead, not noticed yet) or it is not born - a link that still proves,
   however late, keeps them in memory.
+- **`RebirthEdgeNode` is no longer refused between sessions**: asked while the node's connection was coming up again -
+  put again, or the link down - or while its birth waited for a primary host's STATE, it answered
+  `FAILED_PRECONDITION` "it is not connected", and an application that restarted and asked at once logged a failure.
+  It is taken now: born at once, or by the next birth, with what the node declares then. `NOT_FOUND` only for a node
+  that is not running.
+- **`Connections.Reconnect` starts the backoff again** from its first step: an attempt asked for that fails is tried
+  again within a second, not after what earlier failures had grown the wait to (up to a minute).
 
 ### Added
 
