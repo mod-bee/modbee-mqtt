@@ -11,6 +11,15 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.19]
+
+The disk, the machine and the edge. A gateway on an SD card or eMMC: under 10,000 values a second the server writes
+nothing to its disk, its log keeps only what is wrong and backs off, and declaring a gateway's devices no longer
+rewrites megabytes. Limits that are a matter of memory are sized from the machine - or from the share given it
+(`--memory 25%`) - and said at start; a container's limit is watched so the kernel kills nothing; new connections
+are taken as fast as the server answers them. An edge node keeps its host's commands whatever the application does,
+and its replay window follows the flow. Site keys can be suspended, revoked and pasted back.
+
 ### Changed
 
 - **Limits sized from the machine.** Those that are a matter of memory are no longer fixed numbers: `--memory` /
@@ -1268,7 +1277,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.18...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.19...HEAD
+[0.1.19]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.18...v0.1.19
 [0.1.18]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.17...v0.1.18
 [0.1.17]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.16...v0.1.17
 [0.1.16]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.15...v0.1.16
