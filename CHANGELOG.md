@@ -11,6 +11,15 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.20]
+
+The storm and the gateway. A gateway that kept the commands of a hundred screens no longer grows until it is killed:
+one table of names per edge node, shared by every command. A storm of reconnects is taken at the pace the server and
+its application keep up with - an authority asked at its own pace, its answers kept across a restart, a running
+server taken over by an application that restarts, consume flow in bytes, a client told "not now" waiting. And a
+gateway with every device port closed runs its own edge nodes: the server's connections to itself have a listener of
+their own.
+
 ### Fixed
 
 - **A gateway's server grew until the kernel killed it while screens watched it**: every NCMD or DCMD for an edge node
@@ -1331,7 +1340,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.19...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.20...HEAD
+[0.1.20]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.19...v0.1.20
 [0.1.19]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.18...v0.1.19
 [0.1.18]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.17...v0.1.18
 [0.1.17]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.16...v0.1.17
