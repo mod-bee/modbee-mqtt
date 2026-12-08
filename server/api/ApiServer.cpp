@@ -2481,6 +2481,9 @@ grpc::Status status(KafkaControl& kafka, v1::KafkaStatus& reply) {
         out->set_send(m.send);
         out->set_success(m.success);
         out->set_failed(m.failed);
+        out->set_failed_queue_full(m.queueFull);
+        out->set_last_failure(m.lastFailure);
+        out->set_last_failure_ms(m.lastFailureAt);
         out->set_too_large(m.tooLarge);
         out->set_latency_micros(m.latencyMicros);
         out->set_polled(m.polled);

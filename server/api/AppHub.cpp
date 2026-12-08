@@ -483,6 +483,12 @@ AppHub::Member* AppHub::open(const AppConsumeOptions& options, AppConsumer* cons
             return nullptr;
         }
     }
+    for (const std::string& filter : options.excludeFilters) {
+        if (!mq_topicFilterIsValid(spanOf(filter)) || mq_isSharedFilter(spanOf(filter))) {
+            error = "\"" + filter + "\" (exclude_filters) is not a topic filter";
+            return nullptr;
+        }
+    }
     for (size_t i = 0; i < options.subscribeOptions.size(); i++) {
         const uint8_t byte = options.subscribeOptions[i];
         if ((byte & MQ_SUBOPT_QOS_MASK) > MQ_QOS_2 || (byte & MQ_SUBOPT_RESERVED_MASK) != 0 ||
@@ -532,8 +538,24 @@ AppHub::Member* AppHub::open(const AppConsumeOptions& options, AppConsumer* cons
         if (changed) {
             existing.options.filters = options.filters;
             existing.options.subscribeOptions = options.subscribeOptions;
-            keepGroup(existing);
         }
+        // Its excludes, as the latest open names them (topics and origins):
+        // kept as first made, a group asked to leave Sparkplug to another
+        // went on taking it, and nothing said so.
+        auto sorted = [](std::vector<std::string> v) {
+            std::sort(v.begin(), v.end());
+            v.erase(std::unique(v.begin(), v.end()), v.end());
+            return v;
+        };
+        if (sorted(options.excludeFilters) != sorted(existing.options.excludeFilters)) {
+            existing.options.excludeFilters = options.excludeFilters;
+            changed = true;
+        }
+        if (sorted(options.excludeOrigins) != sorted(existing.options.excludeOrigins)) {
+            existing.options.excludeOrigins = options.excludeOrigins;
+            changed = true;
+        }
+        if (changed) keepGroup(existing);
     }
     Group& group = *found->second;
     Member* member = new Member();

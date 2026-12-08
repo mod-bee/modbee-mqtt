@@ -359,11 +359,15 @@ The server's verdict is its worst mapping's. A server with no Kafka is
      "committed":53,"logStart":50,"logEnd":57,"outOfRange":false,"fetchState":"active"}]}],
  "toKafka":[{"id":"messages","verdict":"stalled","since":1796346026000,
    "reasons":["Kafka cluster main unreachable for 41 s"],"send":1335,"success":1332,"failed":3,
-   "lastSuccessAt":1796346025000}]}
+   "failedQueueFull":0,"lastSuccessAt":1796346025000,
+   "lastFailure":"Local: Message timed out","lastFailureAt":1796346056000}]}
 ```
 
 - **Times** are milliseconds since 1970 (UTC), `null` when never. `since` is
   when the verdict began.
+- **`failed`** counts since the server started; `failedQueueFull` those of
+  them refused at once because the producer's queue was full. `lastFailure`
+  says why the last one failed and `lastFailureAt` when (absent when none has).
 - **`server`** is the machine's host name - in Docker, the container's
   (`hostname:` in compose).
 - **`state`**: `starting`, `joining` (no partition yet), `assigned`,
@@ -920,7 +924,8 @@ Besides the broker's own counters
 | --- | --- |
 | `modbee_kafka_mqtt_to_kafka_send_total{mapping}` | Records handed to the producer |
 | `modbee_kafka_mqtt_to_kafka_success_total{mapping}` | Acknowledged by Kafka |
-| `modbee_kafka_mqtt_to_kafka_failed_total{mapping}` | Refused by Kafka or the producer |
+| `modbee_kafka_mqtt_to_kafka_failed_total{mapping}` | Refused by Kafka or the producer, since the server started. Why the last one failed is in `Kafka.Status` (`last_failure`, `last_failure_ms`) and `/health` (`lastFailure`), and the [diagnostics log](diagnostics.md) has a warning naming the reason (at most one a second; repeats folded together) |
+| `modbee_kafka_mqtt_to_kafka_queue_full_total{mapping}` | Of those: refused at once because the producer's queue was full - Kafka slower than the flow |
 | `modbee_kafka_mqtt_to_kafka_too_large_total{mapping}` | Over `max-record-bytes` |
 | `modbee_kafka_mqtt_to_kafka_latency_seconds_sum{mapping}` | Produce-to-acknowledgement time; divide by `success_total` |
 | `modbee_kafka_kafka_to_mqtt_polled_total{mapping}` | Records read |

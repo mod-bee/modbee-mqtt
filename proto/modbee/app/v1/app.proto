@@ -1081,7 +1081,7 @@ message KafkaMappingStatus {
   bool to_kafka = 2;
   uint64 send = 3;                         // mqtt-to-kafka: handed to the producer
   uint64 success = 4;                      //   Kafka has it
-  uint64 failed = 5;
+  uint64 failed = 5;                       //   refused by Kafka or the producer, since the server started
   uint64 too_large = 6;                    //   over max_record_bytes, never sent
   uint64 latency_micros = 7;               //   summed over success
   uint64 polled = 8;                       // kafka-to-mqtt: records read
@@ -1091,6 +1091,9 @@ message KafkaMappingStatus {
   int64 lag = 12;                          //   records behind the end of its partitions, at the last statistics; -1 not known yet
   uint64 waits = 13;                       //   wait_when_full: times a partition stopped until the sessions had room
   uint32 waiting = 14;                     //   wait_when_full: partitions stopped so now
+  uint64 failed_queue_full = 15;           //   of failed: refused at once, the producer's queue full (Kafka slower than the flow)
+  string last_failure = 16;                //   why the last one failed, as librdkafka said it ("" none since start)
+  int64 last_failure_ms = 17;              //   when (ms since 1970 UTC); 0 none
 }
 
 // =============================================================================

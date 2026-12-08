@@ -80,6 +80,7 @@ struct KafkaMappingCounters {
     std::atomic<uint64_t> send{0};        // mqtt-to-kafka: handed to the producer
     std::atomic<uint64_t> success{0};     //   acknowledged by Kafka
     std::atomic<uint64_t> failed{0};      //   refused by Kafka or the producer
+    std::atomic<uint64_t> queueFull{0};   //   of them: refused at once, the producer's queue full
     std::atomic<uint64_t> tooLarge{0};    //   over max-record-bytes, never sent
     std::atomic<uint64_t> latencyMicros{0};   // sum, for success; / success = mean
     std::atomic<int64_t> lastSuccessAt{0};    //   the last record Kafka acknowledged
@@ -98,6 +99,12 @@ struct KafkaMappingCounters {
     std::atomic<bool> fetching{false};    //   a partition fetching at a position (fetch_state active), at the last statistics
     mutable std::mutex healthLock;
     KafkaConsumerHealth health;           //   kafka-to-mqtt, under healthLock
+    std::string lastFailure;              //   mqtt-to-kafka: why the last record failed, under healthLock
+    int64_t lastFailureAt = 0;            //   and when (Unix ms), under healthLock
+    int64_t failureLoggedAt = 0;          //   the log told of one, at most once a second, under healthLock
+    // A record that failed: counted, its reason kept and logged (problems only;
+    // the log folds repeats together).
+    void noteFailure(const std::string& mapping, const char* why, bool queueWasFull, int64_t now);
 };
 
 struct KafkaPipeStatus {
@@ -106,6 +113,9 @@ struct KafkaPipeStatus {
         bool toKafka = true;
         std::string cluster;
         uint64_t send = 0, success = 0, failed = 0, tooLarge = 0, latencyMicros = 0;
+        uint64_t queueFull = 0;             // of failed: the producer's queue full
+        std::string lastFailure;            // why the last one failed
+        int64_t lastFailureAt = 0;          // Unix ms; 0 none since start
         int64_t lastSuccessAt = 0, failingSince = 0;
         uint64_t polled = 0, published = 0, invalid = 0, refused = 0, stale = 0;
         uint64_t waits = 0;

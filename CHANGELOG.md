@@ -11,6 +11,19 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A named group opened again with other `exclude_filters` takes them**: it kept the excludes it was first made
+  with, so a `#` group told to leave Sparkplug to another went on taking it, and nothing said so. The latest open's
+  excludes - and `exclude_origins` - are the group's now, kept across a restart. An exclude that is not a topic
+  filter is refused, naming it.
+- **A record Kafka did not take says why**: `modbee_kafka_mqtt_to_kafka_failed_total` counted, and nothing said what
+  failed - a burst that recovered within the minute the stalled check waits for left only a number. Each mapping
+  now keeps the last failure's reason and time (`Kafka.Status` `last_failure`, `last_failure_ms`; `/health`
+  `lastFailure`, `lastFailureAt`), counts those refused because the producer's queue was full
+  (`failed_queue_full`, `modbee_kafka_mqtt_to_kafka_queue_full_total`), and the diagnostics log has a warning naming
+  the reason - at most one a second, repeats folded together.
+
 ## [0.1.20]
 
 The storm and the gateway. A gateway that kept the commands of a hundred screens no longer grows until it is killed:

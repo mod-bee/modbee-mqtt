@@ -747,6 +747,30 @@ int KafkaPipe::Shard::onConsumerStatistics(rd_kafka_t*, char* json, size_t lengt
     return 0;
 }
 
+void KafkaMappingCounters::noteFailure(const std::string& mapping, const char* why, bool queueWasFull, int64_t now) {
+    failed.fetch_add(1, std::memory_order_relaxed);
+    if (queueWasFull) queueFull.fetch_add(1, std::memory_order_relaxed);
+    int64_t none = 0;
+    failingSince.compare_exchange_strong(none, now, std::memory_order_relaxed);
+    std::string reason = why != nullptr ? why : "unknown";
+    bool log = false;
+    {
+        std::lock_guard<std::mutex> guard(healthLock);
+        lastFailure = reason;
+        lastFailureAt = now;
+        if (now - failureLoggedAt >= 1000) {
+            failureLoggedAt = now;
+            log = true;
+        }
+    }
+    // Never silent: a burst that fails and then recovers within the minute the
+    // stalled check waits for left only a count, and nobody could say why.
+    if (log) {
+        diagnostics::warning("kafka", "mqtt-to-kafka %s: records failed: %s - the publishers were refused (QoS 1/2) or the "
+                                      "records lost (QoS 0)\n", mapping.c_str(), reason.c_str());
+    }
+}
+
 // Runs inside rd_kafka_poll(), on the shard's own thread.
 void KafkaPipe::Shard::onDelivery(rd_kafka_t*, const rd_kafka_message_t* message, void* opaque) {
     Shard& shard = *static_cast<Shard*>(opaque);
@@ -764,9 +788,7 @@ void KafkaPipe::Shard::onDelivery(rd_kafka_t*, const rd_kafka_message_t* message
         const int64_t latency = rd_kafka_message_latency(message);
         if (latency > 0) counters.latencyMicros.fetch_add((uint64_t)latency, std::memory_order_relaxed);
     } else {
-        counters.failed.fetch_add(1, std::memory_order_relaxed);
-        int64_t none = 0;
-        counters.failingSince.compare_exchange_strong(none, unixMillis(), std::memory_order_relaxed);
+        counters.noteFailure(topic.owner->config.id, rd_kafka_err2str(message->err), false, unixMillis());
     }
     if (deferral == 0) return;
     shard.held.fetch_sub(1, std::memory_order_relaxed);
@@ -1275,11 +1297,10 @@ uint32_t KafkaPipe::offer(uint32_t shardIndex, MqttBroker& broker, const MqttBro
         // the backpressure signal, and it is answered, not waited out.
         rd_kafka_error_t* failure = rd_kafka_produceva(shard.routeProducer[m]->handle, vu, n);
         if (failure != nullptr) {
+            to.counters->noteFailure(to.config.id, rd_kafka_error_string(failure),
+                                     rd_kafka_error_code(failure) == RD_KAFKA_RESP_ERR__QUEUE_FULL, unixMillis());
             rd_kafka_error_destroy(failure);
             if (headers) rd_kafka_headers_destroy(headers);   // still ours when the produce failed
-            to.counters->failed.fetch_add(1, std::memory_order_relaxed);
-            int64_t none = 0;
-            to.counters->failingSince.compare_exchange_strong(none, unixMillis(), std::memory_order_relaxed);
             if (deferral != 0) {
                 broker.concludeDeferred(deferral, 1, 1, kQuotaExceeded);
                 parties++;
@@ -2120,6 +2141,12 @@ KafkaPipeStatus KafkaPipe::status() const {
         m.send = to->counters->send.load();
         m.success = to->counters->success.load();
         m.failed = to->counters->failed.load();
+        m.queueFull = to->counters->queueFull.load();
+        {
+            std::lock_guard<std::mutex> guard(to->counters->healthLock);
+            m.lastFailure = to->counters->lastFailure;
+            m.lastFailureAt = to->counters->lastFailureAt;
+        }
         m.tooLarge = to->counters->tooLarge.load();
         m.latencyMicros = to->counters->latencyMicros.load();
         m.lastSuccessAt = to->counters->lastSuccessAt.load();
@@ -2232,6 +2259,8 @@ void renderKafkaMetrics(const KafkaPipeStatus& status, std::string& out) {
            "Records Kafka acknowledged.", status, true, &M::success);
     series(out, "modbee_kafka_mqtt_to_kafka_failed_total", "counter",
            "Records Kafka or the producer refused.", status, true, &M::failed);
+    series(out, "modbee_kafka_mqtt_to_kafka_queue_full_total", "counter",
+           "Of the failed: refused at once, the producer's queue full.", status, true, &M::queueFull);
     series(out, "modbee_kafka_mqtt_to_kafka_too_large_total", "counter",
            "Messages over max-record-bytes, never sent.", status, true, &M::tooLarge);
     series(out, "modbee_kafka_mqtt_to_kafka_latency_seconds_sum", "counter",

@@ -320,8 +320,12 @@ bool renderKafkaHealth(const KafkaPipeStatus& status, std::string& out) {
         first = false;
         jsonReasons(out, m.health.reasons);
         out += ",\"send\":" + std::to_string(m.send) + ",\"success\":" + std::to_string(m.success) +
-               ",\"failed\":" + std::to_string(m.failed);
+               ",\"failed\":" + std::to_string(m.failed) + ",\"failedQueueFull\":" + std::to_string(m.queueFull);
         jsonTime(out, "lastSuccessAt", m.lastSuccessAt);
+        if (m.lastFailureAt != 0) {
+            out += ",\"lastFailure\":" + json::quote(m.lastFailure);
+            jsonTime(out, "lastFailureAt", m.lastFailureAt);
+        }
         out += "}";
     }
     out += "]}\n";
