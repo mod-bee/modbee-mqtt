@@ -3059,8 +3059,8 @@ class ArenaMessages : public grpc::MessageAllocator<Request, Reply> {
     class Holder : public grpc::MessageHolder<Request, Reply> {
     public:
         Holder() : _arena(options()) {
-            this->set_request(google::protobuf::Arena::CreateMessage<Request>(&_arena));
-            this->set_response(google::protobuf::Arena::CreateMessage<Reply>(&_arena));
+            this->set_request(google::protobuf::Arena::Create<Request>(&_arena));
+            this->set_response(google::protobuf::Arena::Create<Reply>(&_arena));
         }
         void Release() override { delete this; }
 

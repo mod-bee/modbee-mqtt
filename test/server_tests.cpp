@@ -538,10 +538,10 @@ static void memoryGuardLetsGoOfHeldMemory() {
     bool letGo = false;
     for (unsigned long long p = 87; p < 140; p += 2) letGo = letGo || growing.sample(p, 0) != MemoryGuard::Act::None;
     ok(!letGo && growing.holding(), "still growing: it holds");
-    MemoryGuard near(s);
-    for (int i = 0; i < 5; i++) near.sample(90, 0);
+    MemoryGuard nearLimit(s);
+    for (int i = 0; i < 5; i++) nearLimit.sample(90, 0);
     bool nearLetGo = false;
-    for (int i = 0; i < 100; i++) nearLetGo = nearLetGo || near.sample(90, 96) == MemoryGuard::Act::LetGoSteady;
+    for (int i = 0; i < 100; i++) nearLetGo = nearLetGo || nearLimit.sample(90, 96) == MemoryGuard::Act::LetGoSteady;
     ok(!nearLetGo, "  never with the container near the kernel's limit");
     MemoryGuard off(s);
     for (int i = 0; i < 5; i++) off.sample(90, 0);
