@@ -1,0 +1,5 @@
+/* The C interface, and nothing else: every other symbol stays inside. */
+{
+    global: modbee_*;
+    local: *;
+};

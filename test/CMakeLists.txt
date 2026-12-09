@@ -24,6 +24,25 @@ foreach(name IN LISTS MODBEE_TESTS)
     set_tests_properties(${name} PROPERTIES TIMEOUT 300)
 endforeach()
 
+# The C interface (libmodbee_mqtt), against a broker in this process.
+if(TARGET modbee_mqtt_c)
+    add_executable(c_api_tests c_api_tests.cpp)
+    target_link_libraries(c_api_tests PRIVATE modbee_mqtt_c modbee-mqtt)
+    target_compile_features(c_api_tests PRIVATE cxx_std_17)
+    if(MSVC)
+        target_compile_options(c_api_tests PRIVATE /W4 /utf-8)
+    else()
+        target_compile_options(c_api_tests PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME c_api_tests COMMAND c_api_tests)
+    set_tests_properties(c_api_tests PROPERTIES TIMEOUT 300)
+    if(WIN32)
+        # The DLL beside the test, so it is found.
+        add_custom_command(TARGET c_api_tests POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                           $<TARGET_FILE:modbee_mqtt_c> $<TARGET_FILE_DIR:c_api_tests>)
+    endif()
+endif()
+
 # The server tier, where it is built (Linux; Windows with wepoll).
 if(TARGET modbee-server AND TARGET modbee-sessions AND TARGET modbee-retained)
     add_executable(server_tests server_tests.cpp)

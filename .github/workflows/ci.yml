@@ -128,6 +128,107 @@ jobs:
           path: vcpkg-cache
           key: vcpkg-${{ matrix.triplet }}-${{ hashFiles('vcpkg-cache/**') }}
 
+  # THE LIBRARY ON ANDROID: built by the NDK for the phones' and the
+  # emulator's ABIs, with wolfSSL (Android has no OpenSSL to link), by the
+  # script release.yml runs (scripts/release/build-android.sh). The NDK is
+  # pinned (r27c, the long-term release) rather than the runner's, which moves
+  # under us; the wolfSSL it downloads is cached, by the script that asks for it.
+  android:
+    name: Android ${{ matrix.abi }} - the library, by the NDK
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a, x86_64]
+    env:
+      MODBEE_ANDROID_CACHE: ${{ github.workspace }}/.android-cache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+          local-cache: true
+      - name: autotools, for wolfSSL's configure
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq autoconf automake libtool
+      - name: wolfSSL, restored
+        uses: actions/cache@v4
+        with:
+          path: .android-cache
+          key: android-${{ matrix.abi }}-${{ hashFiles('scripts/release/build-android.sh') }}
+      - name: Build and package
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: sh scripts/release/build-android.sh ${{ matrix.abi }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ matrix.abi }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # THE TESTS ON ANDROID ITSELF: bionic is not glibc - its sockets, clocks,
+  # resolver and signals are what a phone runs. The x86_64 build, on an
+  # emulator with hardware acceleration (KVM), its tests pushed and run there.
+  android-emulator:
+    name: Android x86_64 - the tests, on an emulator
+    runs-on: ubuntu-latest
+    env:
+      MODBEE_ANDROID_CACHE: ${{ github.workspace }}/.android-cache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+          local-cache: true
+      - name: autotools, for wolfSSL's configure
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq autoconf automake libtool
+      - name: wolfSSL, restored
+        uses: actions/cache@v4
+        with:
+          path: .android-cache
+          key: android-x86_64-${{ hashFiles('scripts/release/build-android.sh') }}
+      - name: Build
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: sh scripts/release/build-android.sh x86_64
+      - name: KVM, for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      # The booted emulator kept, so a run after the first starts it from a
+      # snapshot in seconds instead of booting it.
+      - name: The emulator, restored
+        uses: actions/cache@v4
+        id: avd
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-30-x86_64
+      - name: The emulator's snapshot, made
+        if: steps.avd.outputs.cache-hit != 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: default
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: false
+          script: echo "snapshot made"
+      - name: The tests, on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: default
+          force-avd-creation: false
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: sh scripts/release/test-android.sh build-android-x86_64
+
   # THE SERVER ON WINDOWS, AS IT SHIPS: modbee-mqtt.exe with everything - the CLI,
   # the server, the Kafka pipe and the Application API (librdkafka, gRPC and
   # protobuf from vcpkg, statically linked, cached between runs) - built by

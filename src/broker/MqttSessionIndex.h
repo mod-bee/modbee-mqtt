@@ -41,7 +41,9 @@
 #include <string.h>
 #include <string>
 #include <vector>
-#if defined(__linux__)
+#if defined(__ANDROID__)
+#include <stdlib.h>           // arc4random: bionic's, at every API level
+#elif defined(__linux__)
 #include <sys/random.h>
 #endif
 
@@ -53,7 +55,10 @@
 inline uint32_t mq_indexHashSeed() {
     static const uint32_t seed = [] {
         uint32_t value = 0;
-#if defined(__linux__)
+#if defined(__ANDROID__)
+        // getrandom() is bionic's from API 28 only; arc4random() always, from the kernel's pool.
+        value = arc4random();
+#elif defined(__linux__)
         if (getrandom(&value, sizeof value, GRND_NONBLOCK) != (ssize_t)sizeof value) value = 0;
 #endif
         // Elsewhere, or if the kernel had nothing: weaker, still not public.

@@ -27,6 +27,7 @@ option(MQTT_BUILD_DEV_TESTS "Also the development suite (internal/test), where i
 option(MQTT_SANITIZE        "Build with the address and undefined behaviour sanitizers" OFF)
 option(MQTT_SANITIZE_THREAD "Build with the thread sanitizer (excludes MQTT_SANITIZE)" OFF)
 option(MQTT_NO_EXCEPTIONS   "Build without exceptions or RTTI, as a wrapper would" OFF)
+option(MQTT_BUILD_C_API     "Build the C interface: the client as a shared library, libmodbee_mqtt" ON)
 
 # The `modbee-mqtt` command-line tool (cli/) and the server tier (server/: one
 # broker per core behind one port, and the Kafka pipe). Host-only: they live
@@ -234,6 +235,91 @@ if(MSVC)
     target_compile_options(modbee-mqtt PRIVATE /W4)
 else()
     target_compile_options(modbee-mqtt PRIVATE -Wall -Wextra)
+endif()
+
+# THE C INTERFACE (c/modbee_mqtt_c.h): the client and a Sparkplug B edge
+# node, behind plain C, as one shared library any language can load - Dart's
+# FFI, JNI, ctypes. Its own build of those sources, so it carries nothing
+# else: only the C symbols are exported, the rest is hidden and what nothing
+# calls is dropped.
+if(MQTT_BUILD_C_API)
+    set(MQTT_C_SOURCES
+        c/modbee_mqtt_c.cpp
+        src/MqttPlatform.cpp
+        src/MqttTypes.cpp
+        src/MqttResult.cpp
+        src/MqttCapabilities.cpp
+        src/MqttSession.cpp
+        src/MqttOperations.cpp
+        src/MqttAliases.cpp
+        src/MqttLink.cpp
+        src/MqttTopicRegistry.cpp
+        src/MqttClient.cpp
+        src/MqttDevice.cpp
+        src/MqttWire.cpp
+        src/MqttProperties.cpp
+        src/MqttOwnedProperties.cpp
+        src/MqttPacket.cpp
+        src/MqttTopic.cpp
+        src/MqttTimerWheel.cpp
+        src/MqttFixed.cpp
+        src/transport/MqttTcpTransport.cpp
+        src/transport/MqttTlsTransport.cpp
+        src/transport/MqttIdentity.cpp
+        src/transport/MqttCertificate.cpp
+        src/transport/MqttChannelTls.cpp
+        src/transport/MqttConnectTask.cpp
+        src/codec/MqttCodecV5.cpp
+        src/codec/MqttCodecV311.cpp
+        src/typed/MqttValue.cpp
+        src/sparkplug/MqttSparkplugTypes.cpp
+        src/sparkplug/MqttSparkplugValue.cpp
+        src/sparkplug/MqttSparkplugPayload.cpp
+        src/sparkplug/MqttSparkplugTopic.cpp
+        src/sparkplug/MqttSparkplugNode.cpp
+        src/sparkplug/MqttSparkplugHistory.cpp
+    )
+    add_library(modbee_mqtt_c SHARED ${MQTT_C_SOURCES})
+    set_target_properties(modbee_mqtt_c PROPERTIES
+        OUTPUT_NAME modbee_mqtt
+        POSITION_INDEPENDENT_CODE ON
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+        PUBLIC_HEADER c/modbee_mqtt_c.h)
+    target_compile_features(modbee_mqtt_c PRIVATE cxx_std_14)
+    target_include_directories(modbee_mqtt_c
+        PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/c> $<INSTALL_INTERFACE:include>
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(modbee_mqtt_c PRIVATE MODBEE_MQTT_C_BUILD MODBEE_MQTT_C_VERSION="${PROJECT_VERSION}")
+    if(WIN32)
+        target_compile_definitions(modbee_mqtt_c PRIVATE NOMINMAX)
+        target_link_libraries(modbee_mqtt_c PRIVATE ws2_32)
+    else()
+        target_link_libraries(modbee_mqtt_c PRIVATE Threads::Threads)
+    endif()
+    if(wolfssl_FOUND)
+        target_link_libraries(modbee_mqtt_c PRIVATE wolfssl::wolfssl)
+    elseif(OpenSSL_FOUND)
+        target_link_libraries(modbee_mqtt_c PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    if(MSVC)
+        target_compile_options(modbee_mqtt_c PRIVATE /W4)
+    else()
+        # Small: optimised for size outside a debug build, and every function
+        # and object in a section of its own so the linker drops the unused.
+        target_compile_options(modbee_mqtt_c PRIVATE -Wall -Wextra -ffunction-sections -fdata-sections
+                               $<$<NOT:$<CONFIG:Debug>>:-Os>)
+        if(APPLE)
+            target_link_options(modbee_mqtt_c PRIVATE -Wl,-dead_strip)
+        else()
+            # Only the C functions are exported (the standard library's templates
+            # would be too: libstdc++ marks its namespace visible), and the static
+            # libraries it pulls in - a TLS engine - stay inside it.
+            target_link_options(modbee_mqtt_c PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL
+                                "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/c/modbee_mqtt_c.map")
+            set_property(TARGET modbee_mqtt_c APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/c/modbee_mqtt_c.map)
+        endif()
+    endif()
 endif()
 
 # =============================================================================

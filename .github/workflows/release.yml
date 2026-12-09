@@ -1,11 +1,14 @@
 # THE RELEASE: push a tag v1.2.3 and this builds modbee for Linux (x64, arm64)
-# and Windows (x64), tests each build, signs every file, and publishes a
-# GitHub release with the notes from CHANGELOG.md and the files to download.
+# and Windows (x64), and the library for Android, tests each build, signs
+# every file, and publishes a GitHub release with the notes from CHANGELOG.md
+# and the files to download.
 #
 #   modbee-mqtt_<v>-1_amd64.deb, modbee-mqtt_<v>-1_arm64.deb   Debian, Ubuntu: modbee installed
 #   modbee-mqtt-<v>-1.x86_64.rpm, modbee-mqtt-<v>-1.aarch64.rpm RHEL, Rocky, Alma, Fedora: the same
 #   modbee-mqtt-<v>-linux-x86_64, modbee-mqtt-<v>-linux-arm64  one static binary (musl), any Linux
 #   modbee-mqtt-<v>-windows-x86_64.exe                    one file, also a Windows service
+#   modbee-mqtt-<v>-android-<abi>.tar.gz             the library for an Android app (arm64-v8a,
+#                                                    armeabi-v7a, x86_64): headers, static libraries, wolfSSL
 #   *.cdx.json                                       each binary's CycloneDX SBOM
 #   SHA256SUMS, SHA256SUMS.sigstore.json             the checksums, signed (cosign, keyless)
 #
@@ -13,7 +16,8 @@
 # check a download came from this workflow and this commit (docs/releases.md).
 # The checksums are the one file signed with cosign: they cover every other.
 # Every binary carries the broker, the Kafka pipe and the Application API -
-# a build missing any of them stops the release.
+# a build missing any of them stops the release. The Android files are the
+# client library alone, for an app to link (docs/android.md).
 #
 # REFUSED, before anything is built: a tag that is not the version in
 # CMakeLists.txt and library.properties, and a version with no section in
@@ -176,11 +180,52 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # THE LIBRARY FOR ANDROID: per ABI, by the NDK (pinned, as ci.yml's android
+  # job), with wolfSSL - the same script anyone can run
+  # (scripts/release/build-android.sh). Its tests run on an emulator in ci.yml.
+  android:
+    name: Android ${{ matrix.abi }}
+    needs: version
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a, x86_64]
+    env:
+      MODBEE_ANDROID_CACHE: ${{ github.workspace }}/.android-cache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+          local-cache: true
+      - name: autotools, for wolfSSL's configure
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq autoconf automake libtool
+      - name: wolfSSL, restored
+        uses: actions/cache/restore@v4
+        with:
+          path: .android-cache
+          key: android-${{ matrix.abi }}-${{ hashFiles('scripts/release/build-android.sh') }}
+      - name: Build and package
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sh scripts/release/build-android.sh ${{ matrix.abi }}
+          test -f "dist/modbee-mqtt-$VERSION-android-${{ matrix.abi }}.tar.gz" ||
+            { echo "::error::no dist/modbee-mqtt-$VERSION-android-${{ matrix.abi }}.tar.gz"; ls -l dist; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ matrix.abi }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   # Everything built and tested: signed, summed, attested - and, for a tag,
   # published.
   publish:
     name: sign and publish
-    needs: [version, linux, windows]
+    needs: [version, linux, windows, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write        # the release
@@ -250,6 +295,11 @@ jobs:
           | **Any Linux**: one file, nothing to install | \`modbee-mqtt-$VERSION-linux-x86_64\` | \`modbee-mqtt-$VERSION-linux-arm64\` |
           | **Windows**: one file, also a Windows service | \`modbee-mqtt-$VERSION-windows-x86_64.exe\` | |
           | **Docker** | \`ghcr.io/mod-bee/modbee-mqtt:$VERSION\` | the same tag |
+
+          **Android**, the client library for an app to link (headers, static libraries, wolfSSL;
+          [docs/android.md](https://github.com/${GITHUB_REPOSITORY}/blob/v$VERSION/docs/android.md)):
+          \`modbee-mqtt-$VERSION-android-arm64-v8a.tar.gz\`, \`-android-armeabi-v7a.tar.gz\`,
+          \`-android-x86_64.tar.gz\` (the emulator).
 
           \`\`\`sh
           sudo apt install ./modbee-mqtt_${VERSION}-1_amd64.deb     # or: sudo dnf install ./modbee-mqtt-$VERSION-1.x86_64.rpm

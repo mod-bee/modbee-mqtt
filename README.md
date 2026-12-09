@@ -31,6 +31,7 @@ the same source on every platform.
 | **Typed values** | Bind a variable, publish it on change, and read it back with a quality that goes stale on schedule |
 | **Sparkplug B** | An edge node and a host application (the SCADA end), conformant to Sparkplug 3.0 and tested with the Eclipse TCK |
 | **Transports** | TCP and TLS on a host. On a board, any Arduino `Client`: WiFi, Ethernet, or cellular through TinyGSM, with TLS on all three |
+| **Android, and any language** | The client and a Sparkplug edge node behind a plain C interface (`c/modbee_mqtt_c.h`), as one small shared library with TLS: Dart, Kotlin, Python or anything that calls C. Built for Android's three ABIs in every release ([android.md](docs/android.md)) |
 
 Nothing is behind a build flag. A part your program never uses is code nothing
 references, and the linker drops it; [footprint.md](docs/footprint.md) measures
@@ -330,6 +331,7 @@ host on a broker you do not own that passes the Eclipse TCK
 | [versions.md](docs/versions.md) | MQTT 3.1.1 and 5.0: what differs |
 | [security.md](docs/security.md) | TLS, and what "it connected" does and does not prove |
 | [footprint.md](docs/footprint.md) | Flash and RAM, measured |
+| [android.md](docs/android.md) | **Android**: the C interface and its shared library per ABI, threads, the phone's sleep and network, TLS |
 | [docker.md](docs/docker.md) | **Running the server**: one command, a stack with a certificate, or that stack with Kafka |
 | [kafka.md](docs/kafka.md) | `modbee.yaml` and the Kafka pipe, and connections whose link is Kafka |
 | [app-api.md](docs/app-api.md) | **The Application API**: your application talks to the server over gRPC or REST - messages, connections, Sparkplug B, Kafka, administration, and logins it decides |

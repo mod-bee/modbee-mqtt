@@ -11,6 +11,36 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A wolfSSL that cannot check an IP address says so**: a client dialling a broker by its address, trusting a CA,
+  on a wolfSSL built without IP address names (`--enable-ip-alt-name`; a client-only build may leave it out) was
+  refused after the handshake as "not issued to" that address - the wrong reason, sending you to the broker's
+  certificate. It is refused before the handshake now, with what to do: build wolfSSL with it, dial a name the
+  certificate carries, or pin the key. The server's image has it (`opensslall` turns it on), and a board dials
+  TLS through its core's own engine, not wolfSSL.
+
+### Added
+
+- **Android, and a C interface any language can call**: the client and a Sparkplug B edge node behind plain C
+  (`c/modbee_mqtt_c.h`), built as one shared library, `libmodbee_mqtt.so` (`modbee_mqtt.dll` on Windows), with
+  TLS inside - for Dart through `dart:ffi`, Kotlin, Python or anything else that calls C. It starts no thread: the
+  app polls, and callbacks run inside the poll. Every release now carries it for Android's three ABIs
+  (`modbee-mqtt-<version>-android-<abi>.tar.gz`: the `.so` at about 0.9 MB on arm64 with wolfSSL trimmed to a
+  client, plus the whole C++ library and its headers), built and tested on an emulator by GitHub on every push.
+  Android 5.0 (API 21) and later ([android.md](docs/android.md)).
+
+### Fixed
+
+- **A random session id on Android before 9**: the broker's session index took its random seed from `getrandom`,
+  which Android has only from API 28; it uses `arc4random` there.
+- **A Sparkplug message reaches the application once on a link to Mosquitto**: a broker may send a message once
+  for each subscription of the session it matches, and Mosquitto does. A Sparkplug host on a managed connection
+  subscribes its groups and its STATE, and a consumer group on the same connection reading `spBv1.0/#` subscribed
+  that too - so every birth, death and data message came to the application twice, and crossed the link twice.
+  While a group's subscription, granted, covers the host's or the edge node's own, theirs is taken back (they still
+  see every message); it is subscribed again, before the group's goes, once nothing covers it.
+
 ## [0.1.23]
 
 The gateway's broker, steady. A large edge node's devices put and deleted as screens lease them no longer copy the
