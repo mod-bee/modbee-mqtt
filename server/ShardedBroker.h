@@ -239,6 +239,7 @@ struct ShardedBrokerStatus {
 
 class ShardedBroker {
     std::atomic<bool> _overloaded{false};
+    std::atomic<uint64_t> _overloadEpisodes{0}, _refusedElsewhere{0};
     uint32_t _batchMicros = 0;
 public:
     ShardedBroker();
@@ -269,7 +270,14 @@ public:
 
     // OVERLOAD: every shard takes nothing new in while it is set - see
     // MqttBroker::watchOverload. Set by the server's memory guard.
-    void overloaded(bool on) { _overloaded.store(on, std::memory_order_relaxed); }
+    void overloaded(bool on) {
+        if (on && !_overloaded.exchange(true, std::memory_order_relaxed)) _overloadEpisodes++;
+        if (!on) _overloaded.store(false, std::memory_order_relaxed);
+    }
+    uint64_t overloadEpisodes() const { return _overloadEpisodes.load(std::memory_order_relaxed); }
+    // Refused for the guard outside the shards (the Application API's
+    // SetValues, a value each): in status().total.overloadRefused too.
+    void noteOverloadRefused(uint64_t n) { _refusedElsewhere.fetch_add(n, std::memory_order_relaxed); }
     bool overloaded() const { return _overloaded.load(std::memory_order_relaxed); }
 
     // --- The TLS material, while running ---

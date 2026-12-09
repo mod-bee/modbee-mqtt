@@ -831,21 +831,19 @@ bool sameInBirth(const AppSparkplugMetricDeclaration& a, const AppSparkplugMetri
 }
 
 // The declarations of one device ("": the node's own), in order.
-std::vector<const AppSparkplugMetricDeclaration*> declarationsOf(const AppSparkplugEdgeNodeSpec& spec,
-                                                                const std::string& device) {
-    std::vector<const AppSparkplugMetricDeclaration*> out;
-    for (const AppSparkplugMetricDeclaration& m : spec.metrics) {
-        if (m.device == device) out.push_back(&m);
-    }
-    return out;
+const AppSparkplugDeclarations::Block& declarationsOf(const AppSparkplugEdgeNodeSpec& spec, const std::string& device) {
+    return spec.metrics.of(device);
 }
 
+// A block both share is the same without a look; only a changed one is compared.
 bool sameDeclarations(const AppSparkplugEdgeNodeSpec& a, const AppSparkplugEdgeNodeSpec& b,
                       const std::string& device) {
-    const std::vector<const AppSparkplugMetricDeclaration*> x = declarationsOf(a, device), y = declarationsOf(b, device);
+    if (a.metrics.shares(b.metrics, device)) return true;
+    const AppSparkplugDeclarations::Block& x = declarationsOf(a, device);
+    const AppSparkplugDeclarations::Block& y = declarationsOf(b, device);
     if (x.size() != y.size()) return false;
     for (size_t i = 0; i < x.size(); i++) {
-        if (!sameInBirth(*x[i], *y[i])) return false;
+        if (!sameInBirth(x[i], y[i])) return false;
     }
     return true;
 }
@@ -3500,7 +3498,9 @@ ConnectionOutbox::Totals keptBy(ConnectionOutbox& outbox, const std::string& id)
 }
 
 // What a spec says that needs no state: ids, datatypes, devices, definitions.
-bool checkEdgeSpec(const AppSparkplugEdgeNodeSpec& spec, std::string& error) {
+// `only`: one device's declarations changed (PutDevice) - its block is
+// checked, and the templates; the rest were checked when they were put.
+bool checkEdgeSpec(const AppSparkplugEdgeNodeSpec& spec, std::string& error, const std::string* only = nullptr) {
     if (spec.id.empty() || spec.connection.empty()) {
         error = "an edge node needs an id and the connection it runs on";
         return false;
@@ -3510,8 +3510,10 @@ bool checkEdgeSpec(const AppSparkplugEdgeNodeSpec& spec, std::string& error) {
     if (!error.empty()) return false;
     std::set<std::string> devices;
     for (const std::string& d : spec.devices) {
-        error = sparkplugIdRefusal("device", d);
-        if (!error.empty()) return false;
+        if (only == nullptr || d == *only) {
+            error = sparkplugIdRefusal("device", d);
+            if (!error.empty()) return false;
+        }
         if (!devices.insert(d).second) {
             error = "device \"" + d + "\" is named twice";
             return false;
@@ -3534,7 +3536,7 @@ bool checkEdgeSpec(const AppSparkplugEdgeNodeSpec& spec, std::string& error) {
         }
     }
     std::set<std::pair<std::string, std::string>> names;
-    for (const AppSparkplugMetricDeclaration& m : spec.metrics) {
+    auto check = [&](const AppSparkplugMetricDeclaration& m) {
         if (!mq_sparkplugDataTypeSupported((MqttSparkplugDataType)m.datatype)) {
             error = "metric \"" + m.name + "\": a metric cannot be " +
                     std::string(mq_sparkplugDataTypeName((MqttSparkplugDataType)m.datatype));
@@ -3552,6 +3554,23 @@ bool checkEdgeSpec(const AppSparkplugEdgeNodeSpec& spec, std::string& error) {
             error = "metric \"" + m.name + "\"" + (m.device.empty() ? "" : " of device \"" + m.device + "\"") +
                     ": declared once, with a name";
             return false;
+        }
+        return true;
+    };
+    if (only == nullptr) {
+        for (const AppSparkplugMetricDeclaration& m : spec.metrics) {
+            if (!check(m)) return false;
+        }
+        return true;
+    }
+    // The device's own, and the node's (a template it brings may take one of their names).
+    for (const AppSparkplugMetricDeclaration& m : declarationsOf(spec, *only)) {
+        if (!check(m)) return false;
+    }
+    static const std::string theNode;
+    if (!only->empty()) {
+        for (const AppSparkplugMetricDeclaration& m : declarationsOf(spec, theNode)) {
+            if (!check(m)) return false;
         }
     }
     return true;
@@ -3624,11 +3643,11 @@ void AppConnections::redeclare(Connection& c, const AppSparkplugEdgeNodeSpec& ne
     const AppSparkplugEdgeNodeSpec was = e.spec;
     const bool rebirth = !sameDeclarations(was, next, "") || !sameTemplates(was, next);
     auto declare = [&](const std::string& device, const std::map<std::string, Held>& held) {
-        for (const AppSparkplugMetricDeclaration* m : declarationsOf(next, device)) declareMetric(node, *m);
+        for (const AppSparkplugMetricDeclaration& m : declarationsOf(next, device)) declareMetric(node, m);
         e.sized();
-        for (const AppSparkplugMetricDeclaration* m : declarationsOf(next, device)) {
-            const int at = node.indexOf(e.device(device), m->name.c_str());
-            auto h = held.find(m->name);
+        for (const AppSparkplugMetricDeclaration& m : declarationsOf(next, device)) {
+            const int at = node.indexOf(e.device(device), m.name.c_str());
+            auto h = held.find(m.name);
             if (at < 0 || h == held.end() || node.pointAt((size_t)at)->type != h->second.value.type) continue;
             e.setCurrent((size_t)at, h->second.value, h->second.text, h->second.at);
             node.qualityAt((size_t)at, h->second.quality);
@@ -3671,12 +3690,18 @@ void AppConnections::redeclare(Connection& c, const AppSparkplugEdgeNodeSpec& ne
         declare(d, held);
         if (!e.devicesOff.count(d) && (!existed || !rebirth)) added.push_back(d);
     }
-    // What needs no birth: deadbands, and which history goes first.
-    for (const AppSparkplugMetricDeclaration& m : next.metrics) {
-        const int at = node.indexOf(e.device(m.device), m.name.c_str());
-        if (at < 0) continue;
-        node.deadbandAt((size_t)at, m.deadband, m.deadbandPercent);
-        e.first[(size_t)at] = m.historyFirst ? 1 : 0;
+    // What needs no birth: deadbands, and which history goes first - of the
+    // blocks that changed (one unchanged is the very block it was).
+    std::vector<std::string> blocks(1, std::string());
+    blocks.insert(blocks.end(), next.devices.begin(), next.devices.end());
+    for (const std::string& d : blocks) {
+        if (was.metrics.shares(next.metrics, d) && !rebirth) continue;
+        for (const AppSparkplugMetricDeclaration& m : declarationsOf(next, d)) {
+            const int at = node.indexOf(e.device(m.device), m.name.c_str());
+            if (at < 0) continue;
+            node.deadbandAt((size_t)at, m.deadband, m.deadbandPercent);
+            e.first[(size_t)at] = m.historyFirst ? 1 : 0;
+        }
     }
     e.spec = next;
     e.valuesChanged = true;
@@ -3764,24 +3789,20 @@ bool AppConnections::putDevice(const std::string& id, const std::string& device,
             error = "no edge node \"" + id + "\"";
             return;
         }
+        // ITS OWN BLOCK, and nothing else: the rest of the node is shared with
+        // what it was, unchecked and unchanged (checkEdgeSpec looked at it).
         AppSparkplugEdgeNodeSpec next = spec->second;
         if (std::find(next.devices.begin(), next.devices.end(), device) == next.devices.end()) {
             next.devices.push_back(device);
         }
-        next.metrics.erase(std::remove_if(next.metrics.begin(), next.metrics.end(),
-                                          [&](const AppSparkplugMetricDeclaration& m) { return m.device == device; }),
-                           next.metrics.end());
-        for (AppSparkplugMetricDeclaration m : metrics) {
-            m.device = device;
-            next.metrics.push_back(m);
-        }
+        next.metrics.replace(device, metrics);
         for (const AppSparkplugTemplateDefinition& t : templates) {
             auto same = std::find_if(next.templates.begin(), next.templates.end(),
                                      [&](const AppSparkplugTemplateDefinition& d) { return d.name == t.name; });
             if (same == next.templates.end()) next.templates.push_back(t);
             else *same = t;
         }
-        if (!checkEdgeSpec(next, error) || !applyEdgeNode(next, error, true)) return;
+        if (!checkEdgeSpec(next, error, &device) || !applyEdgeNode(next, error, true)) return;
         auto at = _connections.find(next.connection);
         online = at != _connections.end() && at->second->edge && at->second->edge->library->deviceIsOnline(device.c_str());
         ok = true;
@@ -3803,9 +3824,7 @@ bool AppConnections::removeDevice(const std::string& id, const std::string& devi
         }
         AppSparkplugEdgeNodeSpec next = spec->second;
         next.devices.erase(std::remove(next.devices.begin(), next.devices.end(), device), next.devices.end());
-        next.metrics.erase(std::remove_if(next.metrics.begin(), next.metrics.end(),
-                                          [&](const AppSparkplugMetricDeclaration& m) { return m.device == device; }),
-                           next.metrics.end());
+        next.metrics.erase(device);
         ok = applyEdgeNode(next, error, true);
     });
     return ok;
@@ -3874,6 +3893,7 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
     // OVER ITS MEMORY GUARD: nothing more taken until it is under again.
     if (busy && _overloaded && _overloaded()) {
         *busy = true;
+        if (_overloadRefused) _overloadRefused(values.size());
         error = "the server is over its memory guard (memory-limit-percent): send again later";
         return false;
     }
@@ -4252,8 +4272,7 @@ void AppConnections::saveHosts(Save what) {
         o.raw("devices", json::array(devicesToo ? n.devices : std::vector<std::string>()));
         std::string metrics = "[";
         bool firstMetric = true;
-        for (size_t i = 0; i < n.metrics.size(); i++) {
-            const AppSparkplugMetricDeclaration& m = n.metrics[i];
+        for (const AppSparkplugMetricDeclaration& m : n.metrics) {
             if (!devicesToo && !m.device.empty()) continue;
             json::Object d;
             d.add("name", m.name).add("device", m.device).add("datatype", (long long)m.datatype);

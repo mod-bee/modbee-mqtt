@@ -11,6 +11,38 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A device put or deleted on a large edge node costs that device, not the node**: a gateway's edge node declares
+  every point it reads - 100,000 on the platform's gateway - and each `PutDevice` or `DeleteDevice` (a screen's
+  section leased or dropped) copied all of the declarations four times, checked every one and compared every
+  device's, as did reading the node (`GetEdgeNode`, `ListEdgeNodes`). Tens of MB at a time, on the thread
+  `SetValues` waits for: on a gateway's one CPU a call took 0.4 s, the memory jumped by 100-200 MB and back, and
+  the memory guard took each jump for an overload - on and off every second or two, refusing most values. A
+  node's declarations are kept a block a device, shared by every copy: a change makes its own device's block,
+  and checks it. Measured on a gateway's shape (1 CPU, 1 GB, a 256 MB share, 100,000 points, 8,400 values a
+  second, sections leased and dropped every second): 0.1-0.4 s and 106,600 of 771,800 values delivered before, 7 ms
+  and every value after, the memory steady at about 105 MB.
+- **The memory guard acts on memory that stays past it, not a moment's spike**: past `memory-limit-percent` for
+  `memory-guard-ms` (1000, new: `broker.memory-guard-ms`, `--memory-guard-ms`) before it takes hold, and under
+  it again as long before it lets go - at once only when its container is ten points further past, the kernel's
+  limit near. Its refusals now count `SetValues`' values too (`overload_refused` stayed 0 while they were
+  refused), and the line it logs when it lets go says what was refused in that episode, not since the start.
+- **`MODBEE_*` settings are read without a configuration file**: a server started with `--data` alone ignored
+  its environment - `MODBEE_SESSIONS_SYNC=full` ran as `normal`. And `metrics:` was read only when the file had
+  the section, so `MODBEE_METRICS_PORT` and `--set metrics.port=` did nothing: a setting of it alone turns
+  metrics on now.
+- **A watch keeps a slow reader's newest state, not every change**: `Connections.Watch` and
+  `Sparkplug.WatchEdgeNodes` queued every change for a caller that read slower than they came, without limit;
+  what waits is at most one for each connection or edge node now.
+
+### Added
+
+- **/metrics says where the memory is**: the server's resident memory, its budget, its container's, the guard
+  (`modbee_overloaded`, `modbee_overload_episodes_total`), what the sessions hold, and each managed connection
+  (up, traffic, what waits to go out, what is stored) and Sparkplug edge node (born, births, values sent and
+  kept, busy refusals, history, replay, SetValues latency).
+
 ## [0.1.22]
 
 Sparkplug alias 0. A metric an edge node numbers 0 - Eclipse Tahu's Java edge node starts there - keeps its birth

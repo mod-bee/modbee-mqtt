@@ -574,6 +574,7 @@ void readBroker(Loader& loader, Section broker, BrokerSection& out) {
     broker.integer("internal-queue-bytes", out.internalQueueBytes, -1, 1LL << 44);
     broker.integer("mailbox", out.mailbox, 4096, 1LL << 28);
     broker.integer("memory-limit-percent", out.memoryLimitPercent, 0, 99);
+    broker.integer("memory-guard-ms", out.memoryGuardMs, 0, 600000);
     broker.integer("batch-us", out.batchUs, 0, 100000);
     broker.integer("max-session-expiry", out.maxSessionExpiry, 0, 4294967295LL);
     broker.integer("connect-timeout", out.connectTimeout, 1, 300);
@@ -1082,14 +1083,22 @@ bool loadServerConfig(const std::string& yamlText, const ConfigSource& source,
 
     Section top(loader, root, "");
     readBroker(loader, top.child("broker"), out.broker);
+    // Read whether or not the section is there: MODBEE_METRICS_PORT (or
+    // --set metrics.port) alone turns it on, as the section does. Read only
+    // with the section, the environment and --set could not reach it.
     Section metrics = top.child("metrics");
-    if (metrics.present()) {
-        out.metrics.enabled = true;
-        metrics.flag("enabled", out.metrics.enabled);
-        metrics.text("address", out.metrics.address);
+    {
+        bool on = metrics.present();
         long long port = 0;
-        if (metrics.integer("port", port, 0, 65535)) out.metrics.port = (uint16_t)port;
-        metrics.finish();
+        if (metrics.integer("port", port, 0, 65535)) {
+            out.metrics.port = (uint16_t)port;
+            on = true;
+        }
+        if (metrics.text("address", out.metrics.address)) on = true;
+        bool enabled = on;
+        if (metrics.flag("enabled", enabled)) on = enabled;
+        out.metrics.enabled = on;
+        if (metrics.present()) metrics.finish();
     }
     // Read whether or not the section is there, so MODBEE_EVENTS_ENABLED alone
     // turns it on.

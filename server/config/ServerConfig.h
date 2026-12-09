@@ -146,6 +146,12 @@ struct BrokerSection {
     // counted - until it is ten points under again, while acknowledgements
     // and deliveries go on and the queues drain. 0: off.
     long long memoryLimitPercent = 85;
+    // How long the memory must stay past the guard before it acts, and under
+    // it again before it lets go (ms): a moment's spike - a large message
+    // built and freed - is not an overload, and a guard that acted on each
+    // turned a server on and off every second or two. Past it in its
+    // container by ten points more, the kernel's limit near, it acts at once.
+    long long memoryGuardMs = 1000;
     // Woken from idle by a message, a shard waits this long (microseconds)
     // before it works, so a pass takes what arrived meanwhile: half the CPU
     // at moderate loads for a fraction of a millisecond. 0: every message
@@ -277,7 +283,7 @@ struct KafkaToMqttConfig {
 // --- metrics: ---------------------------------------------------------------
 
 struct MetricsSection {
-    bool enabled = false;              // a metrics: section turns it on
+    bool enabled = false;              // a metrics: section turns it on, or any of its settings (MODBEE_METRICS_PORT)
     std::string address = "0.0.0.0";
     uint16_t port = 9464;              // Prometheus's registry convention for exporters
 };

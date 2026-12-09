@@ -149,6 +149,7 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"mailbox", 0, true, "messages a shard may hold for the others at once (default 262144)"},
         {"batch-us", 0, true, "woken from idle, a shard waits this long (us) so a pass takes several messages (default 200; 0: lowest latency, most CPU)"},
         {"memory-limit-percent", 0, true, "past this percent of the memory it may use, take nothing new in until 10 points under (default 85, 0 off)"},
+        {"memory-guard-ms", 0, true, "how long the memory stays past the guard (or under it again) before it acts (default 1000)"},
         {"max-retained", 0, true, "retained topics kept, whole server (default auto: a sixteenth of the memory)"},
         {"max-session-expiry", 0, true, "the longest a disconnected session is kept, seconds (default 3600)"},
         {"connect-timeout", 0, true, "seconds a connection has to send its CONNECT, TLS included (default 10)"},
@@ -185,8 +186,12 @@ const std::vector<ArgSpec>& serveSpecs() {
 // What a /metrics scrape renders: the server's counters, and the pipe's.
 struct MetricsSources {
     ShardedBroker* server = nullptr;
+    unsigned long long memoryBudget = 0;
 #if defined(MODBEE_HAVE_KAFKA)
     KafkaPipe* pipe = nullptr;
+#endif
+#if defined(MODBEE_HAVE_APP_API)
+    AppConnections* connections = nullptr;
 #endif
 };
 
@@ -221,9 +226,134 @@ int restCall(void* context, const std::string& method, const std::string& target
 }
 #endif
 
+// One family's HELP and TYPE.
+void family(std::string& out, const char* name, const char* type, const char* help) {
+    out += std::string("# HELP ") + name + " " + help + "\n# TYPE " + name + " " + type + "\n";
+}
+
+void sample(std::string& out, const char* name, unsigned long long value) {
+    out += std::string(name) + " " + std::to_string(value) + "\n";
+}
+
+// THE MEMORY, AND THE GUARD: what Admin.Stats says, for a scrape - the
+// server's resident memory against what it may use, its container's, whether
+// the guard holds and how often it has, and what the sessions hold.
+void renderMemoryMetrics(const MetricsSources& sources, std::string& out) {
+    const ShardedBrokerStatus s = sources.server->status();
+    family(out, "modbee_memory_resident_bytes", "gauge", "The server's resident memory.");
+    sample(out, "modbee_memory_resident_bytes", server_os::residentBytes());
+    family(out, "modbee_memory_budget_bytes", "gauge", "The memory it may use (broker.memory): the memory guard is a percent of it.");
+    sample(out, "modbee_memory_budget_bytes", sources.memoryBudget);
+    unsigned long long used = 0, limit = 0;
+    if (server_os::containerMemory(used, limit) && limit != 0) {
+        family(out, "modbee_container_memory_used_bytes", "gauge", "Its container's memory, every process in it (less the file cache).");
+        sample(out, "modbee_container_memory_used_bytes", used);
+        family(out, "modbee_container_memory_limit_bytes", "gauge", "Its container's memory limit.");
+        sample(out, "modbee_container_memory_limit_bytes", limit);
+    }
+    family(out, "modbee_overloaded", "gauge", "1 while the memory guard holds: nothing new taken in.");
+    sample(out, "modbee_overloaded", sources.server->overloaded() ? 1 : 0);
+    family(out, "modbee_overload_episodes_total", "counter", "Times the memory guard has taken hold.");
+    sample(out, "modbee_overload_episodes_total", sources.server->overloadEpisodes());
+    family(out, "modbee_queued_messages", "gauge", "Messages held for sessions now, every session together.");
+    sample(out, "modbee_queued_messages", s.total.queuedMessages);
+    family(out, "modbee_queued_bytes", "gauge", "Bytes held for sessions now.");
+    sample(out, "modbee_queued_bytes", s.total.queuedBytes);
+}
+
+#if defined(MODBEE_HAVE_APP_API)
+// A label's value as the exposition format writes it.
+std::string labelValue(const std::string& v) {
+    std::string out;
+    for (char c : v) {
+        if (c == '\\' || c == '"') out += '\\';
+        if (c == '\n') { out += "\\n"; continue; }
+        out += c;
+    }
+    return out;
+}
+
+// The managed connections and the Sparkplug edge nodes on them, one series each.
+void renderConnectionMetrics(AppConnections& connections, std::string& out) {
+    const std::vector<AppConnectionInfo> links = connections.list();
+    if (!links.empty()) {
+        struct Series { const char* name; const char* type; const char* help; uint64_t (*of)(const AppConnectionInfo&); };
+        static const Series series[] = {
+            {"modbee_connection_up", "gauge", "1 while the managed connection is connected.",
+             [](const AppConnectionInfo& c) -> uint64_t { return c.state == AppConnectionState::Connected ? 1 : 0; }},
+            {"modbee_connection_messages_in_total", "counter", "Messages it received.",
+             [](const AppConnectionInfo& c) -> uint64_t { return c.messagesIn; }},
+            {"modbee_connection_messages_out_total", "counter", "Messages published on it.",
+             [](const AppConnectionInfo& c) -> uint64_t { return c.messagesOut; }},
+            {"modbee_connection_bytes_in_total", "counter", "Bytes it received, every MQTT packet whole.",
+             [](const AppConnectionInfo& c) -> uint64_t { return c.bytesIn; }},
+            {"modbee_connection_bytes_out_total", "counter", "Bytes it sent, every MQTT packet whole.",
+             [](const AppConnectionInfo& c) -> uint64_t { return c.bytesOut; }},
+            {"modbee_connection_outbound_waiting", "gauge", "Messages queued in its client, not written yet.",
+             [](const AppConnectionInfo& c) -> uint64_t { return c.outboundWaiting; }},
+            {"modbee_connection_outbound_unwritten_bytes", "gauge", "Bytes its socket has not taken yet.",
+             [](const AppConnectionInfo& c) -> uint64_t { return c.outboundUnwrittenBytes; }},
+            {"modbee_connection_stored_messages", "gauge", "Messages held for the other broker (store and forward).",
+             [](const AppConnectionInfo& c) -> uint64_t { return c.stored; }},
+            {"modbee_connection_stored_bytes", "gauge", "Bytes held for the other broker.",
+             [](const AppConnectionInfo& c) -> uint64_t { return c.storedBytes; }},
+        };
+        for (const Series& one : series) {
+            family(out, one.name, one.type, one.help);
+            for (const AppConnectionInfo& c : links) {
+                out += std::string(one.name) + "{connection=\"" + labelValue(c.spec.id) + "\"} " +
+                       std::to_string(one.of(c)) + "\n";
+            }
+        }
+    }
+    const std::vector<AppSparkplugEdgeNodeInfo> nodes = connections.edgeNodes();
+    if (nodes.empty()) return;
+    struct Series { const char* name; const char* type; const char* help; uint64_t (*of)(const AppSparkplugEdgeNodeInfo&); };
+    static const Series series[] = {
+        {"modbee_sparkplug_edge_node_born", "gauge", "1 while the edge node is born.",
+         [](const AppSparkplugEdgeNodeInfo& e) -> uint64_t { return e.born ? 1 : 0; }},
+        {"modbee_sparkplug_edge_node_births_total", "counter", "Its births, NBIRTH and DBIRTH.",
+         [](const AppSparkplugEdgeNodeInfo& e) -> uint64_t { return e.births; }},
+        {"modbee_sparkplug_edge_node_values_sent_total", "counter", "Values SetValues published.",
+         [](const AppSparkplugEdgeNodeInfo& e) -> uint64_t { return e.valuesSent; }},
+        {"modbee_sparkplug_edge_node_values_kept_total", "counter", "Values SetValues kept, to go as history.",
+         [](const AppSparkplugEdgeNodeInfo& e) -> uint64_t { return e.valuesKept; }},
+        {"modbee_sparkplug_edge_node_busy_refused_total", "counter", "SetValues calls refused while its link was behind.",
+         [](const AppSparkplugEdgeNodeInfo& e) -> uint64_t { return e.busyRefused; }},
+        {"modbee_sparkplug_edge_node_history_values", "gauge", "Values kept now, waiting to go as history.",
+         [](const AppSparkplugEdgeNodeInfo& e) -> uint64_t { return e.history; }},
+        {"modbee_sparkplug_edge_node_history_bytes", "gauge", "What the kept values take.",
+         [](const AppSparkplugEdgeNodeInfo& e) -> uint64_t { return e.historyBytes; }},
+        {"modbee_sparkplug_edge_node_history_lost_total", "counter", "Kept values given up to a limit.",
+         [](const AppSparkplugEdgeNodeInfo& e) -> uint64_t { return e.historyLost; }},
+        {"modbee_sparkplug_edge_node_replay_held", "gauge", "Live values held until proven delivered.",
+         [](const AppSparkplugEdgeNodeInfo& e) -> uint64_t { return e.replayHeld; }},
+        {"modbee_sparkplug_edge_node_replay_lost_total", "counter", "Live values its replay window could not keep.",
+         [](const AppSparkplugEdgeNodeInfo& e) -> uint64_t { return e.replayLost; }},
+        {"modbee_sparkplug_edge_node_set_values_wait_p99_microseconds", "gauge",
+         "SetValues: the time a call waited to be run, 99th percentile of the recent ones.",
+         [](const AppSparkplugEdgeNodeInfo& e) -> uint64_t { return e.setValuesWait.p99; }},
+        {"modbee_sparkplug_edge_node_set_values_run_p99_microseconds", "gauge",
+         "SetValues: the time a call ran, 99th percentile of the recent ones.",
+         [](const AppSparkplugEdgeNodeInfo& e) -> uint64_t { return e.setValuesRun.p99; }},
+    };
+    for (const Series& one : series) {
+        family(out, one.name, one.type, one.help);
+        for (const AppSparkplugEdgeNodeInfo& e : nodes) {
+            out += std::string(one.name) + "{edge_node=\"" + labelValue(e.spec.id) + "\"} " + std::to_string(one.of(e)) +
+                   "\n";
+        }
+    }
+}
+#endif
+
 void renderMetrics(void* context, std::string& out) {
     MetricsSources& sources = *static_cast<MetricsSources*>(context);
     renderBrokerMetrics(sources.server->status(), out);
+    renderMemoryMetrics(sources, out);
+#if defined(MODBEE_HAVE_APP_API)
+    if (sources.connections) renderConnectionMetrics(*sources.connections, out);
+#endif
 #if defined(MODBEE_HAVE_KAFKA)
     if (sources.pipe) renderKafkaMetrics(sources.pipe->status(), out);
 #endif
@@ -379,6 +509,21 @@ int cmdServe(int argc, char** argv) {
                          path.c_str(), path.c_str());
             return 2;
         }
+    } else {
+        // NO FILE: the defaults, and the environment over them. MODBEE_* was
+        // read only with a file, so a server started on --data alone ran
+        // without what its environment set (sessions.sync among them).
+        std::vector<ConfigProblem> problems;
+        ConfigSource source;
+        source.name = "the environment";
+        const bool ok = loadServerConfig(std::string(), source, file, problems);
+        for (const ConfigProblem& problem : problems) {
+            std::fprintf(stderr, "%s\n", describe(problem, "the environment").c_str());
+        }
+        if (!ok) {
+            std::fprintf(stderr, "modbee-mqtt serve: the MODBEE_* environment would not load\n");
+            return 2;
+        }
     }
     // --data: EVERYTHING IN ONE FOLDER, and no file needed. The logins, the
     // admin (`modbee-mqtt admin`) and the settings (`modbee-mqtt config`) in its
@@ -488,6 +633,7 @@ int cmdServe(int argc, char** argv) {
         !flag("internal-queue-bytes", -1, -1, 1LL << 44, b.internalQueueBytes) ||
         !flag("mailbox", 262144, 4096, 1LL << 28, b.mailbox) ||
         !flag("memory-limit-percent", 85, 0, 99, b.memoryLimitPercent) ||
+        !flag("memory-guard-ms", 1000, 0, 600000, b.memoryGuardMs) ||
         !flag("batch-us", 200, 0, 100000, b.batchUs) ||
         !flag("max-retained", 0, 0, 100000000, retained) ||
         !flag("max-session-expiry", 3600, 0, 4294967295LL, b.maxSessionExpiry) ||
@@ -992,7 +1138,8 @@ int cmdServe(int argc, char** argv) {
         if (!read) why = "api: a tls file could not be read";
         connections.reset(new AppConnections(*hub, file.api.stateDirectory, file.sessions.syncFull));
         connections->journalAfterMs(file.sessions.writeAfterMs);
-        connections->overloadedBy([&server] { return server.overloaded(); });
+        connections->overloadedBy([&server] { return server.overloaded(); },
+                                  [&server](uint64_t n) { server.noteOverloadRefused(n); });
         // sizeFromMachine: a 64th of the memory, 40 bytes a value - 1 GB holds
         // about 420,000, 42 s at 10,000 values a second unproven.
         connections->replayWindowMax((size_t)std::min<unsigned long long>((unsigned long long)file.sparkplug.replayWindowMax, 1ULL << 32));
@@ -1168,6 +1315,10 @@ int cmdServe(int argc, char** argv) {
     }
     MetricsSources sources;
     sources.server = &server;
+    sources.memoryBudget = sized.budget;
+#if defined(MODBEE_HAVE_APP_API)
+    sources.connections = connections.get();
+#endif
 #if defined(MODBEE_HAVE_KAFKA)
     sources.pipe = pipe.get();
 #endif
@@ -1215,31 +1366,62 @@ int cmdServe(int argc, char** argv) {
     // share was a quarter of it.
     const unsigned long long memoryBudget = sized.budget;
     const long long guardPercent = file.broker.memoryLimitPercent;
+    // SUSTAINED, NOT A MOMENT: past the guard for memory-guard-ms before it
+    // acts, under it again as long before it lets go. Each sample over (or
+    // under) counts; one the other way starts the count again. Its container
+    // ten points further past - the kernel's limit near - acts at once.
+    const long long guardSamples = std::max<long long>(1, (file.broker.memoryGuardMs + 199) / 200);
+    long long overFor = 0, underFor = 0;
+    uint64_t refusedBefore = 0;
     while (!cliStopRequested()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         if (guardPercent > 0 && memoryBudget > 0) {
-            const unsigned long long held = server_os::residentBytes();
-            const unsigned long long percent = held * 100 / memoryBudget;
+            unsigned long long held = server_os::residentBytes();
+            unsigned long long percent = held * 100 / memoryBudget;
             unsigned long long boxUsed = 0, boxLimit = 0, boxPercent = 0;
             if (server_os::containerMemory(boxUsed, boxLimit) && boxLimit != 0) boxPercent = boxUsed * 100 / boxLimit;
-            const unsigned long long worst = std::max(percent, boxPercent);
-            if (!server.overloaded() && worst >= (unsigned long long)guardPercent) {
-                server.overloaded(true);
-                if (percent >= boxPercent) {
-                    diagnostics::error("server", "OVERLOADED: %llu MB held, %llu%% of the %llu MB it may use - taking nothing new in "
-                                       "(new connections wait, publishes are refused 0x97 or dropped at QoS 0) until under %lld%%\n",
-                                       held >> 20, percent, memoryBudget >> 20, guardPercent - 10);
-                } else {
-                    diagnostics::error("server", "OVERLOADED: its container uses %llu MB, %llu%% of its %llu MB limit (this server "
-                                       "%llu MB of it) - taking nothing new in (new connections wait, publishes are refused "
-                                       "0x97 or dropped at QoS 0) until under %lld%%, so the kernel kills nothing\n",
-                                       boxUsed >> 20, boxPercent, boxLimit >> 20, held >> 20, guardPercent - 10);
+            unsigned long long worst = std::max(percent, boxPercent);
+            if (!server.overloaded()) {
+                underFor = 0;
+                overFor = worst >= (unsigned long long)guardPercent ? overFor + 1 : 0;
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+                // What the allocator holds free goes back first: it may be all of it.
+                if (overFor == 1 && percent >= (unsigned long long)guardPercent) {
+                    malloc_trim(0);
+                    held = server_os::residentBytes();
+                    percent = held * 100 / memoryBudget;
+                    worst = std::max(percent, boxPercent);
+                    if (worst < (unsigned long long)guardPercent) overFor = 0;
                 }
-            } else if (server.overloaded() && worst + 10 < (unsigned long long)guardPercent) {
-                server.overloaded(false);
-                diagnostics::warning("server", "no longer overloaded: %llu MB held (%llu%%), its container at %llu%% - taking "
-                                     "connections and publishes again; %llu publish(es) were refused or dropped meanwhile\n",
-                                     held >> 20, percent, boxPercent, (unsigned long long)server.status().total.overloadRefused);
+#endif
+                const bool atOnce = boxPercent >= (unsigned long long)guardPercent + 10;
+                if (overFor >= guardSamples || (overFor > 0 && atOnce)) {
+                    server.overloaded(true);
+                    refusedBefore = server.status().total.overloadRefused;
+                    if (percent >= boxPercent) {
+                        diagnostics::error("server", "OVERLOADED: %llu MB held, %llu%% of the %llu MB it may use - taking nothing new in "
+                                           "(new connections wait, publishes are refused 0x97 or dropped at QoS 0, SetValues "
+                                           "refused) until under %lld%%\n",
+                                           held >> 20, percent, memoryBudget >> 20, guardPercent - 10);
+                    } else {
+                        diagnostics::error("server", "OVERLOADED: its container uses %llu MB, %llu%% of its %llu MB limit (this server "
+                                           "%llu MB of it) - taking nothing new in (new connections wait, publishes are refused "
+                                           "0x97 or dropped at QoS 0, SetValues refused) until under %lld%%, so the kernel kills "
+                                           "nothing\n",
+                                           boxUsed >> 20, boxPercent, boxLimit >> 20, held >> 20, guardPercent - 10);
+                    }
+                }
+            } else {
+                overFor = 0;
+                underFor = worst + 10 < (unsigned long long)guardPercent ? underFor + 1 : 0;
+                if (underFor >= guardSamples) {
+                    server.overloaded(false);
+                    diagnostics::warning("server", "no longer overloaded: %llu MB held (%llu%%), its container at %llu%% - taking "
+                                         "connections and publishes again; %llu publish(es) and value(s) were refused or "
+                                         "dropped meanwhile\n",
+                                         held >> 20, percent, boxPercent,
+                                         (unsigned long long)(server.status().total.overloadRefused - refusedBefore));
+                }
             }
         }
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))

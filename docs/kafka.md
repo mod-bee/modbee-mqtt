@@ -834,6 +834,7 @@ held to. A setting always wins.
 | `mailbox` | 262144 | Messages one shard holds for the others |
 | `max-retained` | a sixteenth of `memory` | Retained topics, the whole server (every shard holds a 216-byte slot for each, reserved at start) |
 | `memory-limit-percent` | 85 | THE MEMORY GUARD, below |
+| `memory-guard-ms` | 1000 | How long the memory stays past the guard before it acts, and under it again before it lets go |
 | `batch-us` | 200 | Woken from idle by a message, a shard waits this long (microseconds) before it works, so one pass - its system calls, its writes to each subscriber - takes several messages. Half the CPU at moderate loads for a median of about half a millisecond; `0` sends every message the moment it arrives, the lowest latency and the most CPU |
 | `group-queue` (`api: max-queued`) | an eighth of `memory`, 1 kB a message | A consumer group's queue |
 | `write-behind-mb` (`sessions:`) | an eighth of `memory` | Kept groups' messages waiting for the disk |
@@ -862,13 +863,21 @@ that limit whichever process filled it, and a gateway's broker was killed
 while its own share was a quarter of it - it takes nothing new in: new connections wait in the kernel's
 backlog, a QoS 1 or 2 publish is refused with 0x97 (Quota exceeded - the
 client keeps it and sends it again; at MQTT 3.1.1, which has no reason code,
-the connection is closed and the client sends it again when it is back) and
-a QoS 0 publish is dropped. Acknowledgements and deliveries go on, so the
-queues drain; ten points under, it takes everything again. Every refusal is
-counted (`Admin.Stats` `overloaded`, `overload_refused`;
-`modbee_overload_refused_total`) and both changes are in the diagnostics log.
-A server is slowed at its limit, never killed for its memory. `0` turns it
-off.
+the connection is closed and the client sends it again when it is back), a
+QoS 0 publish is dropped, and `Sparkplug.SetValues` is refused
+(`RESOURCE_EXHAUSTED`: send again later). Acknowledgements and deliveries go
+on, so the queues drain; ten points under, it takes everything again.
+
+It acts on memory that **stays** past it, for `memory-guard-ms` (1000), and
+lets go once it has stayed ten points under as long: a moment's spike - a
+large message built and freed - is not an overload, and a guard that acted on
+each turned a server on and off every second or two. In a container ten
+points past it, the kernel's limit near, it acts at once. Every refusal is
+counted, SetValues' values among them (`Admin.Stats` `overloaded`,
+`overload_refused`; `modbee_overloaded`, `modbee_overload_refused_total`,
+`modbee_overload_episodes_total`) and both changes are in the diagnostics
+log. A server is slowed at its limit, never killed for its memory. `0` turns
+it off.
 
 ### What is written to the disk
 
@@ -899,7 +908,7 @@ writes nothing while it runs.
 
 ## Metrics
 
-`metrics:` (or `--metrics-port`) serves `GET /metrics` in the Prometheus text
+`metrics:` (or `--metrics-port`, or `MODBEE_METRICS_PORT` - a setting of the section alone turns it on) serves `GET /metrics` in the Prometheus text
 format, `GET /healthz`, `GET /readyz` and `GET /health` ([above](#health)):
 
 | | Answers | Means |
@@ -918,7 +927,37 @@ so a server whose only mappings are `kafka-to-mqtt` turns not ready as well.
 One with no Kafka at all always reads ready.
 
 Besides the broker's own counters
-(`modbee_connections`, `modbee_messages_published_total`, …), each mapping has:
+(`modbee_connections`, `modbee_messages_published_total`, …), the memory
+and the guard:
+
+| Metric | |
+| --- | --- |
+| `modbee_memory_resident_bytes` | The server's resident memory |
+| `modbee_memory_budget_bytes` | The memory it may use (`memory`): the guard is a percent of it |
+| `modbee_container_memory_used_bytes`, `modbee_container_memory_limit_bytes` | Its container's, every process in it - in a container only |
+| `modbee_overloaded` | 1 while the memory guard holds |
+| `modbee_overload_episodes_total` | Times the guard has taken hold |
+| `modbee_overload_refused_total` | Publishes refused or dropped, and SetValues' values refused, while it held |
+| `modbee_queued_messages`, `modbee_queued_bytes` | What the sessions hold now |
+
+each managed connection (Application API) and each Sparkplug edge node on
+one:
+
+| Metric | |
+| --- | --- |
+| `modbee_connection_up{connection}` | 1 while it is connected |
+| `modbee_connection_messages_in_total`, `_out_total`, `modbee_connection_bytes_in_total`, `_out_total` | Its traffic |
+| `modbee_connection_outbound_waiting{connection}`, `modbee_connection_outbound_unwritten_bytes` | What waits to go out now: its back-pressure |
+| `modbee_connection_stored_messages{connection}`, `modbee_connection_stored_bytes` | Held for the other broker (store and forward) |
+| `modbee_sparkplug_edge_node_born{edge_node}` | 1 while it is born |
+| `modbee_sparkplug_edge_node_births_total{edge_node}` | Its births, NBIRTH and DBIRTH |
+| `modbee_sparkplug_edge_node_values_sent_total`, `_values_kept_total` | SetValues' values published, and kept to go as history |
+| `modbee_sparkplug_edge_node_busy_refused_total{edge_node}` | SetValues calls refused while its link was behind |
+| `modbee_sparkplug_edge_node_history_values`, `_history_bytes`, `_history_lost_total` | What it keeps while not born, and what a limit gave up |
+| `modbee_sparkplug_edge_node_replay_held`, `_replay_lost_total` | Live values held until proven delivered, and those its window could not keep |
+| `modbee_sparkplug_edge_node_set_values_wait_p99_microseconds`, `_run_p99_microseconds` | SetValues: how long recent calls waited to run, and ran (99th percentile) |
+
+and each Kafka mapping:
 
 | Metric | |
 | --- | --- |

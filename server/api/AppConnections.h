@@ -33,6 +33,10 @@
 // non-blocking); calls from the API reach it through a queue.
 
 #include <algorithm>
+#include <cstddef>
+#include <iterator>
+#include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "AppHub.h"
@@ -269,13 +273,121 @@ struct AppSparkplugTemplateDefinition {
     std::string encoded;
 };
 
+// AN EDGE NODE'S DECLARATIONS, ONE BLOCK A DEVICE ("": the node's own),
+// shared between copies of its spec. A gateway's node declares a hundred
+// thousand points: every copy of them - a device put or deleted, its info read
+// - was the whole list, tens of MB at a time on the manager's thread, while
+// SetValues waited behind it and the memory guard saw the spike as an
+// overload. Copying a spec now shares the blocks; changing one device makes
+// that device's block anew (a block still shared is copied first). Iterated
+// block by block, each in the order it was declared.
+class AppSparkplugDeclarations {
+public:
+    using Block = std::vector<AppSparkplugMetricDeclaration>;
+
+    class const_iterator {
+    public:
+        using iterator_category = std::forward_iterator_tag;
+        using value_type = AppSparkplugMetricDeclaration;
+        using difference_type = std::ptrdiff_t;
+        using pointer = const AppSparkplugMetricDeclaration*;
+        using reference = const AppSparkplugMetricDeclaration&;
+        const_iterator(const AppSparkplugDeclarations* d, size_t block, size_t at) : _d(d), _block(block), _at(at) { skip(); }
+        reference operator*() const { return (*_d->_blocks[_block].second)[_at]; }
+        pointer operator->() const { return &**this; }
+        const_iterator& operator++() {
+            _at++;
+            skip();
+            return *this;
+        }
+        bool operator==(const const_iterator& o) const { return _block == o._block && _at == o._at; }
+        bool operator!=(const const_iterator& o) const { return !(*this == o); }
+
+    private:
+        void skip() {
+            while (_block < _d->_blocks.size() && _at >= _d->_blocks[_block].second->size()) {
+                _block++;
+                _at = 0;
+            }
+        }
+        const AppSparkplugDeclarations* _d;
+        size_t _block, _at;
+    };
+
+    const_iterator begin() const { return const_iterator(this, 0, 0); }
+    const_iterator end() const { return const_iterator(this, _blocks.size(), 0); }
+    size_t size() const { return _size; }
+    bool empty() const { return _size == 0; }
+
+    // Into its device's block, after the rest of it.
+    void push_back(const AppSparkplugMetricDeclaration& m) {
+        own(m.device).push_back(m);
+        _size++;
+    }
+    void clear() {
+        _blocks.clear();
+        _index.clear();
+        _size = 0;
+    }
+    // One device's, in order; empty when it declares none.
+    const Block& of(const std::string& device) const {
+        static const Block none;
+        auto at = _index.find(device);
+        return at == _index.end() ? none : *_blocks[at->second].second;
+    }
+    // Whether `other` holds this very block for `device` (a copy that has not
+    // changed it): the same declarations, without comparing them.
+    bool shares(const AppSparkplugDeclarations& other, const std::string& device) const {
+        auto a = _index.find(device), b = other._index.find(device);
+        if (a == _index.end() || b == other._index.end()) return a == _index.end() && b == other._index.end();
+        return _blocks[a->second].second == other._blocks[b->second].second;
+    }
+    // `device`'s declarations become `metrics` (their device set to it); none: it has none.
+    void replace(const std::string& device, Block metrics) {
+        erase(device);
+        if (metrics.empty()) return;
+        for (AppSparkplugMetricDeclaration& m : metrics) m.device = device;
+        _size += metrics.size();
+        _index[device] = _blocks.size();
+        _blocks.emplace_back(device, std::make_shared<Block>(std::move(metrics)));
+    }
+    void erase(const std::string& device) {
+        auto at = _index.find(device);
+        if (at == _index.end()) return;
+        const size_t i = at->second;
+        _size -= _blocks[i].second->size();
+        _blocks.erase(_blocks.begin() + (long)i);
+        _index.erase(at);
+        for (auto& one : _index) {
+            if (one.second > i) one.second--;
+        }
+    }
+
+private:
+    Block& own(const std::string& device) {
+        auto at = _index.find(device);
+        if (at == _index.end()) {
+            _index[device] = _blocks.size();
+            _blocks.emplace_back(device, std::make_shared<Block>());
+            return *_blocks.back().second;
+        }
+        std::shared_ptr<Block>& block = _blocks[at->second].second;
+        if (block.use_count() > 1) block = std::make_shared<Block>(*block);   // shared: copied first
+        return *block;
+    }
+
+    std::vector<std::pair<std::string, std::shared_ptr<Block>>> _blocks;
+    std::unordered_map<std::string, size_t> _index;
+    size_t _size = 0;
+};
+
 struct AppSparkplugEdgeNodeSpec {
     std::string id, connection, group, node;
     std::string primaryHostId;             // "": born whenever connected
     bool rebirthOnHostOnline = false;      // born again for each host whose STATE comes online
     uint32_t replayWindow = 0;             // live values kept until proven delivered; 0: twice its metrics, at least 4096
     std::vector<std::string> devices;
-    std::vector<AppSparkplugMetricDeclaration> metrics;
+    AppSparkplugDeclarations metrics;
     // What it keeps while not born - values, bytes, age; 0: no limit of that
     // kind. Past one, the oldest go (counted), samples before history_first's.
     uint64_t historyMax = 100000;
@@ -443,7 +555,11 @@ public:
                    uint32_t& sent, uint32_t& kept, std::vector<std::string>& unknown,
                    std::vector<std::string>& refused, std::string& error, bool* busy = nullptr);
     // The server's memory guard, asked before values are taken (setValues).
-    void overloadedBy(std::function<bool()> overloaded) { _overloaded = std::move(overloaded); }
+    // `refused`: told how many values a SetValues refused for it (counted with the guard's refusals).
+    void overloadedBy(std::function<bool()> overloaded, std::function<void(uint64_t)> refused = nullptr) {
+        _overloaded = std::move(overloaded);
+        _overloadRefused = std::move(refused);
+    }
     bool deviceState(const std::string& id, const std::string& device, bool online, std::string& error);
     bool rebirthEdgeNode(const std::string& id, std::string& error);
     // What an edge node keeps and how fast it sends it, while it runs: no
@@ -490,6 +606,7 @@ private:
     long long _journalAfterMs = 5000;
     size_t _replayWindowMax = (size_t)1 << 20;
     std::function<bool()> _overloaded;
+    std::function<void(uint64_t)> _overloadRefused;
     std::function<bool(ThisServer&)> _thisServer;
     AppKafkaLinks* _links = nullptr;
     ConnectionOutbox _outbox;                 // the manager's thread only

@@ -1960,23 +1960,41 @@ private:
 // happens. A server stream: it ends when the caller cancels it. `watch` starts
 // the watcher with what to call on each change (on the manager's thread),
 // `unwatch` ends it, `to` puts one change on the wire.
+//
+// THE NEWEST STATE OF EACH, NOT EVERY CHANGE: a caller that reads slower than
+// things change - a gateway's core on a CPU it shares - had every change
+// queued for it, without limit. A change for one (`keyOf`) still waiting to
+// be written now takes the place of the one before it, so what waits is at
+// most one each.
 template <typename Wire, typename Info>
 class WatchReactor : public grpc::ServerWriteReactor<Wire> {
 public:
     WatchReactor(std::function<uint64_t(std::function<void(const Info&)>)> watch, std::function<void(uint64_t)> unwatch,
-                 void (*to)(const Info&, Wire&), const grpc::Status& refused)
+                 void (*to)(const Info&, Wire&), const grpc::Status& refused,
+                 std::string (*keyOf)(const Info&) = nullptr)
         : _unwatch(std::move(unwatch)), _to(to) {
         if (!refused.ok()) {
             _finished = true;
             this->Finish(refused);
             return;
         }
-        _watcher = watch([this](const Info& info) {
+        _watcher = watch([this, keyOf](const Info& info) {
             Wire* next = nullptr;
             {
                 std::lock_guard<std::mutex> guard(_lock);
                 if (_ending) return;
+                const std::string key = keyOf ? keyOf(info) : std::string();
+                if (keyOf) {
+                    // Not the one being written (the front, while writing): that is the gRPC layer's.
+                    for (size_t i = _writing ? 1 : 0; i < _queue.size(); i++) {
+                        if (_keys[i] != key) continue;
+                        _queue[i].Clear();
+                        _to(info, _queue[i]);
+                        return;
+                    }
+                }
                 _queue.emplace_back();
+                _keys.push_back(key);
                 _to(info, _queue.back());
                 if (_writing) return;
                 _writing = true;
@@ -1991,6 +2009,7 @@ public:
         {
             std::lock_guard<std::mutex> guard(_lock);
             _queue.pop_front();
+            _keys.pop_front();
             if (ok && !_ending && !_queue.empty()) {
                 next = &_queue.front();
             } else {
@@ -2021,8 +2040,12 @@ private:
     uint64_t _watcher = 0;
     std::mutex _lock;
     std::deque<Wire> _queue;
+    std::deque<std::string> _keys;     // each queued one's keyOf
     bool _writing = false, _ending = false, _finished = false;
 };
+
+std::string connectionKey(const AppConnectionInfo& info) { return info.spec.id; }
+std::string edgeNodeKey(const AppSparkplugEdgeNodeInfo& info) { return info.spec.id; }
 
 // =============================================================================
 // THE SERVICES
@@ -2608,7 +2631,7 @@ public:
                 return connections->watch(ids, std::move(changed));
             },
             [connections](uint64_t watcher) { connections->unwatch(watcher); }, &infoTo,
-            allowed(context, _config.token) ? grpc::Status::OK : refusedToken());
+            allowed(context, _config.token) ? grpc::Status::OK : refusedToken(), &connectionKey);
     }
 
     grpc::ServerUnaryReactor* Reconnect(grpc::CallbackServerContext* context, const v1::ReconnectRequest* request,
@@ -3178,7 +3201,8 @@ public:
             [connections, ids](std::function<void(const AppSparkplugEdgeNodeInfo&)> changed) {
                 return connections->watchEdgeNodes(ids, std::move(changed));
             },
-            [connections](uint64_t watcher) { connections->unwatchEdgeNodes(watcher); }, &edgeInfoTo, refused);
+            [connections](uint64_t watcher) { connections->unwatchEdgeNodes(watcher); }, &edgeInfoTo, refused,
+            &edgeNodeKey);
     }
 
     grpc::ServerUnaryReactor* GetAware(grpc::CallbackServerContext* context, const v1::Empty*,

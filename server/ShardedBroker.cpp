@@ -1937,6 +1937,7 @@ std::vector<const MqttListener*> ShardedBroker::Shard::lenders(bool tls) const {
 ShardedBrokerStatus ShardedBroker::status() const {
     ShardedBrokerStatus out;
     out.shards = _shards.size();
+    out.total.overloadRefused = _refusedElsewhere.load(std::memory_order_relaxed);
     for (const std::unique_ptr<Shard>& shard : _shards) {
         std::lock_guard<std::mutex> guard(shard->statusLock);
         const MqttBrokerStatus& s = shard->snapshot;
