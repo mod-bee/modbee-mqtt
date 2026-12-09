@@ -11,6 +11,12 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.21]
+
+Sparkplug as it is sent. Data by name with no datatype - as Sparkplug says data should be - is read as its birth
+declared it, signed integers and a Template's members included. An edge node's history goes once, proven, however
+often it is born again. A reopened group takes its new excludes, and a record Kafka did not take says why.
+
 ### Fixed
 
 - **A Sparkplug metric sent by name with no datatype is read as its birth declared it**: a node that sends data by
@@ -1363,7 +1369,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.20...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.21...HEAD
+[0.1.21]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.20...v0.1.21
 [0.1.20]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.19...v0.1.20
 [0.1.19]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.18...v0.1.19
 [0.1.18]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.17...v0.1.18
