@@ -222,6 +222,12 @@ bool MqttTlsTransport::startSession() {
         // not take a hostname with no dot in it, so the comparison happens
         // against the peer's certificate in finishHandshake() instead.
         _checkHostAfterHandshake = (armed == mq_tls::HostnameCheckDeferred);
+        if (armed == mq_tls::HostnameCheckNoAddresses) {
+            mq_tls::clearErrors();      // the engine said nothing about this: its queue is older news
+            fail("this wolfSSL cannot check a broker by its IP address (build it with --enable-ip-alt-name): dial "
+                 "it by a name its certificate carries, or pin its key");
+            return false;
+        }
         if (armed == mq_tls::HostnameCheckFailed) {
             fail("cannot set the expected hostname");
             return false;

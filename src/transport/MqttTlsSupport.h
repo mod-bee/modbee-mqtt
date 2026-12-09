@@ -784,13 +784,28 @@ enum HostnameCheck {
     HostnameCheckFailed = 0,    ///< refuse the connection
     HostnameCheckArmed = 1,     ///< the engine will check it during the handshake
     HostnameCheckDeferred = 2,  ///< we must check it ourselves afterwards
+    HostnameCheckNoAddresses = 3, ///< an address, and this engine cannot match one
 };
+
+/** Whether `host` is an IP address (v4 or v6) rather than a name. */
+inline bool isAddressLiteral(const char* host) {
+    unsigned char scratch[16];
+    return inet_pton(AF_INET, host, scratch) == 1 || inet_pton(AF_INET6, host, scratch) == 1;
+}
 
 inline HostnameCheck expectHostname(SSL* ssl, const char* host) {
     if (ssl == nullptr || host == nullptr || *host == '\0') {
         return HostnameCheckFailed;
     }
 #if MQTT_TLS_ENGINE_WOLFSSL
+#if !defined(WOLFSSL_IP_ALT_NAME)
+    // A BROKER DIALLED BY ITS ADDRESS, and a wolfSSL that cannot match one: it
+    // reads a certificate's IP addresses only when built with
+    // WOLFSSL_IP_ALT_NAME (--enable-ip-alt-name; OPENSSL_ALL turns it on), so
+    // every such connection would be refused after the handshake as issued to
+    // somebody else - the wrong reason. Said before a byte is sent instead.
+    if (isAddressLiteral(host)) return HostnameCheckNoAddresses;
+#endif
     if (wolfSSL_check_domain_name(ssl, host) == WOLFSSL_SUCCESS) {
         return HostnameCheckArmed;
     }

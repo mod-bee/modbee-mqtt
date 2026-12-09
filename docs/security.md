@@ -415,6 +415,16 @@ assembly paths. One difference from OpenSSL remains: across the shards of
 while each wolfSSL shard has its own - a device that reconnects to another
 shard makes a full handshake rather than resuming.
 
+**A broker dialled by its IP address** is checked against the IP addresses in
+its certificate, which wolfSSL reads only when it is built with
+`WOLFSSL_IP_ALT_NAME`. `opensslall` turns it on, so the image's wolfSSL has it;
+a slimmer build of your own (`opensslextra` without `opensslall`, as a
+client-only phone build is) needs `--enable-ip-alt-name`. Without it the client
+refuses such a connection before a byte is sent and says so - "this wolfSSL
+cannot check a broker by its IP address" - rather than failing the handshake as
+a certificate issued to somebody else. Dial it by a name its certificate
+carries, or pin its key, and the question does not arise.
+
 ---
 
 ## Credentials, and the order they go in
