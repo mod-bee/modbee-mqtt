@@ -606,12 +606,13 @@ uint32_t aliasHash(uint64_t alias) {
 // The position of a tracked metric by alias, or by name and device: by the
 // index on a host, in a line on a board (or where the index could not be
 // built). The same answer either way.
-// Where a metric sits in the alias index. One with no alias (0) is placed by
-// its name, so a birth of a thousand of them does not pile into one probe
-// chain; nothing looks one up by alias.
+// Where a metric sits in the alias index. One with no alias is placed by its
+// name, so a birth of a thousand of them does not pile into one probe chain;
+// nothing looks one up by alias. Alias 0 is an alias like any other: Eclipse
+// Tahu's Java edge node numbers its metrics from it.
 uint32_t aliasSlotHash(const MqttSparkplugTrackedMetric& metric) {
-    return metric.alias != 0 ? aliasHash(metric.alias)
-                             : nameHash(metric.name.c_str(), metric.device.c_str());
+    return metric.hasAlias ? aliasHash(metric.alias)
+                           : nameHash(metric.name.c_str(), metric.device.c_str());
 }
 
 long trackedAlias(const MqttSparkplugTrackedNode& tracked, uint64_t alias) {
@@ -619,12 +620,17 @@ long trackedAlias(const MqttSparkplugTrackedNode& tracked, uint64_t alias) {
     if (tracked.byAlias.usable()) {
         return tracked.byAlias.find(aliasHash(alias), [&](size_t position) {
             return position < tracked.metricCount &&
+                   tracked.metrics[position].hasAlias &&
                    tracked.metrics[position].alias == alias;
         });
     }
 #endif
+    // Only a metric born with an alias: one born without holds 0 there too.
     for (size_t index = 0; index < tracked.metricCount; index++) {
-        if (tracked.metrics[index].alias == alias) return (long)index;
+        if (tracked.metrics[index].hasAlias &&
+            tracked.metrics[index].alias == alias) {
+            return (long)index;
+        }
     }
     return -1;
 }

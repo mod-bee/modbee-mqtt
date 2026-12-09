@@ -11,6 +11,13 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A Sparkplug metric with alias 0 keeps its value and is found by its alias**: 0 is a valid alias, and Eclipse
+  Tahu's Java edge node numbers its metrics from it, but the host took 0 for "no alias". The metric's birth value
+  was dropped (ListNodes showed it without one until data came) and its data went unresolved; on a board, data by
+  alias 0 landed on a metric born without an alias instead.
+
 ## [0.1.21]
 
 Sparkplug as it is sent. Data by name with no datatype - as Sparkplug says data should be - is read as its birth
