@@ -11,6 +11,14 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.23]
+
+The gateway's broker, steady. A large edge node's devices put and deleted as screens lease them no longer copy the
+whole node, so its memory stays where it is and SetValues keeps up on one CPU; the memory guard acts on memory that
+stays, not a moment's spike; settings from the environment work without a file; /metrics says where the memory is.
+On the platform's gateway rig (1 CPU, 1 GB, a 256 MB share, 50,000 points, 100 screens): no overload, at most 87 MB,
+10,000 values a second at under a second - where 0.1.22 was overloaded 58 times, at up to 354 MB.
+
 ### Fixed
 
 - **A device put or deleted on a large edge node costs that device, not the node**: a gateway's edge node declares
@@ -1419,7 +1427,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.22...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.23...HEAD
+[0.1.23]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.22...v0.1.23
 [0.1.22]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.21...v0.1.22
 [0.1.21]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.20...v0.1.21
 [0.1.20]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.19...v0.1.20
