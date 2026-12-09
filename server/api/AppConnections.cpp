@@ -1007,6 +1007,15 @@ struct AppConnections::Connection {
     uint32_t quotaBackoffMs = 0;
 
     std::map<std::string, uint8_t> subscribed; // what the remote broker has been asked for, with its options
+    // ITS SPARKPLUG HOST'S OR EDGE NODE'S OWN FILTERS, UNSUBSCRIBED WHILE A
+    // GROUP'S WIDER ONE COVERS THEM (filter -> its options), to be subscribed
+    // again once none does (deOverlap). A broker may send a message once for
+    // each subscription it matches - Mosquitto does - and a host's
+    // spBv1.0/G/# beside a group's spBv1.0/# brought every Sparkplug message
+    // to the application twice.
+    std::map<std::string, uint8_t> covered;
+    size_t heldSeen = (size_t)-1;   // the client's subscriptions when deOverlap last looked
+    bool coverOwed = false;         // a group's filter was answered: look again
     // Each SUBSCRIBE and UNSUBSCRIBE asked for a group, followed to its answer
     // (filterAnswered): one the other broker refused - its subscription quota,
     // a filter it does not allow - is kept here with why, counted, logged and
@@ -2283,6 +2292,111 @@ bool AppConnections::sparkplugHolds(const Connection& c, const std::string& filt
            (c.host && c.host->library->holdsFilter(filter.c_str()));
 }
 
+// WHETHER EVERY TOPIC `narrow` MATCHES, `wide` MATCHES TOO. Level by level: a
+// '#' in `wide` takes the rest (and the parent level: a/# matches a); a '+'
+// any one level but a '#'; a name only itself. A wildcard first level never
+// takes a '$' topic, so neither does it cover a filter that starts with '$'.
+static bool filterCovers(const std::string& wide, const std::string& narrow) {
+    if (wide == narrow) return true;
+    if (wide.compare(0, 7, "$share/") == 0 || narrow.compare(0, 7, "$share/") == 0) return false;
+    auto levels = [](const std::string& f) {
+        std::vector<std::string> out;
+        size_t at = 0;
+        for (;;) {
+            const size_t slash = f.find('/', at);
+            out.push_back(f.substr(at, slash == std::string::npos ? std::string::npos : slash - at));
+            if (slash == std::string::npos) return out;
+            at = slash + 1;
+        }
+    };
+    const std::vector<std::string> w = levels(wide), n = levels(narrow);
+    const bool dollar = !n.empty() && !n[0].empty() && n[0][0] == '$';
+    for (size_t i = 0;; i++) {
+        if (i == w.size()) return i == n.size();
+        if (w[i] == "#") return !(i == 0 && dollar);
+        if (i == n.size() || n[i] == "#") return false;
+        if (w[i] == "+") {
+            if (i == 0 && dollar) return false;
+            continue;
+        }
+        if (w[i] != n[i]) return false;
+    }
+}
+
+// A group's subscription (`wide`, its options) brings what the library's own
+// (`narrow`, its options) would: at least its QoS, and not no-local where the
+// library's is not. Retain handling need not agree - the library's own
+// SUBSCRIBE, sent as each session begins, has already had the retained
+// messages before it is taken back.
+static bool subscriptionCovers(const std::string& wide, uint8_t wideOptions, const std::string& narrow, uint8_t narrowOptions) {
+    if ((wideOptions & MQ_SUBOPT_QOS_MASK) < (narrowOptions & MQ_SUBOPT_QOS_MASK)) return false;
+    if ((wideOptions & MQ_SUBOPT_NO_LOCAL) && !(narrowOptions & MQ_SUBOPT_NO_LOCAL)) return false;
+    return filterCovers(wide, narrow);
+}
+
+// ONE SUBSCRIPTION A MESSAGE. A remote broker may deliver a message once for
+// every subscription of the session it matches [MQTT-3.3.4-2 allows it], and
+// Mosquitto does, at 3.1.1 and 5.0: a group's spBv1.0/# beside the host's
+// spBv1.0/G/# and STATE gave the application every Sparkplug message twice,
+// and doubled the link. The client's handlers see every message whichever
+// subscription brought it, so while a group's subscription, granted, covers
+// one of the host's or the edge node's own, that one is taken back; it is
+// subscribed again as soon as nothing covers it. Not on this server (one copy)
+// or a Kafka link (no subscriptions).
+std::vector<std::string> AppConnections::clientFilters(const std::string& id) const {
+    std::vector<std::string> out;
+    call([&] {
+        auto at = _connections.find(id);
+        if (at == _connections.end()) return;
+        const MqttSession& session = at->second->client.session();
+        for (size_t i = 0; i < session.subscriptionCount(); i++) {
+            const MqttStoredSubscription* held = session.subscriptionAt(i);
+            if (held) out.emplace_back((const char*)held->filter.data(), held->filter.size());
+        }
+    });
+    return out;
+}
+
+void AppConnections::deOverlap(Connection& c) {
+    if (c.local()) return;
+    c.coverOwed = false;
+    const MqttSession& session = c.client.session();
+    // What the groups hold, granted.
+    std::vector<std::pair<std::string, uint8_t>> groups;
+    std::vector<std::pair<std::string, uint8_t>> library;
+    for (size_t i = 0; i < session.subscriptionCount(); i++) {
+        const MqttStoredSubscription* held = session.subscriptionAt(i);
+        if (held == nullptr) continue;
+        const std::string filter((const char*)held->filter.data(), held->filter.size());
+        if (c.subscribed.count(filter) && !sparkplugHolds(c, filter)) {
+            if (held->established) groups.emplace_back(filter, held->options);
+        } else if (sparkplugHolds(c, filter)) {
+            library.emplace_back(filter, held->options);
+        }
+    }
+    auto coveredBy = [&](const std::string& filter, uint8_t options) {
+        for (const auto& g : groups) {
+            if (subscriptionCovers(g.first, g.second, filter, options)) return true;
+        }
+        return false;
+    };
+    for (const auto& l : library) {
+        if (!coveredBy(l.first, l.second)) continue;
+        c.client.unsubscribe(l.first.c_str());
+        c.covered[l.first] = l.second;
+    }
+    for (auto it = c.covered.begin(); it != c.covered.end();) {
+        const bool held = sparkplugHolds(c, it->first);
+        if (held && coveredBy(it->first, it->second)) {
+            ++it;
+            continue;
+        }
+        if (held) c.client.subscribeWithOptions(it->first.c_str(), it->second);
+        it = c.covered.erase(it);
+    }
+    c.heldSeen = c.client.session().subscriptionCount();
+}
+
 void AppConnections::subscribeFilters(Connection& c, bool fresh) {
     c.filtersChanged = false;
     if (fresh) {
@@ -2318,6 +2432,23 @@ void AppConnections::subscribeFilters(Connection& c, bool fresh) {
             }
         }
     }
+    // BEFORE ANY GROUP'S FILTER GOES, what of the library's it covered comes
+    // back: never a moment with neither (deOverlap settles the rest).
+    for (auto it = c.covered.begin(); it != c.covered.end();) {
+        bool still = false;
+        for (const auto& f : want) {
+            if (subscriptionCovers(f.first, f.second, it->first, it->second)) {
+                still = true;
+                break;
+            }
+        }
+        if (still || !sparkplugHolds(c, it->first)) {
+            ++it;
+            continue;
+        }
+        c.client.subscribeWithOptions(it->first.c_str(), it->second);
+        it = c.covered.erase(it);
+    }
     for (const auto& filter : c.subscribed) {
         if (want.count(filter.first) || sparkplugHolds(c, filter.first)) continue;
         c.tickets.push_back(Connection::Ticket{&c, filter.first, true});
@@ -2329,6 +2460,7 @@ void AppConnections::subscribeFilters(Connection& c, bool fresh) {
     }
     c.subscribed = want;
     for (const std::string& f : failed) c.subscribed.erase(f);      // asked again at the next change
+    c.coverOwed = true;                       // a group's filter may cover the library's no more
 }
 
 // The other broker's answer to a SUBSCRIBE or UNSUBSCRIBE subscribeFilters()
@@ -2344,6 +2476,7 @@ void AppConnections::filterAnswered(void* context, MqttResult result, uint16_t) 
             break;
         }
     }
+    c.coverOwed = true;                       // granted or not: what covers what, again
     if (result == MqttResult::Ok) {
         if (!unsubscribe) c.refusedFilters.erase(filter);
         return;
@@ -2621,6 +2754,9 @@ void AppConnections::service(Connection& c) {
     // --- Subscriptions: what the groups on it want ---
     c.filtersThisSession = false;
     if (c.filtersChanged) subscribeFilters(c, false);
+    // A group's filter answered, or the host or edge node subscribed something
+    // (each session begins with theirs again): what covers what, again.
+    if (c.coverOwed || c.client.session().subscriptionCount() != c.heldSeen) deOverlap(c);
 
     // --- Back to the first server, once it answers ---
     // Not while an edge node on it follows a primary host: where to be is then

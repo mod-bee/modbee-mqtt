@@ -514,6 +514,9 @@ public:
     bool put(const AppConnectionSpec& spec, AppConnectionInfo* info, std::string& error);
     bool get(const std::string& id, AppConnectionInfo& info) const;
     std::vector<AppConnectionInfo> list() const;
+    // The filters a connection's client holds subscribed now - its groups', its
+    // host's and edge node's - for diagnostics and tests.
+    std::vector<std::string> clientFilters(const std::string& id) const;
     bool remove(const std::string& id);
     // Connect again now - waiting (when asked) or not - with `will` from this
     // connect on, when given.
@@ -640,6 +643,7 @@ private:
     void close(Connection& connection);
     void service(Connection& connection);
     void subscribeFilters(Connection& connection, bool fresh);
+    void deOverlap(Connection& connection);
     static void filterAnswered(void* context, MqttResult result, uint16_t packetId);
     void refuseFilter(Connection& connection, const std::string& filter, const char* why, bool unsubscribe);
     void forward(Connection& connection);     // what store and forward holds, to the other broker
