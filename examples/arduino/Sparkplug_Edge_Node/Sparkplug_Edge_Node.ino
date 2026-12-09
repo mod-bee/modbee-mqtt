@@ -1,5 +1,5 @@
 // A Sparkplug B edge node: a tank and its pump, for any Sparkplug SCADA
-// system - Ignition, a ModBee host, anything conformant - to find by itself.
+// system - a ModBee host, anything conformant - to find by itself.
 //
 // What Sparkplug adds to plain MQTT topics:
 //   - the node announces every metric it has, with its type and units, in a

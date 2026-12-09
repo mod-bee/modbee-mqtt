@@ -217,7 +217,7 @@ struct ShardedBrokerConfig {
     // the rest wait in the kernel's backlog: each sees a slower connect, not
     // a refusal, so nothing falls into a long backoff and the TLS handshakes
     // and session restores that cost the CPU arrive at a pace the server can
-    // serve. EMQX's max_conn_rate; HiveMQ's overload protection.
+    // serve.
     uint32_t connectRate = 0;
     // PACED BY LOAD: connections taken and not yet answered - a TLS handshake,
     // a CONNECT, a login an authority is asked about - at most this many at

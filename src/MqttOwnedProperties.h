@@ -33,8 +33,8 @@
 //
 // It did not always exist. The retained store had its own set of fields once,
 // and the one it forgot was User Property - [V5:MQTT-3.3.2-17] requires those
-// forwarded unaltered, so a retained message arrived stripped of them and
-// Paho's conformance suite found it on the first run. One type for every
+// forwarded unaltered, so a retained message arrived stripped of them, and an
+// interoperability suite found it on the first run. One type for every
 // holder is the fix that keeps it fixed.
 
 #include "MqttProperties.h"

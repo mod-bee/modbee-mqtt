@@ -31,9 +31,9 @@
 // WHY THE DEFAULT IS TEXT
 // -----------------------------------------------------------------------------
 //
-// See MqttValue.h. Node-RED and Ignition both read decimal text and neither
-// reads a big-endian binary payload without being configured to, so text is
-// what interoperates. It has a second advantage that matters on this library's
+// See MqttValue.h. The tools a plant runs read decimal text, and few read a
+// big-endian binary payload without being configured to, so text is what
+// interoperates. It has a second advantage that matters on this library's
 // targets: TEXT IS WIDTH-INDEPENDENT. `int` is 16 bits on AVR and 32 on ESP32,
 // so a binary binding to an `int` puts different bytes on the wire depending
 // on which board was compiled - and the same binding in text puts "70" on the

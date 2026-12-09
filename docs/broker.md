@@ -195,9 +195,8 @@ On a wired panel the two template arguments are `EthernetServer` and
 
 **The certificate is made on the board**, on first start, by `MqttIdentity`
 using wolfSSL's `wc_MakeCert` — an EC P-256 key, about a second on an ESP32,
-where RSA-2048 would be minutes. That is also why wolfSSL is the engine rather
-than BearSSL: BearSSL can *read* an X.509 and cannot write one, so a board
-using it could never have an identity of its own.
+where RSA-2048 would be minutes. That is also why wolfSSL is the engine: it
+can write an X.509 certificate, so a board has an identity of its own.
 
 Clients pin the fingerprint rather than validating a chain, and that is the
 right way round here: pinning does not expire, and a PLC with no clock cannot
@@ -251,8 +250,8 @@ guessing.
 These are the library's defaults. `modbee-mqtt serve` sets its own, from
 `modbee.yaml` or its flags: `max-packet` 65536 (both buffers and the
 advertised Maximum Packet Size), `max-retained` 10000, `receive-maximum` 1024 (`receiveMaximum`; a client
-pipelining a burst to several shards has more in flight than to one, and MQTT.js
-does not keep to it), `topic-alias-maximum` 64 (`topicAliasMaximum`, 0 to 256), `max-connect-rate` 1000 (new connections a second, the
+pipelining a burst to several shards has more in flight than to one, and some clients
+do not keep to it), `topic-alias-maximum` 64 (`topicAliasMaximum`, 0 to 256), `max-connect-rate` 1000 (new connections a second, the
 whole server's: a storm past it waits in the kernel's backlog), `queue` 1000 (its slots in blocks of sixteen, taken as a
 backlog needs them, so the limit costs a session nothing until it is used),
 `max-session-expiry` 3600 (`maximumSessionExpiry`, below) - and it can

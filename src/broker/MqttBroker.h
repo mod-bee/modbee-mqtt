@@ -35,7 +35,7 @@
 //
 // WHAT THIS IS FOR. A gateway broker: a few dozen devices, small messages, one
 // box, no clustering and no persistence across a power cycle. It is not a
-// replacement for EMQX and does not try to be. What it is, is a broker that
+// cloud cluster and does not try to be. What it is, is a broker that
 // runs in the same binary as an OpenPLC runtime, needs no external service,
 // and behaves exactly as the standards require - which is what a plant panel
 // actually needs and what a cloud broker cannot provide when the link is down.

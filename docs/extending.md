@@ -170,15 +170,10 @@ right.
 Protobuf does not mean a protobuf library. The Sparkplug payload uses eight
 features of the wire format — varints, fixed32, fixed64, length-delimited
 fields, nested messages, `repeated`, `oneof`, proto2 `optional` — which is a
-few hundred lines of encoder and decoder, not a dependency. Vendoring nanopb
-would have put a code generator, a third-party runtime and two pinned tool
+few hundred lines of encoder and decoder, not a dependency. Vendoring a
+protobuf library would have put a code generator, a third-party runtime and two pinned tool
 versions into a library whose whole pitch is having none of those, and a
 protobuf runtime on an ESP8266.
-
-Eclipse Tahu's own C stack does vendor nanopb, and it also keeps its sequence
-number in a file-scope variable — which breaks **R5**: two clients in one
-OpenPLC runtime would share one counter and neither would be conformant. So its
-structure is a model here and its code is not a source.
 
 ### What it is
 
@@ -199,7 +194,7 @@ Sparkplug layer, which is a different claim from the layer being correct.
 `MqttSparkplugNode` and `MqttSparkplugHost` reach a broker the same way
 `MqttDevice` does, and the default worth naming is **pinning**.
 
-A plant broker is a ModBee PLC broker or a site Mosquitto that nobody signed
+A plant broker is a ModBee PLC broker or a site broker that nobody signed
 for. There is no public authority to verify it against, so chain verification
 has nothing to check and the only honest answer is to trust **one key** rather
 than an authority: the first connection is unverified, the broker's public-key

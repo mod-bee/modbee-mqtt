@@ -55,8 +55,7 @@ Every MQTT message becomes one record in **`mqtt-messages`**:
 
 The **value is bytes**: text for a reading like `4.25`, JSON if your devices
 send JSON (parse it in your app), and binary for Sparkplug B (decode it with a
-Sparkplug library, such as `sparkplug-payload` for Node.js or Eclipse Tahu for
-Python).
+Sparkplug B library for your language).
 
 **Order:** each device's messages arrive in the order it sent them, because
 they share a key, and so a partition - whichever topics they were on. That is

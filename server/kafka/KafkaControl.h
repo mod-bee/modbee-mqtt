@@ -15,8 +15,7 @@
 // in the state directory as kafka.json.
 //
 // WHERE THEY START: kafka.json when there is one, else the file's kafka:. What
-// the API changed wins over the file, as EMQX keeps what its API changed over
-// its configuration file - a server started from flags alone keeps its Kafka
+// the API changed wins over the file - a server started from flags alone keeps its Kafka
 // mappings, and a file edited later does not silently undo a change made live.
 //
 // No librdkafka here: a build without Kafka has this too, and says so.
@@ -73,8 +72,7 @@ struct KafkaConsumerHealth {
     KafkaRecovery lastRecovery;
 };
 
-// Counters, named as HiveMQ's Kafka extension names them so an operator who
-// knows one knows the other. Running totals; read at any time from any thread.
+// Counters. Running totals; read at any time from any thread.
 // Times are Unix milliseconds, 0 for never.
 struct KafkaMappingCounters {
     std::atomic<uint64_t> send{0};        // mqtt-to-kafka: handed to the producer

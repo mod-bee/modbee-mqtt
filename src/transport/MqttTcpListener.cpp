@@ -79,7 +79,7 @@ void MqttAcceptedTransport::end() { closeSocket(); }
 // sends the client a connection reset instead: the client sees EPIPE, never
 // learns why it was disconnected, and reports a broken broker.
 //
-// Paho's flow-control test found exactly that, as a BrokenPipeError raised
+// A flow-control test found exactly that: a client's broken pipe, raised
 // while it was still sending. The fix is to read and discard what is pending
 // first, so the kernel has nothing left to be rude about and sends a FIN.
 //
@@ -301,7 +301,7 @@ bool MqttTcpListener::begin() {
     // before this process ever sees it - so a broker sized for a thousand
     // clients silently refused all but sixteen of them whenever they arrived
     // together, and the clients saw a connection that failed for no stated
-    // reason. Measured with mqtt-benchmark: 1000 clients at once left ~300
+    // reason. Measured with a benchmark tool: 1000 clients at once left ~300
     // unconnected, and the same thousand ramped over ten seconds connected
     // perfectly.
     //

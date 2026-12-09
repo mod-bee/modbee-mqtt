@@ -964,7 +964,7 @@ service Kafka {
   // Each change is applied live and all or nothing: it starts a new producer or consumer only where it touches one,
   // and a publisher's acknowledgement already waiting on Kafka is kept. Kept in the state directory (kafka.json), so
   // a server started from flags keeps them; a file's kafka: is where they start - what was changed here wins over
-  // it, as EMQX keeps what its API changed over its configuration file. FAILED_PRECONDITION: no Kafka in this build.
+  // it, so a file edited later does not silently undo a change made live. FAILED_PRECONDITION: no Kafka in this build.
   rpc PutCluster(KafkaCluster) returns (KafkaCluster);   // create, or replace by id
   rpc GetCluster(KafkaRef) returns (KafkaCluster);
   rpc ListClusters(Empty) returns (KafkaClusterList);
@@ -973,7 +973,7 @@ service Kafka {
   rpc GetMapping(KafkaRef) returns (KafkaMapping);
   rpc ListMappings(Empty) returns (KafkaMappingList);
   rpc DeleteMapping(KafkaRef) returns (Empty);
-  // Each mapping's counters (the names HiveMQ's Kafka extension and /metrics use), the acknowledgements waiting on
+  // Each mapping's counters (the names /metrics uses), the acknowledgements waiting on
   // Kafka now, and whether Kafka can be reached.
   rpc Status(Empty) returns (KafkaStatus);
 }
@@ -1194,7 +1194,7 @@ message KafkaLinkStatus {
   uint64 room_waits = 10;          // times reading stopped so
 }
 
-// What a bridge does (EMQX's buffer, HiveMQ Edge, Mosquitto's bridge queue): every publish on the connection is kept
+// Store and forward: every publish on the connection is kept
 // until the other broker has acknowledged it, and they go in order, at QoS 1 or more. In memory while the link is up
 // and keeping up; on disk (outbox.db) once the link is down, one has waited sessions.write-after-ms unacknowledged, or
 // memory holds 64 MiB of them - so a link down or a restart loses none, a crash at most the last few seconds (sync

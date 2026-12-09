@@ -2495,7 +2495,7 @@ bool MqttSparkplugNode::addPointMetric(MqttSparkplugPayload& payload,
     // included with every metric in all NBIRTH, DBIRTH, NDATA, and DDATA
     // messages." Only the payload's was, until the Eclipse TCK said so: about
     // seven bytes a metric, and a host that files values by their metric time
-    // (Ignition's historian does) has one. It is the payload's own - the
+    // (a historian) has one. It is the payload's own - the
     // moment these values were read for this message.
     metric.timestamp = payload.timestamp;
     metric.hasTimestamp = true;

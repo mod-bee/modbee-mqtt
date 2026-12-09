@@ -159,7 +159,7 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"api-batch-us", 0, true, "a Consume stream waits this long (us) for more deliveries before it writes (default 1000; 0: at once)"},
         {"write-after-ms", 0, true, "a group's message or an edge node's value is written once unconfirmed this long (default 5000; sync full: at once)"},
         {"write-behind-mb", 0, true, "group messages waiting for the disk past which groups take no more, MB (default auto: an eighth of the memory)"},
-        {"retained-save-after-ms", 0, true, "--retained-store file: the topics changed, written this long after a change and at a clean stop (default 60000; 600000 is 10 minutes, 1800000 Mosquitto's 30)"},
+        {"retained-save-after-ms", 0, true, "--retained-store file: the topics changed, written this long after a change and at a clean stop (default 60000; 600000 is 10 minutes, 1800000 is 30)"},
         {"username", 0, true, "require this MQTT user name of every client (with --password)"},
         {"password", 0, true, "the password for --username"},
         {"retained-store", 0, true, "where retained messages are kept as well: memory (default), file, kafka"},
@@ -539,8 +539,8 @@ int cmdServe(int argc, char** argv) {
         if (data.empty()) return;
         c.authentication.database = cliInFolder(data, "auth.db");
         // Retained messages stay in memory unless asked for (--retained-store
-        // file): none is written to the disk by default, as EMQX keeps them.
-        // Asked for, the file is here.
+        // file): none is written to the disk by default - a gateway's flash is
+        // spared. Asked for, the file is here.
         c.retained.file = cliInFolder(data, "retained.db");
         c.sessions.store = SessionStore::File;
         c.sessions.directory = cliInFolder(data, "sessions");

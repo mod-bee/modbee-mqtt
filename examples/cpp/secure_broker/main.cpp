@@ -17,8 +17,8 @@
 // Or verify it the ordinary way, because the certificate is its own trust
 // anchor (CA:TRUE):
 //
-//     mosquitto_sub -h localhost -p 8883 --cafile broker.crt --insecure
-//                   -t 'plant/#' -v
+//     modbee-mqtt sub -h localhost -p 8883 --tls --cafile broker.crt
+//                     -t 'plant/#' -v
 //
 // WHAT THIS IS FOR. A plant panel where nobody is going to renew a
 // certificate. The broker mints one on its first start, keeps it beside the

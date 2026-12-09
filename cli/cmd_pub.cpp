@@ -5,8 +5,8 @@
 
 // modbee-mqtt pub - publish, and say what happened to every message.
 //
-// mosquitto_pub reports that it sent something. This reports what the broker
-// SAID: a QoS 1 or 2 publish ends with the broker's answer, including the
+// A publishing tool can report only that it sent something. This reports
+// what the broker SAID: a QoS 1 or 2 publish ends with the broker's answer, including the
 // refusals the protocol can express - not authorised, quota exceeded, no
 // matching subscribers - because this library exists so that nothing is
 // silently dropped, and its own tool should not be the exception.

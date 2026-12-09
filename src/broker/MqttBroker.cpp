@@ -201,8 +201,7 @@ void MqttBroker::begin(const MqttBrokerConfig& config) {
 #endif
 
     // ADVERTISE ONLY WHAT WE CAN HOLD. A Maximum Packet Size larger than the
-    // receive buffer would be a promise we break at the worst moment, which is
-    // NanoMQ's D-1 with the numbers the other way round.
+    // receive buffer would be a promise we break at the worst moment.
     if (_config.maximumPacketSize == 0 ||
         _config.maximumPacketSize > _config.receiveBufferSize) {
         _config.maximumPacketSize = (uint32_t)_config.receiveBufferSize;
@@ -1702,8 +1701,8 @@ void MqttBroker::acceptNew() {
         // existing connection - so accepting N simultaneous connections costs
         // N + (N-1) + ... + 1 connection services, which is O(N squared).
         //
-        // Measured, with mqtt-benchmark: 1000 clients arriving at once left
-        // 300-odd of them unconnected. The client's CONNECT timed out, paho
+        // Measured with a benchmark tool: 1000 clients arriving at once left
+        // 300-odd of them unconnected. The client's CONNECT timed out, it
         // fell back to MQTT 3.1 - which this broker does not implement and
         // correctly refuses - and the run stalled for ever. The SAME thousand
         // clients ramped over ten seconds connected perfectly, every message
@@ -2202,9 +2201,9 @@ void MqttBroker::closeConnection(MqttBrokerConnection& connection,
     //
     // Closing it now would reset the connection if the peer is still writing,
     // and a reset discards the DISCONNECT that was just written - so the
-    // client would learn nothing about why it was disconnected. Paho's
-    // flow-control test found exactly that, as a BrokenPipeError raised while
-    // it was still sending.
+    // client would learn nothing about why it was disconnected. A flow-control
+    // test found exactly that: a client's broken pipe, raised while it was
+    // still sending.
     // ONLY LINGER IF THERE IS SOMETHING TO READ. The wait exists so the peer
     // can read the DISCONNECT; where none was written - a 3.1.1 connection,
     // which has no server-to-client DISCONNECT at all, or a peer that has
@@ -3125,7 +3124,7 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
             // Will; one that starts clean, or with no delay to wait out,
             // publishes it now. This used to discard it in every case, so a
             // device whose dead link was only noticed when it came back never
-            // reported going away - Mosquitto, EMQX and HiveMQ all publish it.
+            // reported going away.
             closeConnection(*previous, MQ_REASON_SESSION_TAKEN_OVER, true, true);
             session = sessionFor(clientId);   // the close may have released it
             if (session != nullptr && session->will.scheduled &&
@@ -4682,8 +4681,7 @@ bool MqttBroker::visitRetained(void* context, const MqttRetainedMessage& message
     // subscription being made by a Client." Always 1 here, whatever Retain As
     // Published says - RAP governs ordinary delivery, not this.
     //
-    // This is exactly where NanoMQ is wrong, which
-    // is why ours is asserted in test_broker.cpp rather than assumed.
+    // Asserted in test_broker.cpp rather than assumed.
     delivery.retain = true;
 
     // One assignment, because both stores now use the same type. The version

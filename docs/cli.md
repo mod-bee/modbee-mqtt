@@ -272,13 +272,12 @@ modbee-mqtt serve --data /var/lib/app/broker --api unix:/run/app/broker.sock --a
   `authentication: database:` in the file ([logins.md](logins.md)).
 - **`--max-retained`** (100,000 by default) is how many retained topics the
   server keeps; every shard holds all of them.
-- **Retained messages are kept in memory only by default** (as EMQX keeps
-  them): nothing is written for them, and a restart starts without them until
+- **Retained messages are kept in memory only by default**: nothing is written for them, and a restart starts without them until
   the devices publish again - `--data` included.
   **`--retained-store file`** (or `--retained-file PATH`) keeps them in a file
   as well, so they survive a restart: the topics that changed are written
   `--retained-save-after-ms` after a change (60000; 600000 is ten minutes,
-  1800000 Mosquitto's thirty) and everything when the server stops - a crash
+  1800000 thirty) and everything when the server stops - a crash
   loses at most that much of the changes. `--retained-store kafka` keeps them
   in Kafka (with a `kafka:` section in the file).
   [docker.md](docker.md#where-messages-are-kept) compares the three.

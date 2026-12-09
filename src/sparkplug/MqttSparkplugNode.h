@@ -865,8 +865,7 @@ public:
     // may have arrived the first time: a historian sees the same value at the
     // same timestamp twice, which is a duplicate, not a lie.
     //
-    // This is the in-flight half of what Cirrus Link's MQTT Transmission calls
-    // store and forward; the outage half - values recorded while the node
+    // This is the in-flight half of Sparkplug store and forward; the outage half - values recorded while the node
     // cannot publish at all - is MqttSparkplugHistory and publishRecords().
     //
     // OFF BY DEFAULT, on a host and a board: it changes what goes on the wire

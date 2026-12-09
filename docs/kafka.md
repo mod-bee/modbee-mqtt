@@ -594,10 +594,6 @@ plain|scram-sha256|scram-sha512`, `--kafka-user`, `--kafka-password` or
 `--kafka-password-file`, and `--kafka-set name=value` for any librdkafka
 setting. A build without librdkafka refuses `--kafka`, saying so.
 
-**Compared with TBMQ.** TBMQ 2.3's Kafka integration goes one way, MQTT to
-Kafka; it has no Kafka to MQTT, so nothing like a connection, a Sparkplug
-host, request/response or store and forward over Kafka.
-
 ---
 
 ## Clusters
@@ -685,7 +681,7 @@ modbee-mqtt kafka status
 - **Kept in the state directory** (`kafka.json` beside `connections.json`),
   so a server started from flags alone keeps its mappings. The file's
   `kafka:` is where they start: once the API has changed them, `kafka.json`
-  wins - as EMQX keeps what its API changed over its configuration file - and
+  wins - and
   a file edited later does not quietly undo a change made live. Delete
   `kafka.json` to start from the file again.
 - **A password is never given back**: an answer says `password_set`, and a
@@ -895,8 +891,7 @@ cost a gateway most of a core and its flash at 10,000 a second, for a loss
 that needs a power cut at the moment its link also died unseen. Retained messages are always held in memory; `retained: store: file`
 writes the topics that changed, each once, `save-after-ms` (60 s) after the
 first change and at a clean stop - never the whole set. A crash loses at most
-that much of the retained changes (Mosquitto saves every 30 minutes, EMQX
-keeps them in memory only). Store and forward (a connection's `store_and_forward`) writes every
+that much of the retained changes. Store and forward (a connection's `store_and_forward`) writes every
 message it holds - that is what it is for. An edge node's state is written
 when it must be: its bdSeq as it moves (a few bytes, once a session), its own
 declaration when `PutEdgeNode` changes it (the same again is not written),

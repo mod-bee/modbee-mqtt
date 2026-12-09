@@ -6,8 +6,9 @@
 // If MQTT is new to you, docs/getting-started.md explains what a broker is and
 // what publish and subscribe mean, in plain words, before any code.
 //
-// What you need: a broker somewhere on the network. Mosquitto on a Raspberry
-// Pi, an IoT gateway, or a cloud service - they all speak the same protocol.
+// What you need: a broker somewhere on the network - `modbee-mqtt serve` on a
+// Raspberry Pi, an IoT gateway, or a cloud service: any broker speaks the same
+// protocol.
 // Put its address in BROKER below.
 
 #include <WiFi.h>

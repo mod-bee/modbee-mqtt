@@ -3,10 +3,10 @@
 //     modbee_broker [port]
 //     modbee_broker 1883
 //
-// Point mosquitto_sub at it and it works:
+// Point any MQTT client at it and it works:
 //
-//     mosquitto_sub -h localhost -t 'plant/#' -q 1 -v
-//     mosquitto_pub -h localhost -t plant/line3/pressure -m 3.2 -q 1
+//     modbee-mqtt sub -h localhost -t 'plant/#' -q 1 -v
+//     modbee-mqtt pub -h localhost -t plant/line3/pressure -m 3.2 -q 1
 //
 // WHAT THIS IS FOR. A plant panel that must keep working when the site link is
 // down: the broker runs in the panel, every device on the line talks to it,

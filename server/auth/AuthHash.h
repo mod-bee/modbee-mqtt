@@ -14,8 +14,7 @@
 //                                    characters cannot be guessed, so one
 //                                    salted SHA-256 protects it fully - and a
 //                                    million reconnects cost seconds
-//   "pbkdf2-sha256$<n>$<salt>$<hash>" a password a PERSON chose: 4096 rounds,
-//                                    EMQX's default (Mosquitto uses 1000)
+//   "pbkdf2-sha256$<n>$<salt>$<hash>" a password a PERSON chose: 4096 rounds
 //
 // Salt and hash are hex. Verification runs over the whole value whatever the
 // offered password is, so it takes the same time right or wrong.

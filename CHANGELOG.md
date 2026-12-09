@@ -15,7 +15,7 @@ minor version may change the API or the configuration, and says how here.
 
 Android, and C for any language. The client and a Sparkplug B edge node behind a plain C interface, as one small
 shared library with TLS - in every release for Android's three ABIs, built and tested on an emulator by GitHub. And a
-link to a broker that sends a copy per subscription (Mosquitto) carries each message once.
+link to a broker that sends a copy per subscription carries each message once.
 
 ### Added
 
@@ -30,8 +30,8 @@ link to a broker that sends a copy per subscription (Mosquitto) carries each mes
 ### Fixed
 - **A random session id on Android before 9**: the broker's session index took its random seed from `getrandom`,
   which Android has only from API 28; it uses `arc4random` there.
-- **A Sparkplug message reaches the application once on a link to Mosquitto**: a broker may send a message once
-  for each subscription of the session it matches, and Mosquitto does. A Sparkplug host on a managed connection
+- **A Sparkplug message reaches the application once on a link to a broker that copies per subscription**: a
+  broker may send a message once for each subscription of the session it matches, and some do. A Sparkplug host on a managed connection
   subscribes its groups and its STATE, and a consumer group on the same connection reading `spBv1.0/#` subscribed
   that too - so every birth, death and data message came to the application twice, and crossed the link twice.
   While a group's subscription, granted, covers the host's or the edge node's own, theirs is taken back (they still
@@ -91,13 +91,13 @@ On the platform's gateway rig (1 CPU, 1 GB, a 256 MB share, 50,000 points, 100 s
 
 ## [0.1.22]
 
-Sparkplug alias 0. A metric an edge node numbers 0 - Eclipse Tahu's Java edge node starts there - keeps its birth
+Sparkplug alias 0. A metric an edge node numbers 0 - some edge nodes number their metrics from 0 - keeps its birth
 value and its data is read by that alias.
 
 ### Fixed
 
-- **A Sparkplug metric with alias 0 keeps its value and is found by its alias**: 0 is a valid alias, and Eclipse
-  Tahu's Java edge node numbers its metrics from it, but the host took 0 for "no alias". The metric's birth value
+- **A Sparkplug metric with alias 0 keeps its value and is found by its alias**: 0 is a valid alias, and some edge
+  nodes number their metrics from it, but the host took 0 for "no alias". The metric's birth value
   was dropped (ListNodes showed it without one until data came) and its data went unresolved; on a board, data by
   alias 0 landed on a metric born without an alias instead.
 
@@ -243,8 +243,7 @@ and its replay window follows the flow. Site keys can be suspended, revoked and 
   server (a consumer group's message, a QoS 1/2 publish kept for a session), on the disk before it is acknowledged,
   as before. Writing every live value cost a gateway at 10,000 values a second most of a core and its flash: a
   SetValues call 0.19 ms became 0.93, every value written.
-- **No per-login limit by default** (`max-sessions-per-login`, `max-retained-per-login`: 0, as Mosquitto, EMQX and
-  HiveMQ have none). They were 8 sessions and 1,000 retained topics a shard: a fleet sharing one login - 410
+- **No per-login limit by default** (`max-sessions-per-login`, `max-retained-per-login`: 0, no limit). They were 8 sessions and 1,000 retained topics a shard: a fleet sharing one login - 410
   Sparkplug nodes on a platform - had 94 refused, a total that hung on the shard count and the hash of each client
   id. Still settable, for a broker shared by several customers; the server's `max-sessions` and `max-retained` bound
   every login as before. **Changed on upgrade**: set them back to 8 and 1000 to keep the old limits.
@@ -311,8 +310,7 @@ Application API where it changes live - with defaults sized for a server; hittin
 never silent. A memory guard keeps the server from being killed for its memory. A message the applications confirm
 promptly is no longer written to the disk at all. Measured on the stress rig: a durable consumer group at 2,500
 messages a second wrote 2.9 GB in 80 s, and now 1 MB; a birth storm of 410 Sparkplug nodes and about a million
-metrics comes up with nothing dropped. Half the CPU at moderate loads (Mosquitto's, on the same container, with a
-lower p99), a Consume stream off the thread that feeds it, and Kafka's records no longer waiting for a timer.
+metrics comes up with nothing dropped. Half the CPU at moderate loads, a Consume stream off the thread that feeds it, and Kafka's records no longer waiting for a timer.
 
 **Changed on upgrade** - defaults, each settable back: `max-packet` 64 KiB to 16 MiB; `queue-bytes` 1 MiB to 16 MiB;
 `queue-bytes-total` 64 MiB to a quarter of the memory the server may use; `subscriptions` 32 to 1024 per session;
@@ -329,18 +327,15 @@ not all to one member.
 
 - **Half the CPU at moderate loads: a shard woken from idle waits 200 us before it works** (`broker.batch-us`,
   `--batch-us`), so one pass - its system calls, its writes to each subscriber - takes several messages instead of
-  one. Measured with Mosquitto on the same 4-CPU container (1,000 publishers, 4 subscribers, 2 KB at QoS 1, 20,000 a
-  second in): ModBee 101 % CPU down to 48 % (Mosquitto 47 %), median latency 0.07 ms to 0.58 ms (Mosquitto 0.52),
-  p99 1.2 ms (Mosquitto 9.6). At five times the load: 218 % to 126 %, and none dropped. `0` keeps every message the
+  one. Measured on a 4-CPU container (1,000 publishers, 4 subscribers, 2 KB at QoS 1, 20,000 a second in): 101 % CPU
+  down to 48 %, median latency 0.07 ms to 0.58 ms, p99 1.2 ms. At five times the load: 218 % to 126 %, and none dropped. `0` keeps every message the
   moment it arrives - the lowest latency, the most CPU.
 
-- **Retained messages are kept in memory only by default** - nothing written to the disk for them, as EMQX keeps
-  them - `--data` included (it used to turn the file store on). `--retained-store file` keeps them on disk as well:
+- **Retained messages are kept in memory only by default** - nothing written to the disk for them - `--data`
+  included (it used to turn the file store on). `--retained-store file` keeps them on disk as well:
   the topics that changed are written `retained.save-after-ms` after a change (60 s by default; 600000 is ten
-  minutes, 1800000 Mosquitto's thirty) and everything when the server stops. It was two seconds - nine hundred times
-  Mosquitto's default - and a fleet whose retained topics all changed every second wrote 58 GB a day.
-- **Store and forward writes the disk only when it is needed**, as EMQX's buffer and Ignition's store and forward
-  do: a message is kept in memory while the link is up and keeping up, and written to `outbox.db` once the link is
+  minutes, 1800000 thirty) and everything when the server stops. It was two seconds, and a fleet whose retained topics all changed every second wrote 58 GB a day.
+- **Store and forward writes the disk only when it is needed**: a message is kept in memory while the link is up and keeping up, and written to `outbox.db` once the link is
   down, it has waited `sessions.write-after-ms` (5 s) unacknowledged, or memory holds 64 MiB of them; everything at a
   clean stop. A message acknowledged at once never touches the disk - every one was written and deleted again. A
   crash loses at most the last few seconds the link had not acknowledged; `sessions: sync: full` writes every one at
@@ -431,11 +426,8 @@ not all to one member.
 - `modbee-mqtt bench`: `--session-expiry` (persistent sessions) and `--retain`; `bench conn --lean` takes a host name
   as well as an address.
 
-Measured on the same 4-CPU, 2 GB container as other brokers, every one with the same load (`docker/testing/stress`,
-not shipped): at 20,000 messages a second in and 80,000 out, ModBee delivered every message with p99 0.4 ms, Mosquitto
-every message with p99 9.6 ms at half the CPU, EMQX 5.8 lost 0.08 % with p99 22 ms, HiveMQ CE lost 68 %. At 100,000
-in and 400,000 out, ModBee delivered 99.995 % with p99 1.4 ms; Mosquitto, on its one core, 48 %; EMQX refused nearly
-every publish. Two million Sparkplug tags (1,000 nodes) at a million values a second: none lost, 1 GB of memory, 2 MB
+Measured on a 4-CPU, 2 GB container (`docker/testing/stress`, not shipped): at 20,000 messages a second in and 80,000
+out, every message delivered with p99 0.4 ms; at 100,000 in and 400,000 out, 99.995 % with p99 1.4 ms. Two million Sparkplug tags (1,000 nodes) at a million values a second: none lost, 1 GB of memory, 2 MB
 written to disk. 100,000 connections held: 690 MB, idle.
 
 ## [0.1.17]
@@ -629,7 +621,7 @@ the client, Sparkplug and the server's stores. Nothing to configure on upgrade.
   rest - at QoS 2 too. It goes once.
 - **A client sent publishes again out of order** after reconnecting to a kept session, once a slot had been reused;
   and sent them without counting them against the broker's Receive Maximum, so a broker that allows fewer than
-  sixteen at once (HiveMQ's default is ten) could refuse them and drop the connection, again on every reconnect.
+  sixteen at once (ten, say) could refuse them and drop the connection, again on every reconnect.
 - **A client with `reconnectInitialMs` 0 tried to connect on every poll** for as long as the broker was away. It now
   waits at least 100 ms, doubling as before; and a `reconnectMaximumMs` of 2^31 ms or more no longer wraps to no
   wait.
@@ -886,8 +878,8 @@ born now, where it sent the command and said `sent: true`; a Sparkplug id may be
 ## [0.1.4]
 
 Every value `Sparkplug.SetValues` is given goes, not only the last of each metric; and the server is several
-times faster and holds publishers back instead of dropping their messages - ahead of MonsterMQ Edge and MonsterMQ
-in every case of their own fan-out benchmark, on the same machine - and an idle server takes about 40 MB, was 216.
+times faster and holds publishers back instead of dropping their messages - and an idle server takes about 40 MB,
+was 216.
 
 Changes on upgrade: `SparkplugValuesReply.sent` counts only what was published; a full inter-shard ring or a
 subscriber that is behind slows its publishers (TCP) rather than losing messages, and `modbee_mailbox_full_total`
@@ -909,10 +901,9 @@ counts messages that waited; `serve` builds its sessions and slots as clients ar
   (N publishers x M subscribers, 64-byte payloads) on 4 shards: QoS 0 4x4 683K -> 1.0-1.3M deliveries a second and 1x16
   720K -> 1.5-1.6M, QoS 1 4x4 367K -> 650K, with nothing dropped where 40-65% was.
 - **One write per connection per pass.** Every packet the server sent - each delivery, each PUBACK - was a system
-  call of its own. A connection's packets of a pass now go in one write. The same benchmark, 4 CPUs, against
-  MonsterMQ Edge 0.1.18 and MonsterMQ (Kotlin) on the same machine and limits, deliveries a second: QoS 0 1x1 1.14M
-  (676K, 249K), 4x4 4.5-5.0M (2.79M, 881K), 8x1 1.5-1.6M with none dropped (278K with 88% dropped, 342K), 1x16 4.6-4.9M
-  (1.41M, 293K); QoS 1 1x1 300K (190K, 157K), 4x4 1.26-1.45M (435K, 758K).
+  call of its own. A connection's packets of a pass now go in one write. The same benchmark, 4 CPUs, deliveries a
+  second: QoS 0 1x1 1.14M, 4x4 4.5-5.0M, 8x1 1.5-1.6M with none dropped, 1x16 4.6-4.9M; QoS 1 1x1 300K, 4x4
+  1.26-1.45M.
 - **The MQTT client writes once a poll** - every connection the server makes, the Sparkplug edge node and host
   included. The acknowledgements a poll answers with and the publishes it sends go in one write, where each was a
   write of its own: on TLS one record instead of one a packet (about 22 bytes each), and one TCP segment where several
@@ -983,8 +974,8 @@ A gateway's broker closed to devices listens on nothing.
 
 Reliability, for cellular links and Sparkplug: dropouts, outages, dead links, a broker restart and a failed DNS on the
 cellular rig lose no value; the Sparkplug edge node and host pass the Eclipse Sparkplug TCK and interoperate with
-Tahu (Java, JavaScript), Node-RED, Mosquitto, EMQX and HiveMQ; the MQTT client and server were tested against
-Mosquitto, EMQX, HiveMQ, NanoMQ and RabbitMQ and the Paho conformance tests. Builds on Windows (MSVC), macOS and
+independent Sparkplug implementations; the MQTT client and server were tested against other brokers and an
+independent conformance suite. Builds on Windows (MSVC), macOS and
 Linux without warnings. The server's Sparkplug edge node is ready for a gateway to run on: a quality with each
 value, properties in its births, devices added, changed and removed without a new session, store and forward limited
 by count, bytes and age and sent at a set rate with events first, and a watch of its state; its host keeps what every
@@ -1036,7 +1027,7 @@ timestamp, and a Sparkplug host asks every node to rebirth when its own session 
   after an outage, a fleet's power returning - is taken at that rate, a second's worth at once, and the rest wait in
   the kernel's backlog: a slower connect, not a refusal a client would back off from, and TLS handshakes and session
   restores at a pace the server can serve. One budget for every shard; the shards stop watching their listeners while
-  it is spent, so nothing spins. As EMQX's `max_conn_rate` and HiveMQ's overload protection.
+  it is spent, so nothing spins.
 - **Cellular-grade connections, in the library.** Every address of a host name is raced (RFC 8305: families
   interleaved, 250 ms head start), so a broken IPv6 route or a dead A record costs 250 ms, not the connect timeout.
   **The last good DNS answer** for each name is used when a fresh lookup fails or takes over 1.8 s (RFC 8767) - for
@@ -1093,7 +1084,7 @@ timestamp, and a Sparkplug host asks every node to rebirth when its own session 
   touches restarts - a producer when its cluster or a topic's acks or partitioning change, a consumer when its
   cluster, topics or group do - and a replaced producer is let go only once Kafka has answered every record it held,
   so a PUBACK already waiting on Kafka is still sent. Kept in the state directory (`kafka.json`), which wins over the
-  file once the API has changed anything, as EMQX does; passwords never come back out. The pipe is now there in
+  file once the API has changed anything; passwords never come back out. The pipe is now there in
   every build with librdkafka, mappings or not.
 - **Sparkplug B arrays, structs and tables in the library** - every metric datatype, on a board too. The thirteen
   array types (`mq_spPackArray` from a program's own C array, `mq_spArrayCount` / `mq_spArrayAt` to read one),
@@ -1103,7 +1094,7 @@ timestamp, and a Sparkplug host asks every node to rebirth when its own session 
   `MqttSparkplugDataSetReader`), and a property whose value is a PropertySet or a PropertySetList. A value is carried
   as its own wire bytes, so a program that uses none of them links none of it: the ESP32 Sparkplug example grew by
   1.4 kB of flash and 16 bytes of RAM. They were refused by name until now - a choice made in the library's first
-  commit, not a limit of the boards. Checked byte for byte against Eclipse Tahu both ways, and by the Sparkplug TCK
+  commit, not a limit of the boards. Checked byte for byte against an independent Sparkplug codec both ways, and by the Sparkplug TCK
   (its template statements included). A PropertySet is now written keys first, then values, as generated encoders
   write it - the same message, now byte-identical with theirs.
 - **The server's edge node takes them too**: `SparkplugEdgeNodeSpec.templates` (definitions, kept with the node),
@@ -1217,8 +1208,8 @@ timestamp, and a Sparkplug host asks every node to rebirth when its own session 
   protobuf 6 (what vcpkg builds, for the Windows build and the Linux release) `modbee-mqtt api` did not compile: a
   descriptor's name is a `string_view` there, not a `std::string`.
 
-- **MQTT.js (Node-RED's client) was disconnected (0x93) by `serve` when it pipelined QoS 1 publishes**: it does not
-  keep to the server's Receive Maximum, and on a server of several shards an acknowledgement waits for the others, so
+- **A client that pipelined QoS 1 publishes was disconnected (0x93) by `serve`**: some clients do not keep to the
+  server's Receive Maximum, and on a server of several shards an acknowledgement waits for the others, so
   a burst of 300 was really in flight against the library's 32. `serve` states 1024 now (`--receive-maximum`,
   `broker: receive-maximum`), still enforced.
 - **A message larger than `--queue-bytes` (1 MiB) reached nobody**, idle subscribers included, once `--max-packet` was
@@ -1265,8 +1256,8 @@ timestamp, and a Sparkplug host asks every node to rebirth when its own session 
 - **Application API: `Sparkplug.ListNodes` says what died.** Each node's `offline_at` and `devices_online`, and each
   metric's `stale` and `stale_at` - what the server's host now keeps (above). The Eclipse Sparkplug TCK's Host profile
   passes through the API with them: 128 assertions, none failed.
-- **Sparkplug host: birth metrics without an alias were ignored.** Aliases are optional, and Eclipse Tahu's JavaScript
-  client (and its Java one by default) never sends them; the host tracked only aliased metrics, so such a node's
+- **Sparkplug host: birth metrics without an alias were ignored.** Aliases are optional, and some edge nodes never
+  send them; the host tracked only aliased metrics, so such a node's
   values could not be read and `Sparkplug.Write` refused a write to one ("DATATYPE_UNKNOWN is not a scalar") - the TCK's
   own edge node births `TCK_metric/Int32` without one. They are tracked by name now.
 - **Sparkplug host: a death marks the device or node offline and its metrics stale.** The Eclipse Sparkplug TCK
@@ -1280,11 +1271,11 @@ timestamp, and a Sparkplug host asks every node to rebirth when its own session 
   connection ends, at either version. The DISCONNECT still carries 0x04, so the broker publishes the Will as well.
 - **Sparkplug: UInt32 is written in `long_value`.** It went in `int_value`, which the specification's table ("uint32")
   allows a reading of, but the Eclipse Sparkplug TCK fails (its value check takes UInt32 from `long_value` only), and
-  Eclipse Tahu's Java and C libraries and npm `sparkplug-payload` write it there - the last reads it from nowhere
-  else, so our UInt32 metrics arrived as null in Node-RED. Metrics, properties, template parameters and DataSet cells;
+  other Sparkplug implementations write it there - some read it from nowhere else, so our UInt32 metrics arrived as
+  null. Metrics, properties, template parameters and DataSet cells;
   every decoder here still reads either field.
-- **Sparkplug: a DataSet from Ignition with a UInt32 column was refused whole.** Eclipse Tahu's Java (Ignition's)
-  writes a UInt32 cell in `long_value`; the DataSet reader took `int_value` alone. It takes either now.
+- **Sparkplug: a DataSet with a UInt32 column was refused whole.** Other Sparkplug implementations write a UInt32
+  cell in `long_value`; the DataSet reader took `int_value` alone. It takes either now.
 - **Sparkplug: every metric carries a timestamp.** The node put a timestamp on the payload only; the Eclipse Sparkplug
   TCK failed it on [tck-id-payloads-name-birth-data-requirement] (the timestamp MUST be on every metric of NBIRTH,
   DBIRTH, NDATA and DDATA). Each metric now carries the message's time - about 7 bytes a metric on the wire.
@@ -1298,7 +1289,7 @@ timestamp, and a Sparkplug host asks every node to rebirth when its own session 
 - **The client lost QoS 2 messages under load, silently.** With more inbound QoS 2 messages awaiting their PUBREL
   than its table holds (`MQTT_SESSION_MAX_INBOUND_QOS2`, 16) - which a broker may send, the client allowing 65,535 in
   flight - each new one was taken for a duplicate: acknowledged with a PUBREC and never delivered. 200 publishers at
-  50 msg/s QoS 2 into one subscriber lost 8% against our broker and 6% against Mosquitto. Every one is delivered now;
+  50 msg/s QoS 2 into one subscriber lost 8%. Every one is delivered now;
   only a known identifier is a duplicate. And at 5.0 the client states the table's size as its Receive Maximum
   (255 on a host, 16 on a board; a smaller `receiveMaximum` is kept), so a broker never has more in flight than it can
   tell apart and each stays exactly once.
@@ -1310,8 +1301,8 @@ timestamp, and a Sparkplug host asks every node to rebirth when its own session 
 - **A connection displaced by a takeover never had its Will published.** A second CONNECT with the same Client
   Identifier closed the first and discarded its Will, so a device whose dead link the broker only noticed when it came
   back never reported going away. [V5:3.1.4] says the Will is published as for any other close: now it is, unless the
-  new connection resumes the session inside the Will Delay - the behaviour of EMQX and HiveMQ, found by the interop
-  rig's `will-takeover-matrix` (`docker/testing/interop-mqtt/`).
+  new connection resumes the session inside the Will Delay - found by the interop rig's `will-takeover-matrix`
+  (`docker/testing/interop-mqtt/`).
 - **A server edge node's birth carried old values after an outage, and nulls after a restart.** A value set while it
   was not born went only into its history, which a host files and never shows, so the NBIRTH said the value from
   before the outage (265 s stale in the cellular rig) and the host kept showing it. It is now the metric's current
@@ -1323,8 +1314,7 @@ timestamp, and a Sparkplug host asks every node to rebirth when its own session 
   server's edge node now has a replay window of 4096 values.
 - **A burst to one subscriber past 64 messages was dropped.** `modbee-mqtt serve` held 64 messages per session, so a
   subscriber taking in a whole site - a Sparkplug host on `spBv1.0/#` - lost what arrived in a burst: 2,662 of 4,614
-  values in one link flap in the cellular rig, 0.28% in the 10K benchmark. The default is now 1000, as Mosquitto,
-  EMQX and HiveMQ, and on a host a session's queue grows in blocks of sixteen as a backlog needs them, never moving
+  values in one link flap in the cellular rig, 0.28% in the 10K benchmark. The default is now 1000, and on a host a session's queue grows in blocks of sixteen as a backlog needs them, never moving
   what is queued - so a device that hardly ever receives holds one block (4.5 kB) where it held 64 slots (18 kB).
 - **A long transfer over a slow link is no longer ended by the keep-alive and retried for ever**: bytes moving
   either way are signs of life, no PINGREQ waits behind a backlog, and "sent" - for the keep-alive and for the

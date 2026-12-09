@@ -54,8 +54,8 @@
 // negotiated, through the signature algorithms mbedTLS offers by default - so
 // trimming this cannot cost a public broker:
 //
-//   ECDHE with ECDSA or RSA keys, AES-GCM   every modern broker, AWS IoT, Azure,
-//                                          HiveMQ, Mosquitto, EMQX
+//   ECDHE with ECDSA or RSA keys, AES-GCM   every modern broker and cloud
+//                                          service
 //   ECDHE with AES-CBC-SHA256 / SHA384     brokers on an older TLS stack
 //   RSA key transport with AES-GCM         the rare broker with no ECDHE at all
 //

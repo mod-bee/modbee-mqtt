@@ -25,11 +25,10 @@
 // assumed, because the wrong answer here makes the library useless with the
 // tools a plant actually runs:
 //
-//   - Node-RED publishes a number as its DECIMAL TEXT. Pass it a JavaScript
-//     number and it converts to a string before publishing.
-//   - Ignition's MQTT Engine, on a custom namespace, infers a tag's data type
-//     from the JSON value it receives: 70 becomes an Integer, 70.25 a Double.
-//   - Neither reads a big-endian IEEE-754 payload without being told to.
+//   - Flow-based tools publish a number as its DECIMAL TEXT.
+//   - SCADA hosts reading plain MQTT infer a tag's data type from the JSON
+//     value they receive: 70 becomes an Integer, 70.25 a Double.
+//   - Few read a big-endian IEEE-754 payload without being told to.
 //
 // So TEXT IS THE DEFAULT, at both versions. It interoperates, it is readable
 // in a broker log, and it is what the rest of the plant is already doing.
@@ -41,9 +40,8 @@
 //   Text   -> Payload Format Indicator 1, Content Type "text/plain"
 //   Binary -> Payload Format Indicator 0, Content Type "application/octet-stream"
 //
-// Sources for the two claims above are in docs/typed-values.md, with the dates
-// they were checked. If Node-RED or Ignition change, that file is where the
-// evidence is and this default is what should be revisited.
+// If what those tools read changes, this default is what should be
+// revisited.
 
 #include "../MqttFeatures.h"
 
@@ -76,8 +74,8 @@ enum class MqttValueType : uint8_t {
 const char* mq_valueTypeName(MqttValueType type);
 
 enum class MqttEncoding : uint8_t {
-    // Decimal text. The default, because it is what Node-RED and Ignition
-    // read without being configured. "21.5", "1", "-7".
+    // Decimal text. The default, because it is what plant tools read
+    // without being configured. "21.5", "1", "-7".
     Text = 0,
 
     // Fixed width, big-endian - network byte order, the same order every

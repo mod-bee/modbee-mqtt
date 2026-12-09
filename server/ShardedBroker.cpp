@@ -951,7 +951,7 @@ void ShardedBroker::run(Shard& shard) {
             // a pass, its system calls and its writes to each subscriber for
             // several messages instead of one. Measured (1,000 publishers, 4
             // subscribers, 20,000 messages a second in): 200 us halved the CPU
-            // (101 % to 48 %, Mosquitto's own) for a median of 0.6 ms; at five
+            // (101 % to 48 %) for a median of 0.6 ms; at five
             // times that, 218 % to 126 % with none dropped. 0: every message
             // the moment it arrives.
             if (_batchMicros > 0 && shard.readiness.readyCount() > 0) {

@@ -319,8 +319,7 @@ and a login uses only the topics its rules name; one that should use every
 topic is given `#` on purpose.
 
 **One login, one share.** On a broker shared by several customers, no login
-may take what the others need. Off by default (0 = no limit, as Mosquitto,
-EMQX and HiveMQ have none): a fleet of devices sharing one login is the usual
+may take what the others need. Off by default (0 = no limit): a fleet of devices sharing one login is the usual
 case, and the server's own `max-sessions` and `max-retained` still bound it.
 
 ```yaml
@@ -368,7 +367,7 @@ never read again, so a login named `t${clientid}` connecting as `ank-07` is
 `plant/t${clientid}/#`, not `plant/tank-07/#`. Otherwise `plant/${username}/#`
 for a login named `+` would become `plant/+/#` - every device's topics - and
 one named `acme/riverbend` would reach into the levels of every device below
-it. (Mosquitto made the same choice for the same reason: CVE-2017-7650.)
+it.
 
 **A name that becomes a topic keeps the strict rule.** The name a device
 registers itself with, and a key's `--device`, may not contain `/`, `+` or

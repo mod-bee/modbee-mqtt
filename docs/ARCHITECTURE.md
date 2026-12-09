@@ -111,12 +111,9 @@ the only recovery there is.
 
 ## Nothing blocks, `connect()` included
 
-Every other MQTT client we surveyed blocks somewhere, and nearly all of them
-block in `connect()` waiting for the acknowledgement. FreeRTOS coreMQTT — the
-best of them — spins for a caller-supplied timeout and cannot resume a partial
-handshake across calls.
-
-That single fact is why this library exists. An OpenPLC scan cycle and an
+A client that blocks in `connect()` waiting for the acknowledgement, or spins
+for a timeout and cannot resume a partial handshake across calls, cannot be
+used where this library is meant to run. An OpenPLC scan cycle and an
 Arduino `loop()` are the same constraint: a call that waits for a network round
 trip cannot live inside either. So `connect()` queues the intent and returns,
 and the session is a state machine polled from the loop:

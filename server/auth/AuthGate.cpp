@@ -66,8 +66,8 @@ bool safeName(const std::string& name, size_t maximum = 128) {
 // control characters. "/" IS allowed - a platform names its devices
 // "<namespace>/<device>" - and that is safe because a ${username} rule never
 // widens: expand() refuses to put a value with / + or # into a filter, so the
-// rule simply does not match for such a login (Mosquitto's answer to
-// CVE-2017-7650). Such a login gets its topics from explicit rules instead.
+// rule simply does not match for such a login - a name can never widen what
+// a pattern rule grants. Such a login gets its topics from explicit rules instead.
 // A name that BECOMES a topic - a device registering itself, a key's device -
 // keeps the strict safeName.
 bool loginNameOk(const std::string& name) {

@@ -497,9 +497,8 @@ public:
     // Any number, as decimal text.
     //
     // Text rather than raw bytes, because that is what the rest of a plant
-    // already reads: Node-RED publishes numbers as text and Ignition infers a
-    // tag's type from it, and neither reads a big-endian float without being
-    // configured to. See docs/typed-values.md for the evidence and for the
+    // already reads: flow tools and SCADA systems publish and read numbers as
+    // text, and few read a big-endian float without being configured to. See docs/typed-values.md for the evidence and for the
     // binary option when two ends have agreed on one.
     //
     // A float prints as %.7g and a double as %.15g - the number a person would

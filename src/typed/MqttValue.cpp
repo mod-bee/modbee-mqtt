@@ -179,9 +179,9 @@ size_t mq_encodeValue(const MqttValue& value, MqttEncoding encoding,
 
     switch (value.type) {
     case MqttValueType::Bool:
-        // "1" and "0" rather than "true" and "false". Both are read as a
-        // boolean by Node-RED and by Ignition; only the digits are also read
-        // as a number by everything else.
+        // "1" and "0" rather than "true" and "false". Both are commonly read
+        // as a boolean; only the digits are also read as a number by
+        // everything else.
         written = snprintf(scratch, sizeof scratch, "%d", value.asBool ? 1 : 0);
         break;
     case MqttValueType::Int8:

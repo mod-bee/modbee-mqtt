@@ -41,7 +41,7 @@ Plain MQTT moves bytes on topics anyone can invent. Sparkplug fixes the rest:
 
 - **Births.** When a node connects, it publishes a *birth certificate*
   (NBIRTH) listing every metric it has, with its datatype, units and current
-  value. A SCADA system such as Ignition builds its tag list from that, so
+  value. A SCADA system builds its tag list from that, so
   nobody types tag names in by hand.
 - **Deaths.** The node registers a *death certificate* (NDEATH) as its MQTT
   Will. If it drops off the network, the broker publishes it, and every value
@@ -182,8 +182,7 @@ time it received the message.
 ### Units and ranges
 
 The birth can say what a number means: `engUnit`, and the `engLow`/`engHigh`
-range a SCADA gauge or trend should show (the property names Eclipse Tahu and
-Ignition use).
+range a SCADA gauge or trend should show.
 
 ```cpp
 node.declare("Tank/Level", MqttSparkplugDataType::Float, "m");   // units at declaration
@@ -524,8 +523,7 @@ not let them overwrite the live picture (this library's host does exactly
 that). Some may have arrived the first time: a historian then sees the same
 value at the same timestamp twice, which is a duplicate, not a lie.
 
-It is the in-flight half of what Cirrus Link's MQTT Transmission calls store
-and forward. The outage half - values recorded while the node cannot publish
+It is the in-flight half of store and forward. The outage half - values recorded while the node cannot publish
 at all - is `MqttSparkplugHistory` with `publishRecords()`, below.
 
 **Off by default**, on a host and a board, because it changes what goes on the
@@ -748,8 +746,7 @@ What the host does for you:
   255. With `actAsPrimary()`, a gap that does not fill within
   `reorderTimeout()` (5 seconds by default) makes it ask the node for a
   rebirth - and so does a payload it cannot decode from a node it tracks, and
-  data from a node whose birth it never saw (a host started after the node, as
-  Ignition does).
+  data from a node whose birth it never saw (a host started after the node).
 - **Asks again after its own outage.** When its session returns (a broker
   restart, a lost link), a primary host asks every node it knows to birth
   again: what happened while it was away is not known.
@@ -782,8 +779,8 @@ The value must be the metric's declared type; the birth says what that is
 **Large births.** A host receives messages of up to 4 MB (`MQ_SP_HOST_PACKET`;
 `host.maximumPacket(bytes)` before `connect()`), and tells the broker so; the
 buffer starts at 4 kB and grows only for a message that needs it. A broker
-with a lower limit drops a birth larger than its own: Mosquitto takes 256 MB,
-`modbee-mqtt serve` 64 kB unless `--max-packet` says more - a thousand-metric
+with a lower limit drops a birth larger than its own: `modbee-mqtt serve` takes
+64 kB unless `--max-packet` says more - a thousand-metric
 birth is about 67 kB.
 
 **Each host needs its own host id.** It is also the MQTT client id, so two
@@ -806,7 +803,7 @@ and a property whose value is a `PropertySet` or a `PropertySetList`
 
 - **A host keeps what it reads.** `read()` of a String, an array or a
   Template gives the host's own copy of the last value - not bytes in its
-  receive buffer, which the next message reuses. An Ignition UDT arrives as a
+  receive buffer, which the next message reuses. A UDT arrives as a
   Template, its bytes readable with `mq_sparkplugDecodeTemplate()`.
 - Only a datatype no metric can carry (`Unknown`, or a property's
   `PropertySet`) is kept without a value: `valueUnsupported` set and NULL,
@@ -908,10 +905,7 @@ specification as the code would share its mistakes:
   instance and an array, so the template statements are graded too.
 - **Other implementations' codecs:** Eclipse Tahu (Python) and the npm
   `sparkplug-payload` decode what this library encodes, and the reverse.
-  Arrays, Templates, DataSets and nested PropertySets match Tahu byte for
-  byte. `sparkplug-payload` 1.0.3 has no array datatypes and refuses a
-  negative `Int32` in a DataSet cell - one more reason to decode through the
-  server's API rather than in an application.
+  Arrays, Templates, DataSets and nested PropertySets match byte for byte.
 - **A live node and host**, on a real broker, judged by an independent Python
   host application.
 - **A hostile peer and a bad link**, in-process: `test_sparkplug_hardening`

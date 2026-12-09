@@ -29,12 +29,13 @@ a switchboard. Everything sends to it; everything receives from it; nothing
 talks directly to anything else.
 
 It is a program running on a server, a Raspberry Pi, an IoT gateway, or a cloud
-service. Common ones are Mosquitto, EMQX and HiveMQ. You need exactly one, and
-it needs to be reachable from everything that talks to it.
+service - `modbee-mqtt serve` is one ([docker.md](docker.md) runs it in one
+command). You need exactly one, and it needs to be reachable from everything
+that talks to it.
 
 This library can be a broker too, if you want one inside your own program — see
-[broker.md](broker.md) — but for a first system, install Mosquitto and point
-everything at it.
+[broker.md](broker.md) — but for a first system, run `modbee-mqtt serve` and
+point everything at it.
 
 ### Clients
 
@@ -617,8 +618,8 @@ refused retain, or your QoS — check `mqtt.capabilities()`).
 **Messages are not arriving.** In order of likelihood:
 
 1. The topic does not match. `plant/tank01` is not `plant/tank-01`, and nothing
-   will tell you. Run MQTT Explorer or `mosquitto_sub -t '#' -v` and look at
-   what is actually on the broker.
+   will tell you. Run `modbee-mqtt sub -t '#' -v` ([cli.md](cli.md)) and look
+   at what is actually on the broker.
 2. The subscription was refused. Accepted by us is not the same as granted by
    the broker — `mqtt.subscriptionFor(filter)->acknowledged` says which.
 3. The publisher is publishing and nobody is retaining, and you subscribed

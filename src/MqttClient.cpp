@@ -1427,7 +1427,7 @@ void MqttClient::serviceQueue() {
         // [V5:MQTT-4.9.0-2] A replay is in flight like any QoS 1/2 publish -
         // a PUBREL too: its exchange is not finished until PUBCOMP - and the
         // quota was reset by the reconnect. Replayed without it, sixteen could
-        // go to a broker that accepts ten (HiveMQ's default), which answers
+        // go to a broker that accepts ten, which answers
         // 0x93 and drops the connection, and the next reconnect did the same.
         if (!_flow.canSendQos12()) break;
 
@@ -1869,7 +1869,7 @@ void MqttClient::closeConnection(MqttResult reason) {
         // CONNECT - no backoff, whatever autoReconnect says. But not this
         // instant: the same client identifier back before the broker has
         // handled the goodbye is a session takeover, and a takeover may drop
-        // the very Will the goodbye asked it to publish. Mosquitto did, one
+        // the very Will the goodbye asked it to publish - seen in testing, one
         // run in three.
         _reconnectDelay = _behaviour.reconnectInitialMs;
         _reconnectAt = mq_millis() + MQ_RESTART_SETTLE_MS;

@@ -321,13 +321,8 @@ inline void suppressSigPipe(int socketHandle) {
 // the others away before anybody finds out whether it worked. The loop had one
 // iteration.
 //
-// That is not academic. A public broker is multi-homed:
-//
-//     broker.hivemq.com    six addresses, three of them IPv6
-//     broker.emqx.io       three
-//     test.mosquitto.org   two
-//
-// so a client that can only use the first one fails whenever that particular
+// That is not academic. A public broker is multi-homed - two to six
+// addresses, several of them IPv6 - so a client that can only use the first one fails whenever that particular
 // address is unhealthy, or is IPv6 on a machine with no IPv6 route - and it
 // fails INTERMITTENTLY, because DNS rotates the order. It also fails silently:
 // the connect never errors, it just never completes, so the transport has no

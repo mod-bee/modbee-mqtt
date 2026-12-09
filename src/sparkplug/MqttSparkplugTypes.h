@@ -27,8 +27,8 @@
 // Where a value is fixed by the protobuf schema rather than by prose, the
 // citation is the schema instead.
 //
-// Source of truth: Sparkplug Specification 3.0.0, 2022-11-16, and
-// sparkplug_b.proto from eclipse-tahu/tahu. Both are public. The tck-ids below refer to the specification.
+// Source of truth: Sparkplug Specification 3.0.0, 2022-11-16, and its
+// protobuf schema, sparkplug_b.proto. Both are public. The tck-ids below refer to the specification.
 // 3.0.0 is current: the specification repository carries exactly two tags,
 // v3.0.0 and v3.0.0-rc1.
 //

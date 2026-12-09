@@ -233,7 +233,7 @@ bool CliClient::configure(Args& args, const char* defaultClientIdPrefix, std::st
     // library's 4 KiB default is a board's figure; left there, `sub` could not
     // show a Sparkplug birth of any size - at 3.1.1 the connection ended with
     // "packet too large", at 5.0 the broker discarded it unseen. 1 MiB here
-    // (EMQX's own limit; our server's is 64 KiB), or what
+    // (our server's own limit is 64 KiB), or what
     // --maximum-packet-size asks for, which also sizes the buffer now rather
     // than only being stated.
     // MQTT's own ceiling is 268,435,455 bytes of remaining length plus a

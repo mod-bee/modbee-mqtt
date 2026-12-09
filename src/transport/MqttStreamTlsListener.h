@@ -165,7 +165,7 @@ public:
 
     // The certificate this broker serves, generated on the board if it has
     // none. MqttIdentity uses wc_MakeCert, which is the whole reason wolfSSL
-    // is the engine here: BearSSL can read an X.509 and cannot write one.
+    // is the engine here: it can write an X.509, not only read one.
     MqttIdentity& identity() { return _context.identity(); }
 
     // What a client pins, and what an engineer reads off the panel: 64

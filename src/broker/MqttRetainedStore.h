@@ -28,8 +28,7 @@
 //     [V5:MQTT-3.3.1-7] - it is a live message that also happens to clear the
 //     store, not a store operation.
 //   - A message delivered BECAUSE it was retained goes out with RETAIN = 1
-//     [V5:MQTT-3.3.1-9]. NanoMQ gets this one wrong -
-//     which is exactly why our own is tested rather than assumed.
+//     [V5:MQTT-3.3.1-9] - tested rather than assumed.
 //   - A retained message does NOT expire with the connection that published
 //     it. It is the one piece of broker state that outlives everything.
 //
@@ -61,7 +60,7 @@ struct MqttRetainedMessage {
     // This was a separate set of fields once, and the one it left out was User
     // Property - so a retained message was served stripped of properties
     // [V5:MQTT-3.3.2-17] requires forwarded unaltered. Nothing in this
-    // repository caught it; Paho's conformance suite did, on its first run.
+    // repository caught it; an interoperability suite did, on its first run.
     // Sharing the type is what stops the two lists drifting apart again.
     MqttOwnedProperties properties;
 

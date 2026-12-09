@@ -586,7 +586,7 @@ bool MqttTlsListener::begin() {
     // before this process ever sees it - so a broker sized for a thousand
     // clients silently refused all but sixteen of them whenever they arrived
     // together, and the clients saw a connection that failed for no stated
-    // reason. Measured with mqtt-benchmark: 1000 clients at once left ~300
+    // reason. Measured with a benchmark tool: 1000 clients at once left ~300
     // unconnected, and the same thousand ramped over ten seconds connected
     // perfectly.
     //

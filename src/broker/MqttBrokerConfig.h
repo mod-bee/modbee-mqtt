@@ -16,8 +16,8 @@
 // Every limit here becomes something the broker TELLS the client in CONNACK
 // and then ENFORCES. That pairing is the whole point: a broker that advertises
 // a Maximum Packet Size and then accepts a larger one has taught its clients
-// a lie, and a broker that advertises nothing leaves every client guessing -
-// which is how NanoMQ ends up with an undiscoverable 10 kB ceiling.
+// a lie, and a broker that advertises nothing leaves every client guessing at
+// a ceiling it cannot discover.
 //
 // The defaults are sized for a plant gateway, not for a cloud cluster: a few
 // dozen devices, small messages, a modest amount of RAM. Everything is
@@ -199,8 +199,8 @@ struct MqttBrokerConfig {
     // The first version of this replaced the client's value unconditionally,
     // which is legal and is also how a broker ends up holding a wedged
     // device's connection open for a minute when the device asked to be cut
-    // off after seven seconds. Paho's suite found it, by requiring both
-    // behaviours in two different tests.
+    // off after seven seconds. An interoperability suite found it, by
+    // requiring both behaviours in two different tests.
     //
     // Zero means no ceiling.
     uint16_t serverKeepAliveMaximum = 0;

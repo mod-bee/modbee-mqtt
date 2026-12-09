@@ -406,7 +406,7 @@ size_t propertySetBodySize(const MqttSparkplugProperty* properties,
 // Every key, then every value: field order, as every generated encoder writes
 // a message's repeated fields - so the bytes compare equal with theirs. (They
 // were interleaved, key and value; just as valid, and caught only when a
-// PropertySet was compared byte for byte against Eclipse Tahu's.)
+// PropertySet was compared byte for byte against a reference encoder's.)
 //
 // Encoded properties go last, as they are: their keys after these keys and
 // their values after these values, which is how a decoder pairs them - each
@@ -1141,12 +1141,10 @@ uint32_t mq_sparkplugValueField(MqttSparkplugDataType type) {
         // UINT32 IN long_value. The specification's table says only "Google
         // Protocol Buffer Type: uint32", which read as the uint32 field
         // int_value - and that is what this wrote until the Eclipse TCK
-        // failed it: its Utils.hasValue() takes a UInt32 from long_value
-        // alone, as Eclipse Tahu's Java and C libraries and the npm
-        // sparkplug-payload (Node-RED's) all write it. sparkplug-payload
-        // also reads it from there alone, so our UInt32 arrived as null in
-        // Node-RED. Tahu's Python writes int_value; every decoder here takes
-        // either field, so both still read.
+        // failed it: it takes a UInt32 from long_value alone, and a decoder
+        // that reads it only from there saw ours as null. Some encoders
+        // write int_value; every decoder here takes either field, so both
+        // still read.
         case MqttSparkplugDataType::UInt32:
         case MqttSparkplugDataType::Int64:
         case MqttSparkplugDataType::UInt64:
@@ -2425,9 +2423,9 @@ bool readCell(const uint8_t* body, size_t length, MqttSparkplugDataType type,
                 }
                 break;
             case MqttSparkplugDataType::UInt32:
-                // Either field. Eclipse Tahu's Java (Ignition's) writes a
-                // UInt32 cell in long_value, Tahu's Python in int_value; a
-                // table from Ignition with a UInt32 column was refused whole.
+                // Either field: a UInt32 cell may come in long_value or in
+                // int_value, and a table with a UInt32 column taken from only
+                // one of them was refused whole.
                 fits = (field == MQ_SP_F_DATASETVALUE_INT || field == MQ_SP_F_DATASETVALUE_LONG) &&
                        wireType == MQ_PB_VARINT;
                 if (fits) out.as.unsignedValue = reader.varint() & 0xFFFFFFFFu;

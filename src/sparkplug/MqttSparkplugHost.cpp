@@ -608,8 +608,8 @@ uint32_t aliasHash(uint64_t alias) {
 // built). The same answer either way.
 // Where a metric sits in the alias index. One with no alias is placed by its
 // name, so a birth of a thousand of them does not pile into one probe chain;
-// nothing looks one up by alias. Alias 0 is an alias like any other: Eclipse
-// Tahu's Java edge node numbers its metrics from it.
+// nothing looks one up by alias. Alias 0 is an alias like any other: an edge
+// node may number its metrics from it.
 uint32_t aliasSlotHash(const MqttSparkplugTrackedMetric& metric) {
     return metric.hasAlias ? aliasHash(metric.alias)
                            : nameHash(metric.name.c_str(), metric.device.c_str());
@@ -982,9 +982,8 @@ void MqttSparkplugHost::rememberMetrics(MqttSparkplugTrackedNode& tracked,
         const MqttSparkplugMetric& metric = payload.metrics[index];
         // A BIRTH METRIC WITHOUT AN ALIAS IS STILL A METRIC. Aliases are
         // optional - [tck-id-payloads-alias-birth-requirement] says only that
-        // a birth that uses one carries the name too - and Eclipse Tahu's
-        // JavaScript client never uses them, nor does its Java one unless
-        // told to. These were skipped, so such a node's metrics could not be
+        // a birth that uses one carries the name too - and edge nodes may
+        // leave them out altogether. These were skipped, so such a node's metrics could not be
         // read, and a write to one (Sparkplug.Write) was refused for want of
         // a datatype: the Eclipse TCK's own edge node births
         // TCK_metric/Int32 without one.
@@ -1374,8 +1373,7 @@ void MqttSparkplugHost::handleMessage(const MqttMessage& message) {
             // host that started after the node did, or a device born before
             // its node's birth was seen. Nothing it sends by alias can be
             // named, and nothing will change that until the node births again
-            // - so a primary host asks, as Ignition's does, held like every
-            // other request.
+            // - so a primary host asks, held like every other request.
             askRebirth(tracked, parts.group, parts.node);
         } else if (_inbound.hasSeq) {
             trackSequence(tracked, (uint8_t)_inbound.seq, parts.group,

@@ -207,8 +207,7 @@ struct MqttClientConfig {
     // the whole fleet's TLS handshakes and session restores in one burst, and
     // the ones it cannot serve fall into the backoff together.
     //
-    // OFF BY DEFAULT, as in Paho, the AWS IoT device SDKs and HiveMQ's client:
-    // the first connect of a device on a bench, or of a gateway restarted by
+    // OFF BY DEFAULT: the first connect of a device on a bench, or of a gateway restarted by
     // an engineer, should not wait for no reason anybody can see - and a
     // cellular fleet already arrives spread by however long each modem takes
     // to register. Set it where many devices share a broker and a power

@@ -85,7 +85,7 @@ public:
     // tolerated because every tool prints them differently.
     //
     // THIS IS FOR THE SELF-SIGNED CASE, where there is no authority to
-    // validate against - a ModBee broker, or a site's own Mosquitto. It is not
+    // validate against - a ModBee broker, or a site's own broker. It is not
     // for a cloud broker: public brokers renew every ninety days and the key
     // usually renews with the certificate, so a pinned cloud link would break
     // quarterly, in the field, at whatever hour the renewal ran.

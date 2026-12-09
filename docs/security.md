@@ -20,10 +20,9 @@ Nothing is configured; `src/MqttFeatures.h` asks the compiler.
 
 **wolfSSL first, and the reason is the board.** It is the only engine that does
 the whole job there: it builds for every Arduino architecture, it can serve
-TLS, and — the part that decides it — it can **write** an X.509 certificate.
-BearSSL ships three certificate decoders and no writer at all, so a controller
-running BearSSL could never mint an identity of its own, and a broker with no
-identity cannot serve TLS to anybody. Using the same engine on the host means a
+TLS, and — the part that decides it — it can **write** an X.509 certificate:
+a controller mints an identity of its own, and a broker with no identity cannot
+serve TLS to anybody. Using the same engine on the host means a
 runtime and a board run the same code and fail the same way, rather than being
 two stories to document and two to debug.
 
@@ -280,7 +279,7 @@ point at a port that actually presents one.
 
 A CA answers "is this certificate vouched for". On a plant broker nobody
 vouched for anything — a ModBee PLC serving its own certificate, or a site
-Mosquitto somebody generated one for on a Tuesday — and there is no authority
+broker somebody generated one for on a Tuesday — and there is no authority
 to ask. Pinning trusts **one key** instead.
 
 ```cpp
@@ -307,7 +306,7 @@ worse than one that trusts a key it recognises.
 
 ### Do not pin a cloud broker
 
-AWS IoT, HiveMQ and the rest renew every ninety days, and the key usually
+Cloud brokers commonly renew every ninety days, and the key usually
 renews with the certificate. A pinned cloud link breaks quarterly, in the
 field, at whatever hour the renewal ran. Use `setCaFile()` or the system store
 — which is already proven here, 9/9 against three public brokers with no

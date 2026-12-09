@@ -9,8 +9,7 @@
 // STORE AND FORWARD: WHAT A MANAGED CONNECTION HOLDS FOR THE OTHER BROKER
 // =============================================================================
 //
-// The way a bridge does it (EMQX's buffer, HiveMQ Edge, Mosquitto's bridge
-// queue): a message published on a connection with store and forward is
+// STORE AND FORWARD: a message published on a connection with store and forward is
 // written here before the application is answered, and leaves only when the
 // other broker has acknowledged it. A connection that is down, a server that
 // restarts, a crash - none of them loses one, and they go in the order they
@@ -72,8 +71,7 @@ public:
     uint64_t dropAll(const std::string& connection);
     Totals totals(const std::string& connection);
 
-    // WRITTEN ONLY WHEN NEEDED, as EMQX's buffer and Ignition's store and
-    // forward do: a kept message is held in memory and written to the file
+    // WRITTEN ONLY WHEN NEEDED: a kept message is held in memory and written to the file
     // only once it has waited `writeAfterMs` unacknowledged, its connection
     // is down (down()), or what memory holds passes `maxMemoryBytes` (the
     // oldest first). One acknowledged before then - every message, while

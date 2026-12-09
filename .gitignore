@@ -25,7 +25,7 @@ build2/
 #               peer), which leans on this machine's tools
 #   docker/testing/  the interoperability rig and every load test: five
 #               brokers, the TLS matrix, the third-party client harnesses,
-#               the Kafka and TBMQ comparisons, the board builds.
+#               the Kafka comparison rigs, the board builds.
 #               docker/ itself IS published: the image and the example stacks.
 #   scripts/    the checks that hold the documentation and the layering to
 #               account, the footprint measurement, and the Arduino shim the

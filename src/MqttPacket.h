@@ -62,8 +62,8 @@
 // to be a limit rather than an allocation. Raise it at build time where an
 // application really does subscribe to more in one packet.
 //
-// SIXTEEN, NOT EIGHT. A batched subscribe is what every mainstream client
-// library does - Paho's subscribe(list) is one call - and eight is low enough
+// SIXTEEN, NOT EIGHT. A batched subscribe - a list of filters in one call - is
+// what client libraries commonly offer, and eight is low enough
 // that ordinary code reaches it. Exceeding it can only end the connection,
 // because SUBACK owes exactly one reason code per filter in the request
 // [V5:MQTT-3.9.3-1] and a truncated answer would be a protocol violation of

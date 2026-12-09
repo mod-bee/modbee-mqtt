@@ -198,7 +198,7 @@ const uint32_t kRefusedRetryMs = 300000;   // a refused login, tried again (Mqtt
 
 // A connection's id names files beside connections.json (its TLS material),
 // so it is a name, not a path: letters, digits and . _ - : @, at most 128,
-// and not starting with a dot - as EMQX names its bridges.
+// and not starting with a dot (no hidden files).
 bool idIsName(const std::string& id) {
     if (id.empty() || id.size() > 128 || id[0] == '.') return false;
     for (char ch : id) {
@@ -1010,7 +1010,7 @@ struct AppConnections::Connection {
     // ITS SPARKPLUG HOST'S OR EDGE NODE'S OWN FILTERS, UNSUBSCRIBED WHILE A
     // GROUP'S WIDER ONE COVERS THEM (filter -> its options), to be subscribed
     // again once none does (deOverlap). A broker may send a message once for
-    // each subscription it matches - Mosquitto does - and a host's
+    // each subscription it matches - MQTT allows it - and a host's
     // spBv1.0/G/# beside a group's spBv1.0/# brought every Sparkplug message
     // to the application twice.
     std::map<std::string, uint8_t> covered;
@@ -2335,8 +2335,8 @@ static bool subscriptionCovers(const std::string& wide, uint8_t wideOptions, con
 }
 
 // ONE SUBSCRIPTION A MESSAGE. A remote broker may deliver a message once for
-// every subscription of the session it matches [MQTT-3.3.4-2 allows it], and
-// Mosquitto does, at 3.1.1 and 5.0: a group's spBv1.0/# beside the host's
+// every subscription of the session it matches [MQTT-3.3.4-2 allows it], at
+// 3.1.1 and 5.0 alike: a group's spBv1.0/# beside the host's
 // spBv1.0/G/# and STATE gave the application every Sparkplug message twice,
 // and doubled the link. The client's handlers see every message whichever
 // subscription brought it, so while a group's subscription, granted, covers

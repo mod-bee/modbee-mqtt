@@ -89,10 +89,9 @@
 //
 // wolfSSL is the only engine that can do the whole job on a BOARD: it builds
 // for every Arduino architecture, it serves TLS, and - the part that decides
-// it - it can WRITE an X.509 certificate. BearSSL cannot; it ships three
-// certificate decoders and no writer at all, so a controller running BearSSL
-// could never mint its own identity, and a broker on a board with no identity
-// cannot serve TLS to anybody. Choosing wolfSSL on the host as well means a
+// it - it can WRITE an X.509 certificate, so a controller can mint its own
+// identity, and a broker on a board with no identity cannot serve TLS to
+// anybody. Choosing wolfSSL on the host as well means a
 // runtime and a board run the same code, fail the same way and print the same
 // words, rather than being two stories to document and two to debug.
 //
@@ -279,8 +278,8 @@
 //   MQ_SP_MAX_PARAMETERS          a Sparkplug template's parameters: the ninth
 //                                 failed the whole birth, and the rebirth asked
 //                                 for failed the same way, for ever
-//   MQ_SP_MAX_PROPERTIES          properties kept per metric (Ignition sends
-//                                 engUnit, engLow, engHigh, Quality, Tooltip...)
+//   MQ_SP_MAX_PROPERTIES          properties kept per metric (a SCADA host's
+//                                 births carry engUnit, engLow, engHigh, Quality, Tooltip...)
 // Define any yourself to override.
 #if defined(MQTT_PLATFORM_HOST) && !MQTT_LEAN
     #ifndef MQTT_SESSION_MAX_INFLIGHT

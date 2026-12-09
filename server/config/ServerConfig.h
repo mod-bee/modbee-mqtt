@@ -102,7 +102,7 @@ struct BrokerSection {
     // QoS 1 and 2 PUBLISHes a client may have unacknowledged towards us, stated
     // in CONNACK and enforced (0x93). 1024: on a server of several shards an
     // acknowledgement waits for the others, so a client pipelining a burst
-    // has more in flight than on one - and MQTT.js (Node-RED's client) does
+    // has more in flight than on one - and a widely used client library does
     // not keep to the limit, so the library's 32 disconnected it.
     long long receiveMaximum = 1024;
     // Topic aliases a client may use towards us, stated in CONNACK and
@@ -332,11 +332,11 @@ enum class RetainedStore : uint8_t {
 struct RetainedSection {
     RetainedStore store = RetainedStore::Memory;
     // Retained messages are always held in memory, and by default only there
-    // (store: memory - EMQX's default): nothing written, none after a restart.
+    // (store: memory): nothing written, none after a restart.
     // store: file - the topics changed since the last save are written this
     // long after the first change (each once, however often it changed), and
     // everything at a clean stop: 60 s, or 600000 (10 minutes), 1800000
-    // (Mosquitto's 30). A crash loses at most this much of the changes.
+    // (30 minutes). A crash loses at most this much of the changes.
     long long saveAfterMs = 60000;
     // store: kafka - how long the server waits at start to read the topic
     // back before it gives up (a large compacted topic takes a while).
@@ -433,8 +433,7 @@ struct AuthenticationSection {
     std::string defaultTopics = "all";
 
     // What one login may hold, admins excepted: sessions (client
-    // identifiers), and retained topics. 0 = no limit (the default, as
-    // Mosquitto, EMQX and HiveMQ have none): a fleet that shares one login -
+    // identifiers), and retained topics. 0 = no limit (the default): a fleet that shares one login -
     // hundreds of Sparkplug nodes, say - was refused past 8 a shard, a total
     // that hung on the shard count and the hash of each client id. For a
     // broker shared by several customers. Per shard.
