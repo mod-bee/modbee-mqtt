@@ -779,7 +779,7 @@ public:
     // metric of another device or a value of the wrong type, or when nothing
     // could be queued. Published at QoS 0 like every NDATA/DDATA, so delivery
     // is the broker's best effort: a caller that must not lose a record keeps
-    // it until it has seen the node stay born afterwards. The replay window
+    // it until a probe sent after it is answered (proveNow()). The replay window
     // holds them too, unless replayKeepsHistory(false) says the caller does.
     bool publishRecords(const MqttSparkplugRecord* records, size_t count, bool historical);
 
@@ -907,6 +907,18 @@ public:
     // False when there is nothing to prove, a probe is already on its way,
     // the node is not born on a connected link, or a replay is still going.
     bool replayProveNow();
+
+    // PROOF FOR WHAT ITS CALLER SENT (history it keeps itself, say): a probe
+    // sent now, window or not - false when one is on its way already, or the
+    // node is not born on a connected link. probesSent() counts the probes
+    // sent; probesProven() is the number of the last one answered on a link
+    // still the same, with no rebirth since it was sent. So what was
+    // published while probesSent() was N arrived once probesProven() passes
+    // N. (A rebirth withdraws data still queued: a probe sent before it
+    // proves nothing.)
+    bool proveNow();
+    uint32_t probesSent() const { return _probesSent; }
+    uint32_t probesProven() const { return _probesProven; }
 
     // WHAT THE WINDOW HOLDS, OUTSIDE THE PROCESS. The window is memory; a
     // process killed, or a power cut, while the link was dead loses it - the
@@ -1219,6 +1231,7 @@ private:
     static void stateSubscribed(void* context, MqttResult result, uint16_t packetId);
     static void commandSubscribed(void* context, MqttResult result, uint16_t packetId);
     static void replayProbed(void* context, MqttResult result, uint16_t packetId);
+    bool sendProbe();
 
     // --- The replay window ---
     struct ReplayEntry {
@@ -1495,6 +1508,10 @@ private:
     size_t _replayGrowTo = 0;       // replayGrowTo()
     bool _replayProbeSoon = false;  // half full: a proof at the next poll
     mq_time_t _replayProvedAt = 0;  // a proof last came back (replaySilentMs())
+    uint32_t _probesSent = 0;       // probesSent()
+    uint32_t _probeNumber = 0;      // the one on its way
+    uint32_t _probesProven = 0;     // probesProven()
+    bool _probeVoid = false;        // the probe on its way proves nothing (a rebirth since)
     size_t _replayFirst = 0;
     size_t _replayCount = 0;
     uint32_t _replayMaxAge = 0;

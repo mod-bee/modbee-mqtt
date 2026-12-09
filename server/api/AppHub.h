@@ -66,8 +66,11 @@ struct AppSparkplugName {
     uint64_t alias = 0;
     std::string name;
     uint32_t datatype = 0;
+    // A metric the message names, with no alias: its datatype from the birth,
+    // found by name (`alias` means nothing).
+    bool byName = false;
     bool operator==(const AppSparkplugName& o) const {
-        return alias == o.alias && datatype == o.datatype && name == o.name;
+        return alias == o.alias && datatype == o.datatype && name == o.name && byName == o.byName;
     }
 };
 typedef std::vector<AppSparkplugName> AppSparkplugNames;

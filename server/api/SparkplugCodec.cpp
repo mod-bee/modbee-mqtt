@@ -610,11 +610,52 @@ const AppSparkplugName* nameFor(const std::vector<AppSparkplugName>& names, size
     if (names.empty()) return nullptr;
     const size_t from = i < names.size() ? i : names.size() - 1;
     for (size_t k = from + 1; k-- > 0;) {
-        if (names[k].alias == alias) return &names[k];
+        if (!names[k].byName && names[k].alias == alias) return &names[k];
         if (from - k >= 4) break;
     }
     for (const AppSparkplugName& n : names) {
-        if (n.alias == alias) return &n;
+        if (!n.byName && n.alias == alias) return &n;
+    }
+    return nullptr;
+}
+
+// A Template's members that name no datatype, given the birth's: by their
+// path from the metric ("<metric>\x1f<member>"), else by the definition the
+// instance names ("\x1e<definition>\x1f<member>").
+const AppSparkplugName* namedFor(const std::vector<AppSparkplugName>& names, size_t i, const char* name,
+                                 size_t length);
+void membersTyped(wire::Payload::Template& t, const std::string& path, const std::vector<AppSparkplugName>& names,
+                  int depth) {
+    if (depth > kMaxDepth) return;
+    for (wire::Payload::Metric& member : *t.mutable_metrics()) {
+        if (member.name().empty()) continue;
+        const std::string at = path + '\x1f' + member.name();
+        if (!member.has_datatype()) {
+            const AppSparkplugName* n = namedFor(names, names.size(), at.data(), at.size());
+            if (n == nullptr && !t.template_ref().empty()) {
+                const std::string defined = "\x1e" + t.template_ref() + '\x1f' + member.name();
+                n = namedFor(names, names.size(), defined.data(), defined.size());
+            }
+            if (n != nullptr && n->datatype != 0) member.set_datatype(n->datatype);
+        }
+        if (member.has_template_value()) membersTyped(*member.mutable_template_value(), at, names, depth + 1);
+    }
+}
+
+// A metric named in the message with no alias: what its birth said it is.
+const AppSparkplugName* namedFor(const std::vector<AppSparkplugName>& names, size_t i, const char* name,
+                                 size_t length) {
+    if (names.empty() || length == 0) return nullptr;
+    auto same = [&](const AppSparkplugName& n) {
+        return n.byName && n.name.size() == length && std::memcmp(n.name.data(), name, length) == 0;
+    };
+    const size_t from = i < names.size() ? i : names.size() - 1;
+    for (size_t k = from + 1; k-- > 0;) {
+        if (same(names[k])) return &names[k];
+        if (from - k >= 4) break;
+    }
+    for (const AppSparkplugName& n : names) {
+        if (same(n)) return &n;
     }
     return nullptr;
 }
@@ -730,6 +771,15 @@ bool payloadInto(const std::string& payload, v1::SparkplugMessage& out, const st
                 if (!n->name.empty()) m.set_name(n->name);
                 if (!m.has_datatype() && n->datatype != 0) m.set_datatype(n->datatype);
             }
+        }
+        // Named, no datatype: the birth's, found by name.
+        if (names != nullptr && !m.has_datatype() && !m.name().empty() && !m.has_alias()) {
+            const AppSparkplugName* n = namedFor(*names, (size_t)i, m.name().data(), m.name().size());
+            if (n != nullptr && n->datatype != 0) m.set_datatype(n->datatype);
+        }
+        // A Template's members, named with no datatype: the birth's.
+        if (names != nullptr && m.has_template_value() && !m.name().empty()) {
+            membersTyped(*m.mutable_template_value(), m.name(), *names, 0);
         }
         metricOf(m, *p.add_metrics(), error);
     }
@@ -899,6 +949,11 @@ bool metricWire(const uint8_t* at, size_t length, const std::vector<AppSparkplug
             }
             if (!hasDatatype && found->datatype != 0) datatype = found->datatype;
         }
+    }
+    // Named, no datatype: the birth's, found by name.
+    if (names != nullptr && !hasAlias && !hasDatatype && nameLength > 0) {
+        const AppSparkplugName* found = namedFor(*names, index, name, nameLength);
+        if (found != nullptr && found->datatype != 0) datatype = found->datatype;
     }
     if (datatype > 0x7FFFFFFFu) return false;     // an enum past int32: protobuf's way, not ours
     const uint32_t t = (uint32_t)datatype;

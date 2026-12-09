@@ -13,6 +13,16 @@ minor version may change the API or the configuration, and says how here.
 
 ### Fixed
 
+- **A Sparkplug metric sent by name with no datatype is read as its birth declared it**: a node that sends data by
+  name, not alias, and leaves the datatype out (as Sparkplug says data should) had its values read without one -
+  an Int8 of -128 reached the application as 4294967168, Int16 and Int32 the same. The birth's datatype is applied
+  by name now, as it was by alias, and to a Template's members too (by their place in the instance, or the
+  definition it names).
+- **An edge node's history is sent once, not again after every birth**: what it kept left the outbox only after the
+  node had stayed born for two keep-alives, so a node born again sooner - a host's rebirth request, a declaration
+  changed - sent all of it again each time, and `history` never came back to 0. Each batch is now proven by a probe
+  the node sends behind it (a round trip, within a moment) and goes then; only what a lost link or a rebirth
+  withdrew before its proof is sent again.
 - **A named group opened again with other `exclude_filters` takes them**: it kept the excludes it was first made
   with, so a `#` group told to leave Sparkplug to another went on taking it, and nothing said so. The latest open's
   excludes - and `exclude_origins` - are the group's now, kept across a restart. An exclude that is not a topic

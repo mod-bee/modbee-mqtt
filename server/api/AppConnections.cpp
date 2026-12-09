@@ -395,13 +395,14 @@ struct AppConnections::Host {
         uint64_t alias;
         const char* name;    // the library's; nullptr: not known
         uint32_t datatype;
+        bool byName;         // named in the message, no alias (AppSparkplugName::byName)
     };
     std::vector<NameRef> names;
     static bool same(const AppSparkplugNames& kept, const std::vector<NameRef>& now) {
         if (kept.size() != now.size()) return false;
         for (size_t i = 0; i < now.size(); i++) {
             const AppSparkplugName& k = kept[i];
-            if (k.alias != now[i].alias || k.datatype != now[i].datatype) return false;
+            if (k.alias != now[i].alias || k.datatype != now[i].datatype || k.byName != now[i].byName) return false;
             if (now[i].name == nullptr ? !k.name.empty() : k.name != now[i].name) return false;
         }
         return true;
@@ -412,8 +413,35 @@ struct AppConnections::Host {
             out[i].alias = now[i].alias;
             if (now[i].name != nullptr) out[i].name = now[i].name;
             out[i].datatype = now[i].datatype;
+            out[i].byName = now[i].byName;
         }
         return out;
+    }
+    // What each birth's Templates say their members are: "<metric>\x1f<member>"
+    // (deeper members "\x1f" again), and in an NBIRTH each definition's,
+    // "\x1e<definition>\x1f<member>" - by node, then "" (its NBIRTH) or the
+    // device. Data names a member and need not say its datatype.
+    std::map<std::string, std::map<std::string, AppSparkplugNames>> memberTypes;
+    static void membersOf(const uint8_t* bytes, size_t length, const std::string& path, int depth,
+                          AppSparkplugNames& out) {
+        if (depth > 16 || bytes == nullptr || length == 0) return;
+        MqttSparkplugTemplate t(length / 2 + 8, length + 64);
+        if (mq_sparkplugDecodeTemplate(bytes, length, t) != MqttSparkplugError::None) return;
+        for (size_t i = 0; i < t.members.metricCount; i++) {
+            const MqttSparkplugMetric& member = t.members.metrics[i];
+            if (member.name == nullptr) continue;
+            const std::string at = path + '\x1f' + member.name;
+            if (!member.datatypeAbsent && member.value.type != MqttSparkplugDataType::Unknown) {
+                AppSparkplugName n;
+                n.name = at;
+                n.datatype = (uint32_t)member.value.type;
+                n.byName = true;
+                out.push_back(n);
+            }
+            if (member.value.type == MqttSparkplugDataType::Template) {
+                membersOf(member.value.as.bytes.data, member.value.as.bytes.length, at, depth + 1, out);
+            }
+        }
     }
     // By topic: the names its last message carried, shared with the next
     // that carries the same (AppMessage::sparkplugNames).
@@ -466,13 +494,62 @@ struct AppConnections::Host {
         }
         const MqttSparkplugTrackedNode* node = h.library->findNode(in.group, in.node);
         const bool data = in.type == MqttSparkplugType::NData || in.type == MqttSparkplugType::DData;
+        if (h.birth && in.payload != nullptr) {
+            std::map<std::string, AppSparkplugNames>& byDevice = h.memberTypes[h.birthOf];
+            if (h.nodeBirth) byDevice.clear();
+            AppSparkplugNames& types = byDevice[h.birthDevice];
+            types.clear();
+            for (size_t i = 0; i < in.payload->metricCount; i++) {
+                const MqttSparkplugMetric& m = in.payload->metrics[i];
+                if (m.value.type != MqttSparkplugDataType::Template || m.name == nullptr) continue;
+                bool definition = false;
+                const uint8_t* ref = nullptr;
+                size_t refLength = 0;
+                mq_sparkplugTemplateHeader(m.value.as.bytes.data, m.value.as.bytes.length, definition, ref, refLength);
+                membersOf(m.value.as.bytes.data, m.value.as.bytes.length,
+                          (definition ? std::string("\x1e") : std::string()) + m.name, 0, types);
+            }
+            if (types.empty()) byDevice.erase(h.birthDevice);
+            if (byDevice.empty()) h.memberTypes.erase(h.birthOf);
+        }
         bool unknownAlias = false;
         for (size_t i = 0; in.payload != nullptr && i < in.payload->metricCount; i++) {
             const MqttSparkplugMetric& m = in.payload->metrics[i];
-            if (!m.hasAlias) continue;
+            if (!m.hasAlias) {
+                // Named, as a node that sends names may: its datatype is the
+                // birth's too, or a signed value read as unsigned (-128 as
+                // 4294967168) - data need not carry one.
+                if (data && node != nullptr && m.name != nullptr) {
+                    const MqttSparkplugTrackedMetric* t = node->find(m.name, in.device);
+                    if (t != nullptr && t->type != MqttSparkplugDataType::Unknown) {
+                        h.names.push_back(Host::NameRef{0, t->name.c_str(), (uint32_t)t->type, true});
+                    }
+                }
+                continue;
+            }
             const char* name = node ? node->metricName(m.alias) : nullptr;
             if (!name && data) unknownAlias = true;
-            h.names.push_back(Host::NameRef{m.alias, name, node ? (uint32_t)node->metricType(m.alias) : 0});
+            h.names.push_back(Host::NameRef{m.alias, name, node ? (uint32_t)node->metricType(m.alias) : 0, false});
+        }
+        // A Template in data: its members' datatypes from the births - the
+        // device's first, then the NBIRTH's (its instances and definitions).
+        if (data && in.payload != nullptr) {
+            bool templated = false;
+            for (size_t i = 0; i < in.payload->metricCount && !templated; i++) {
+                templated = in.payload->metrics[i].value.type == MqttSparkplugDataType::Template;
+            }
+            auto known = templated ? h.memberTypes.find(keyOf(in.group, in.node)) : h.memberTypes.end();
+            if (known != h.memberTypes.end()) {
+                for (const char* device : {in.device, (const char*)""}) {
+                    if (device == nullptr) continue;
+                    auto types = known->second.find(device);
+                    if (types == known->second.end()) continue;
+                    for (const AppSparkplugName& n : types->second) {
+                        h.names.push_back(Host::NameRef{0, n.name.c_str(), n.datatype, true});
+                    }
+                    if (*device == '\0') break;
+                }
+            }
         }
         bool gap = false;
         if (node != nullptr) {
@@ -536,14 +613,15 @@ struct AppConnections::EdgeNode {
     std::vector<std::unique_ptr<std::string>> values;
     // By index: its declaration's history_first - what it keeps goes first.
     std::vector<char> first;
-    // History sent this session, and when: QoS 0, so it leaves the outbox only
-    // once the node has stayed born for two keep-alives after it went (as
-    // MqttSparkplugNode::publishRecords asks) - lost with the link before then,
-    // it goes again after the next birth, is_historical as before.
+    // History sent this session: QoS 0, so it leaves the outbox only once a
+    // probe the node sent after it is answered (MqttSparkplugNode::proveNow) -
+    // lost with the link, or withdrawn by a rebirth, before then, it goes
+    // again after the next birth, is_historical as before.
     struct Sent {
         uint64_t id;
         Clock::time_point at;
         size_t bytes;
+        uint32_t probe;          // the node's probesSent() when it went: proven once a later probe is answered
     };
     std::vector<Sent> sentHistory;
     uint32_t walksSeen = 0;      // the node's serverWalks() last acted on
@@ -1795,6 +1873,22 @@ void AppConnections::settleReplay(Connection& c) {
 void AppConnections::sendHistory(Connection& c) {
     EdgeNode& e = *c.edge;
     MqttSparkplugNode& node = *e.library;
+    // DELIVERED, PROVEN: a probe the node sent after it went came back (TCP
+    // keeps order, so it arrived ahead of the answer) - off the disk then.
+    // It waited two keepalives born instead, and a rebirth sooner than that -
+    // a host asking, a declaration changed - sent every value of it again,
+    // after every birth, and its count never came back to 0.
+    {
+        size_t confirmed = 0;
+        while (confirmed < e.sentHistory.size() &&
+               (int32_t)(node.probesProven() - e.sentHistory[confirmed].probe) > 0) {
+            _outbox.drop(e.sentHistory[confirmed].id);
+            e.history -= std::min<uint64_t>(e.history, 1);
+            e.historyBytes -= std::min<uint64_t>(e.historyBytes, e.sentHistory[confirmed].bytes);
+            confirmed++;
+        }
+        if (confirmed) e.sentHistory.erase(e.sentHistory.begin(), e.sentHistory.begin() + (long)confirmed);
+    }
     if (!node.isBorn() || !c.client.isConnected()) {
         // The session ended before what was sent could be trusted to have arrived.
         e.sentHistory.clear();
@@ -1813,15 +1907,8 @@ void AppConnections::sendHistory(Connection& c) {
         e.sentUpTo[0] = e.sentUpTo[1] = 0;
     }
     const Clock::time_point now = Clock::now();
-    const std::chrono::seconds hold(2 * std::max<uint32_t>(c.spec.keepaliveSeconds, 5));
-    size_t confirmed = 0;
-    while (confirmed < e.sentHistory.size() && now - e.sentHistory[confirmed].at >= hold) {
-        _outbox.drop(e.sentHistory[confirmed].id);
-        e.history -= std::min<uint64_t>(e.history, 1);
-        e.historyBytes -= std::min<uint64_t>(e.historyBytes, e.sentHistory[confirmed].bytes);
-        confirmed++;
-    }
-    if (confirmed) e.sentHistory.erase(e.sentHistory.begin(), e.sentHistory.begin() + (long)confirmed);
+    // What went since the last probe: one now (none on its way already).
+    if (!e.sentHistory.empty() && (int32_t)(node.probesSent() - e.sentHistory.back().probe) <= 0) node.proveNow();
     if (e.history <= e.sentHistory.size() || e.sentHistory.size() >= 65536) return;
     size_t batch = 64;
     if (e.spec.historyRate != 0) {
@@ -1876,11 +1963,12 @@ void AppConnections::sendHistory(Connection& c) {
         r.timestamp = sets[i].timestamp;
         r.quality = sets[i].quality;
         records.push_back(r);
-        sent.push_back(EdgeNode::Sent{kept[i].id, now, kept[i].bytes});
+        sent.push_back(EdgeNode::Sent{kept[i].id, now, kept[i].bytes, node.probesSent()});
     }
     if (records.empty() || !node.publishRecords(records.data(), records.size(), true)) return;
     for (const EdgeNode::Sent& one : sent) e.sentHistory.push_back(one);
     e.sentUpTo[which] = sent.back().id;
+    node.proveNow();                         // behind it, now - none on its way already
     if (e.spec.historyRate != 0) e.tokens -= (double)records.size();
 }
 

@@ -2958,6 +2958,9 @@ void MqttSparkplugNode::publishOwed() {
 }
 
 void MqttSparkplugNode::withdrawData() {
+    // What was queued behind a probe on its way is withdrawn here: its answer
+    // proves nothing of it.
+    if (_replayProbeInFlight) _probeVoid = true;
     if (mq_sparkplugBuildTopic(_topic, sizeof _topic, MqttSparkplugType::NData,
                                _group.c_str(), _node.c_str(), nullptr) != 0) {
         _client.withdraw(_topic);
@@ -3167,6 +3170,8 @@ void MqttSparkplugNode::replayProbed(void* context, MqttResult result,
     MqttSparkplugNode* node = static_cast<MqttSparkplugNode*>(context);
     if (!node->_replayProbeInFlight) return;   // a session that has gone
     node->_replayProbeInFlight = false;
+    const bool proves = !node->_probeVoid;
+    node->_probeVoid = false;
     // ANY ANSWER FROM THE BROKER IS PROOF, a refusal included: it came back
     // on this connection after everything written before the probe. Only the
     // link failing is not.
@@ -3178,6 +3183,7 @@ void MqttSparkplugNode::replayProbed(void* context, MqttResult result,
                           result == MqttResult::NotSupportedByPeer;
     if (!answered) return;
     node->_replayProvedAt = mq_millis();
+    if (proves) node->_probesProven = node->_probeNumber;
     // Everything recorded before the probe went - those entries carry an
     // older probe number than the one now current. Held entries still owed to
     // a replay are never let go here: they have not been sent again yet.
@@ -3212,12 +3218,20 @@ void MqttSparkplugNode::replayService() {
         every = keepAlive != 0 ? (mq_time_t)keepAlive * 500u : 15000u;
     }
     if (!_replayProbeSoon && mq_elapsed(_replayProbedAt, mq_millis()) < every) return;
+    sendProbe();
+}
 
+bool MqttSparkplugNode::proveNow() {
+    if (_replayProbeInFlight || _replayOwed || !_born || !_client.isConnected()) return false;
+    return sendProbe();
+}
+
+bool MqttSparkplugNode::sendProbe() {
     char filter[MQ_SP_MAX_TOPIC + 2];
     const size_t length = mq_sparkplugBuildTopic(
         filter, sizeof filter - 2, MqttSparkplugType::NData, _group.c_str(),
         _node.c_str(), nullptr);
-    if (length == 0) return;
+    if (length == 0) return false;
     filter[length] = '/';
     filter[length + 1] = '+';
     filter[length + 2] = '\0';
@@ -3227,7 +3241,13 @@ void MqttSparkplugNode::replayService() {
     _replayEpoch++;
     _replayProbeInFlight =
         mq_accepted(_client.unsubscribe(filter, &replayProbed, this));
-    if (!_replayProbeInFlight) _replayEpoch--;
+    if (!_replayProbeInFlight) {
+        _replayEpoch--;
+        return false;
+    }
+    _probeVoid = false;
+    _probeNumber = ++_probesSent;
+    return true;
 }
 
 // What an unclean end left, sent as history: in order, a message a device at
