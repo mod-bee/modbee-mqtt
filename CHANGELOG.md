@@ -11,6 +11,14 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.25]
+
+The server at its limits. Run to failure with fixed CPU and memory - message storms, connection storms, slow and
+stalled consumers, retained floods, gateways faster than their links, Kafka stopped and restarted - it now throttles,
+answers every refusal with a reason, counts what it gives up, and recovers: never killed for its memory, never left
+waiting. A consumer group keeps its own overflow and never stalls the others, and nothing it accepted is lost to a
+Kafka outage or a crash.
+
 ### Changed
 
 - **A consumer group whose application is gone no longer stops the others**: a group that was full refused more by
@@ -1554,7 +1562,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.24...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.25...HEAD
+[0.1.25]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.24...v0.1.25
 [0.1.24]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.23...v0.1.24
 [0.1.23]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.22...v0.1.23
 [0.1.22]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.21...v0.1.22
