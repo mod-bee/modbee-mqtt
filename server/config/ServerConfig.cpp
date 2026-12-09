@@ -1118,6 +1118,7 @@ bool loadServerConfig(const std::string& yamlText, const ConfigSource& source,
     api.integer("max-message-mb", out.api.maxMessageMb, 4, 1024);
     api.integer("memory-mb", out.api.memoryMb, -1, 1048576);
     api.integer("group-memory-mb", out.api.groupMemoryMb, -1, 1048576);
+    api.integer("group-disk-mb", out.api.groupDiskMb, -1, 1LL << 30);
     api.integer("consume-opens", out.api.consumeOpens, -1, 100000000);
     api.integer("consume-opens-per-client", out.api.consumeOpensPerClient, -1, 100000000);
     api.integer("batch-us", out.api.batchUs, 0, 100000);

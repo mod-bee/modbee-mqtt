@@ -5106,6 +5106,7 @@ bool MqttBroker::publishMessage(const MqttBrokerRouted& message) {
     _status.published++;
     _status.publishedBytes += message.payload.length;
     if (message.queuesFull) *message.queuesFull = matched > 0 && refusedByQueue == matched;
+    if (message.routedTo) *message.routedTo = matched;
     // The same answer as publish(), for the same reasons.
     if (!kept) return false;
     if (matched > 0 && refusedByQueue == matched) return false;

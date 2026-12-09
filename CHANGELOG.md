@@ -11,8 +11,50 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Changed
+
+- **A consumer group whose application is gone no longer stops the others**: a group that was full refused more by
+  default, and on a managed connection that stopped the whole connection reading - MQTT has one brake a connection -
+  so every live group on it starved with the dead one (675,000 messages stuck in a stress test). The default is now
+  `on_full: ON_FULL_KEEP`: past its memory share a named group keeps its newest messages on disk, past its disk
+  allowance it drops its own oldest, counted and logged, and it never refuses a device or holds a connection back.
+  Its application, back, reads everything still kept, in order. **To keep the old behaviour**, open the group with
+  `on_full: ON_FULL_REFUSE`: it still refuses (`0x97`) and holds its connection back - for a group that must never
+  lose anything (a link over Kafka that leaves what it is behind by in Kafka, say), best alone on its connection. A
+  group kept from before takes the new default at its application's next open that gives no `on_full`.
+
+### Added
+
+- **Consumer groups keep on disk past their memory share** (`ON_FULL_KEEP`): `api.group-disk-mb`
+  (`--group-disk-mb`, `MODBEE_API_GROUP_DISK_MB`) is what they keep there together - a tenth of the space free where
+  sessions are kept, at most 4 GB; `0` keeps nothing on disk, for an SD card or eMMC - each its share, or its own
+  `ConsumeOpen.max_disk_bytes`. Only a group that is behind or has nobody reading writes to the disk; what it keeps
+  there outlives a restart, and at start only its memory share is read back into memory. `GroupInfo` `queued_on_disk`,
+  `disk_bytes`, `disk_limit`, `dropped_oldest`, `on_full`; `Admin.Stats` `groups_on_disk`, `groups_disk_bytes`,
+  `groups_disk_limit`, `groups_dropped_oldest`; `/metrics` `modbee_groups_on_disk`, `modbee_groups_disk_bytes`,
+  `modbee_groups_disk_limit_bytes`, `modbee_groups_dropped_oldest_total`; `Hello` feature `groups.keep`.
+
 ### Fixed
 
+- **A crash no longer loses what was read from Kafka but not yet safe**: a `kafka-to-mqtt` mapping, and a Kafka
+  connection, committed a record's offset as soon as the server's own queue held it - so a server or container that
+  died lost everything in that queue (up to 50,000 messages on a Kafka connection) and in the consumer groups' memory,
+  and Kafka never sent it again. A platform lost 246,000 values this way. Now a record is committed only once every
+  kept consumer group that took it (a named group, with `sessions: store: file`) has it on disk or acknowledged; per
+  partition the commit stops at the lowest record not yet safe, and after a crash the rest is read again from Kafka -
+  a group may see a record twice, never not at all. A record that reaches only live subscribers or a stream of its
+  own is safe once handed over, as before.
+- **A Kafka outage no longer loses what was on its way to Kafka**: a message sent to Kafka by an `mqtt-to-kafka`
+  mapping that Kafka had not taken within 30 s (`message.timeout.ms`) was dropped and counted as failed - every
+  QoS 0 message published in the first seconds of an outage, before the publishers noticed, and QoS 1/2 publishers
+  were told `0x97`. A platform lost 6,150 Sparkplug messages to a two-minute Kafka stop this way. Now a delivery that
+  fails for a reason that passes (Kafka down, a timeout, a partition between leaders) is kept, in order, and sent
+  again once Kafka answers; newer records wait behind it, so each key's records still arrive in publish order, and a
+  QoS 1/2 acknowledgement waits for Kafka. What is kept shares the producer's own allowance
+  (`queue.buffering.max.messages` / `.kbytes`); past it a new message is refused at once and counted. Only what
+  sending again cannot fix - too large, not allowed, no such topic, a refused login or certificate - counts as
+  failed. New: `modbee_kafka_mqtt_to_kafka_retried_total` and `modbee_kafka_mqtt_to_kafka_held`, and `retried` and
+  `holding` in `/health`. Kept records are in memory: a server stopped meanwhile says how many it did not send.
 - **max-connections is the whole server's, exactly**: each shard took its share and a quarter more, for an uneven
   spread, and checked only its own count - two shards held 81,952 connections where 65,536 were asked. One count
   for the server now; the one past it is told 0x89 Server busy, wherever it lands.

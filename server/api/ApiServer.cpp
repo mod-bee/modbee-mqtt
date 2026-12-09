@@ -440,6 +440,13 @@ void groupTo(const AppGroupInfo& info, v1::GroupInfo& group) {
     group.set_refused(info.refused);
     group.set_oldest_ms(info.oldestMs);
     group.set_queued_bytes(info.queuedBytes);
+    group.set_queued_on_disk(info.onDisk);
+    group.set_disk_bytes(info.diskBytes);
+    group.set_disk_limit(info.diskLimit);
+    group.set_dropped_oldest(info.droppedOldest);
+    group.set_on_full(info.onFull == AppOnFull::Refuse ? v1::ON_FULL_REFUSE
+                      : info.onFull == AppOnFull::Drop ? v1::ON_FULL_DROP
+                                                       : v1::ON_FULL_KEEP);
 }
 
 // A Put refused: a kafka connection in a build without Kafka is not the
@@ -1394,6 +1401,10 @@ public:
             reply->set_groups_held_bytes(h.heldBytes);
             reply->set_groups_held_limit(h.heldBytesLimit);
             reply->set_groups_full_by_bytes(h.fullByBytes);
+            reply->set_groups_on_disk(h.onDisk);
+            reply->set_groups_disk_bytes(h.diskBytes);
+            reply->set_groups_disk_limit(h.diskBytesLimit);
+            reply->set_groups_dropped_oldest(h.droppedOldest);
         }
         reply->set_consume_opens_refused(consumeOpensRefused());
         done(grpc::Status::OK);
@@ -1810,7 +1821,12 @@ private:
         options.pick = wire.pick() == v1::PICK_ROUND_ROBIN ? AppPick::RoundRobin : AppPick::Publisher;
         options.events = wire.events();
         options.expirySeconds = wire.expiry_seconds() ? wire.expiry_seconds() : 86400;
-        options.onFull = wire.on_full() == v1::ON_FULL_DROP ? AppOnFull::Drop : AppOnFull::Refuse;
+        // Absent: keep - a group never holds its connection back unless asked to.
+        options.onFull = !wire.has_on_full()                  ? AppOnFull::Keep
+                         : wire.on_full() == v1::ON_FULL_DROP   ? AppOnFull::Drop
+                         : wire.on_full() == v1::ON_FULL_REFUSE ? AppOnFull::Refuse
+                                                                : AppOnFull::Keep;
+        options.maxDiskBytes = wire.max_disk_bytes();
         options.excludeOrigins.assign(wire.exclude_origins().begin(), wire.exclude_origins().end());
         options.excludeFilters.assign(wire.exclude_filters().begin(), wire.exclude_filters().end());
         v1::ConsumeDown* opened = nullptr;
@@ -2231,6 +2247,7 @@ public:
         if (_admin) reply->add_features("stats.dropped-by-cause");        // StatsReply.dropped_*
         if (_admin) reply->add_features("stats.bytes");                   // StatsReply.bytes_in, bytes_out
         if (_messages) reply->add_features("groups.oldest");              // GroupInfo.oldest_ms
+        if (_messages) reply->add_features("groups.keep");                // ON_FULL_KEEP, max_disk_bytes, GroupInfo.queued_on_disk, ...
         if (_connections) reply->add_features("connections.reading-held");   // ConnectionInfo.reading_held, ...
         if (_kafka) reply->add_features("kafka.wait-when-full");          // KafkaKafkaToMqtt.wait_when_full
         reactor->Finish(grpc::Status::OK);

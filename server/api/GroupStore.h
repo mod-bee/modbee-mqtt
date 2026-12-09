@@ -22,6 +22,10 @@
 // message is on disk, goes. WAL mode survives the process being killed;
 // `sync: full` also the power going.
 //
+// PAST A GROUP'S MEMORY SHARE (on_full: keep) its newest messages are kept
+// here alone: put at once (no write-after wait - nothing else holds them),
+// and read back (readMessages) as the group has room in memory again.
+//
 // WHAT IS NOT KEPT: which member held a message. After a restart every message
 // waits for the group again, marked `replay` and `redelivered` - the server
 // cannot know which had been sent.
@@ -67,12 +71,14 @@ struct GroupStoreConfig {
     uint32_t writeAfterMs = 5000;
 };
 
-// A group as it was kept, and its messages, oldest first.
+// A group as it was kept, and its messages, oldest first: read into memory
+// up to its share, the rest left on disk (id, bytes), newer than all of those.
 struct StoredGroup {
     std::string name, connection;
     AppConsumeOptions options;
     int64_t emptySinceMs = 0;    // UTC: when its last member left
     std::vector<std::pair<uint64_t, std::shared_ptr<AppMessage>>> messages;   // by the id it was kept under
+    std::vector<std::pair<uint64_t, uint64_t>> onDisk;                         // id, bytes
 };
 
 struct GroupStoreStatus {
@@ -86,9 +92,11 @@ public:
 
     // Reads what was kept and starts the writer; `nextId` is the first id
     // free for a new message. `committed` is called on the writer's thread
-    // after every commit.
+    // after every commit. Each group's messages are read into memory up to
+    // `memoryBytes` divided among the groups (0: no cap) and `maxMessages`;
+    // past that, StoredGroup::onDisk names them, to be read back later.
     bool open(std::vector<StoredGroup>& groups, uint64_t& nextId, std::function<void()> committed,
-              std::string& error);
+              std::string& error, uint64_t memoryBytes = 0, size_t maxMessages = (size_t)-1);
     // Whatever is still to be written, then the writer stops.
     void close();
 
@@ -98,9 +106,16 @@ public:
                       int64_t emptySinceMs);
     uint64_t dropGroup(const std::string& name, const std::string& connection);
     // The message is shared, not copied: encoded only if it is written.
+    // `now`: kept here alone (past a group's memory share) - written without
+    // the writeAfterMs wait, ahead of younger messages still in theirs.
     uint64_t putMessage(uint64_t id, const std::string& name, const std::string& connection,
-                        const std::shared_ptr<const AppMessage>& message);
+                        const std::shared_ptr<const AppMessage>& message, bool now = false);
     uint64_t dropMessage(uint64_t id);
+    // READ BACK messages put with `now`, by id, from wherever each is: still
+    // waiting for the writer, being written, or in the file. One not found
+    // (dropped, or its write failed) is left out. From one thread at a time.
+    void readMessages(const std::vector<uint64_t>& ids,
+                      std::unordered_map<uint64_t, std::shared_ptr<const AppMessage>>& out);
 
     // Every change up to this number is on disk.
     uint64_t committed() const { return _committed.load(); }
@@ -125,6 +140,7 @@ public:
         std::string message;          // encoded - as it is written
         std::shared_ptr<const AppMessage> pending;    // PutMessage: until then
         size_t bytes = 0;             // PutMessage: its payload, for behind()
+        bool now = false;             // PutMessage: no writeAfterMs wait (putMessage's `now`)
         std::chrono::steady_clock::time_point at;     // made
         uint64_t number = 0;          // queue()'s answer
     };
@@ -144,6 +160,13 @@ private:
     // _queue - so one acknowledged before the writer took it is never
     // written at all.
     std::unordered_map<uint64_t, uint64_t> _pendingPut;
+    size_t _nowWaiting = 0;               // `now` puts in _queue past its due front
+    uint64_t _scanFrom = 0;               // absolute: the queue looked at for them up to here
+    // `now` puts the writer has taken and not yet committed: readMessages
+    // finds them here.
+    std::unordered_map<uint64_t, std::shared_ptr<const AppMessage>> _writing;
+    sqlite3* _reader = nullptr;           // readMessages' own connection
+    std::mutex _readLock;
     std::atomic<size_t> _overdueBytes{0};
     bool _flushing = false;               // flush(): everything, now
     bool _quit = false;
@@ -154,5 +177,6 @@ private:
     uint64_t queue(Change change);
     void write();
     bool apply(const std::vector<Change>& batch);
-    bool load(std::vector<StoredGroup>& groups, uint64_t& nextId, std::string& error);
+    bool load(std::vector<StoredGroup>& groups, uint64_t& nextId, std::string& error, uint64_t memoryBytes,
+              size_t maxMessages);
 };

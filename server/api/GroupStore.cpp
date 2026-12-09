@@ -48,6 +48,15 @@ bool addExcludeFiltersColumn(sqlite3* db) {
     return has || exec(db, "ALTER TABLE groups ADD COLUMN exclude_filters BLOB");
 }
 
+// A file from before a group could have its own disk allowance gains the
+// column; 0, its share.
+bool addMaxDiskColumn(sqlite3* db) {
+    sqlite3_stmt* probe = nullptr;
+    const bool has = sqlite3_prepare_v2(db, "SELECT max_disk FROM groups LIMIT 0", -1, &probe, nullptr) == SQLITE_OK;
+    sqlite3_finalize(probe);
+    return has || exec(db, "ALTER TABLE groups ADD COLUMN max_disk INTEGER");
+}
+
 // --- A message as a blob: length-prefixed fields, in order ---
 
 void put(std::string& out, const std::string& field) {
@@ -245,7 +254,7 @@ std::string GroupStore::path() const {
 }
 
 bool GroupStore::open(std::vector<StoredGroup>& groups, uint64_t& nextId, std::function<void()> committed,
-                      std::string& error) {
+                      std::string& error, uint64_t memoryBytes, size_t maxMessages) {
     server_os::makeDirectory(_config.directory, 0700);
     const std::string file = path();
     if (sqlite3_open_v2(file.c_str(), &_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
@@ -257,28 +266,41 @@ bool GroupStore::open(std::vector<StoredGroup>& groups, uint64_t& nextId, std::f
     sqlite3_busy_timeout(_db, 5000);
     if (!exec(_db, "PRAGMA journal_mode=WAL") ||
         !exec(_db, _config.syncFull ? "PRAGMA synchronous=FULL" : "PRAGMA synchronous=NORMAL") ||
-        !exec(_db, kTables) || !addSubscribeColumn(_db) || !addExcludeFiltersColumn(_db)) {
+        !exec(_db, kTables) || !addSubscribeColumn(_db) || !addExcludeFiltersColumn(_db) || !addMaxDiskColumn(_db)) {
         error = file + ": " + sqlite3_errmsg(_db);
         sqlite3_close(_db);
         _db = nullptr;
         return false;
     }
-    if (!load(groups, nextId, error)) {
+    if (!load(groups, nextId, error, memoryBytes, maxMessages)) {
         sqlite3_close(_db);
         _db = nullptr;
         return false;
     }
+    // Reading back what a group kept here alone, beside the writer (WAL: a
+    // reader never waits for it).
+    if (sqlite3_open_v2(file.c_str(), &_reader, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+        error = file + ": " + (_reader ? sqlite3_errmsg(_reader) : "cannot open");
+        sqlite3_close(_reader);
+        _reader = nullptr;
+        sqlite3_close(_db);
+        _db = nullptr;
+        return false;
+    }
+    sqlite3_busy_timeout(_reader, 5000);
     _onCommit = std::move(committed);
     _quit = false;
     _writer = std::thread([this] { server_os::nameThisThread("mb-groups"); write(); });
     return true;
 }
 
-bool GroupStore::load(std::vector<StoredGroup>& groups, uint64_t& nextId, std::string& error) {
+bool GroupStore::load(std::vector<StoredGroup>& groups, uint64_t& nextId, std::string& error, uint64_t memoryBytes,
+                      size_t maxMessages) {
     std::map<std::pair<std::string, std::string>, size_t> index;
     sqlite3_stmt* statement = nullptr;
     if (sqlite3_prepare_v2(_db, "SELECT connection, name, filters, events, pick, expiry, on_full, exclude, "
-                                "empty_since, subscribe, exclude_filters FROM groups", -1, &statement, nullptr) != SQLITE_OK) {
+                                "empty_since, subscribe, exclude_filters, max_disk FROM groups", -1, &statement,
+                           nullptr) != SQLITE_OK) {
         error = path() + ": " + sqlite3_errmsg(_db);
         return false;
     }
@@ -298,6 +320,7 @@ bool GroupStore::load(std::vector<StoredGroup>& groups, uint64_t& nextId, std::s
         const std::string subscribe = column(statement, 9);
         group.options.subscribeOptions.assign(subscribe.begin(), subscribe.end());
         group.options.excludeFilters = split(sqlite3_column_blob(statement, 10), sqlite3_column_bytes(statement, 10));
+        group.options.maxDiskBytes = (uint64_t)sqlite3_column_int64(statement, 11);
         index[std::make_pair(group.connection, group.name)] = groups.size();
         groups.push_back(std::move(group));
     }
@@ -309,14 +332,30 @@ bool GroupStore::load(std::vector<StoredGroup>& groups, uint64_t& nextId, std::s
         error = path() + ": " + sqlite3_errmsg(_db);
         return false;
     }
+    // INTO MEMORY UP TO EACH GROUP'S SHARE, in order; the rest stays here,
+    // named, read back as its group has room - a group that kept gigabytes
+    // on disk does not come back as gigabytes of memory.
+    const uint64_t share = memoryBytes ? memoryBytes / std::max<size_t>(1, groups.size()) : 0;
+    std::vector<uint64_t> held(groups.size(), 0);
     while (sqlite3_step(statement) == SQLITE_ROW) {
         const uint64_t id = (uint64_t)sqlite3_column_int64(statement, 0);
         nextId = std::max(nextId, id + 1);
         auto found = index.find(std::make_pair(column(statement, 1), column(statement, 2)));
         if (found == index.end()) continue;   // its group went; the row goes at the next drop
+        StoredGroup& group = groups[found->second];
+        const int size = sqlite3_column_bytes(statement, 3);
+        // About what it costs held (AppHub's costOf): the message, its
+        // entry and their blocks, beside its bytes.
+        const uint64_t cost = (uint64_t)size + sizeof(AppMessage) + 256;
+        if (!group.onDisk.empty() || group.messages.size() >= maxMessages ||
+            (share != 0 && held[found->second] + cost > share)) {
+            group.onDisk.emplace_back(id, (uint64_t)size + group.name.size() + group.connection.size());
+            continue;
+        }
         std::shared_ptr<AppMessage> message(new AppMessage());
-        if (!decodeMessage(sqlite3_column_blob(statement, 3), sqlite3_column_bytes(statement, 3), *message)) continue;
-        groups[found->second].messages.emplace_back(id, std::move(message));
+        if (!decodeMessage(sqlite3_column_blob(statement, 3), size, *message)) continue;
+        held[found->second] += cost;
+        group.messages.emplace_back(id, std::move(message));
     }
     sqlite3_finalize(statement);
     // Rows of groups that are no longer kept.
@@ -332,6 +371,13 @@ void GroupStore::close() {
     }
     _wake.notify_all();
     if (_writer.joinable()) _writer.join();
+    {
+        std::lock_guard<std::mutex> guard(_readLock);
+        if (_reader) {
+            sqlite3_close(_reader);
+            _reader = nullptr;
+        }
+    }
     if (_db) {
         sqlite3_close(_db);
         _db = nullptr;
@@ -349,6 +395,7 @@ uint64_t GroupStore::queue(Change change) {
                 // stays in the queue as Nothing, so the writer still says
                 // committed past it.
                 Change& gone = _queue[(size_t)(put->second - _queueBase)];
+                if (gone.now && _nowWaiting > 0) _nowWaiting--;
                 gone.kind = Change::Nothing;
                 gone.pending.reset();
                 std::string().swap(gone.message);
@@ -359,6 +406,7 @@ uint64_t GroupStore::queue(Change change) {
         change.at = std::chrono::steady_clock::now();
         change.number = number = ++_queued;
         if (change.kind == Change::PutMessage) _pendingPut[change.id] = _queueBase + _queue.size();
+        if (change.kind == Change::PutMessage && change.now) _nowWaiting++;
         _queue.push_back(std::move(change));
     }
     _wake.notify_one();
@@ -385,10 +433,11 @@ uint64_t GroupStore::dropGroup(const std::string& name, const std::string& conne
 }
 
 uint64_t GroupStore::putMessage(uint64_t id, const std::string& name, const std::string& connection,
-                                const std::shared_ptr<const AppMessage>& message) {
+                                const std::shared_ptr<const AppMessage>& message, bool now) {
     Change change;
     change.kind = Change::PutMessage;
     change.id = id;
+    change.now = now;
     change.name = name;
     change.connection = connection;
     change.pending = message;
@@ -429,27 +478,59 @@ void GroupStore::write() {
         size_t overdue = 0;
         while (due < _queue.size()) {
             const Change& c = _queue[due];
-            if (!all && c.kind == Change::PutMessage && now - c.at < after) break;
+            if (!all && c.kind == Change::PutMessage && !c.now && now - c.at < after) break;
             if (c.kind == Change::PutMessage) overdue += c.bytes;
             due++;
         }
+        // KEPT HERE ALONE (`now`) behind a younger message still in its wait:
+        // taken out of turn - nothing else holds it, so it is not left in
+        // memory for writeAfterMs. Not past a group dropped: a group made
+        // again under its name could have its rows deleted by it.
+        // Each change is looked at once: the scan goes on from where the
+        // last one stopped (_scanFrom), never over the whole queue again.
+        std::vector<Change> early;
+        if (_nowWaiting > 0 && due < _queue.size()) {
+            size_t at = std::max<size_t>(due, _scanFrom > _queueBase ? (size_t)(_scanFrom - _queueBase) : 0);
+            for (; at < _queue.size(); at++) {
+                Change& c = _queue[at];
+                if (c.kind == Change::DropGroup) break;
+                if (c.kind != Change::PutMessage || !c.now) continue;
+                _pendingPut.erase(c.id);
+                _nowWaiting--;
+                overdue += c.bytes;
+                early.push_back(std::move(c));
+                c.kind = Change::Nothing;      // its place kept, so the positions hold
+                c.pending.reset();
+                std::string().swap(c.message);
+            }
+            _scanFrom = _queueBase + at;
+        }
         _overdueBytes.store(overdue, std::memory_order_relaxed);
-        if (due == 0) {
+        if (due == 0 && early.empty()) {
             // The front is a message still inside its wait: wake when it is
             // due, or at a new change, a flush or the end.
             _wake.wait_until(guard, _queue.front().at + after);
             continue;
         }
         std::vector<Change> batch;
-        batch.reserve(due);
+        batch.reserve(due + early.size());
         for (size_t n = 0; n < due; n++) {
             Change& c = _queue.front();
-            if (c.kind == Change::PutMessage) _pendingPut.erase(c.id);
+            if (c.kind == Change::PutMessage) {
+                _pendingPut.erase(c.id);
+                if (c.now && _nowWaiting > 0) _nowWaiting--;
+            }
             batch.push_back(std::move(c));
             _queue.pop_front();
             _queueBase++;
         }
-        const uint64_t last = batch.back().number;
+        // Every change up to the front taken is on disk after this commit;
+        // one taken out of turn says nothing of those before it.
+        const uint64_t last = due ? batch.back().number : 0;
+        for (Change& c : early) batch.push_back(std::move(c));
+        for (const Change& c : batch) {
+            if (c.kind == Change::PutMessage && c.now && c.pending) _writing[c.id] = c.pending;
+        }
         guard.unlock();
         for (Change& c : batch) {
             if (c.kind == Change::PutMessage && c.message.empty() && c.pending) c.message = encodeMessage(*c.pending);
@@ -461,9 +542,10 @@ void GroupStore::write() {
         _overdueBytes.store(0, std::memory_order_relaxed);
         // Whether or not it reached the disk: a writer that cannot write
         // must not hold every publisher's PUBACK for ever.
-        _committed.store(last);
+        if (last != 0) _committed.store(last);
         if (_onCommit) _onCommit();
         guard.lock();
+        _writing.clear();
         _done.notify_all();
     }
 }
@@ -478,7 +560,7 @@ bool GroupStore::apply(const std::vector<Change>& batch) {
     bool ok =
         sqlite3_prepare_v2(_db,
                            "INSERT OR REPLACE INTO groups(connection, name, filters, events, pick, expiry, on_full, "
-                           "exclude, empty_since, subscribe, exclude_filters) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                           "exclude, empty_since, subscribe, exclude_filters, max_disk) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                            -1, &putGroup, nullptr) == SQLITE_OK &&
         sqlite3_prepare_v2(_db, "DELETE FROM groups WHERE connection=? AND name=?", -1, &dropGroup, nullptr) ==
             SQLITE_OK &&
@@ -504,6 +586,7 @@ bool GroupStore::apply(const std::vector<Change>& batch) {
             sqlite3_bind_int64(s, 9, c.emptySinceMs);
             bindBlob(s, 10, std::string(c.options.subscribeOptions.begin(), c.options.subscribeOptions.end()));
             bindBlob(s, 11, joined(c.options.excludeFilters));
+            sqlite3_bind_int64(s, 12, (sqlite3_int64)c.options.maxDiskBytes);
             break;
         case Change::DropGroup:
             bindBlob(dropGroupMessages, 1, c.connection);
@@ -541,6 +624,56 @@ bool GroupStore::apply(const std::vector<Change>& batch) {
         return false;
     }
     return exec(_db, "COMMIT");
+}
+
+void GroupStore::readMessages(const std::vector<uint64_t>& ids,
+                              std::unordered_map<uint64_t, std::shared_ptr<const AppMessage>>& out) {
+    // Waiting for the writer, or being written: from memory. Neither, under
+    // the lock: its commit is done, and the file has it.
+    std::vector<uint64_t> fromFile;
+    {
+        std::lock_guard<std::mutex> guard(_lock);
+        for (uint64_t id : ids) {
+            auto put = _pendingPut.find(id);
+            if (put != _pendingPut.end()) {
+                const Change& c = _queue[(size_t)(put->second - _queueBase)];
+                if (c.pending) {
+                    out[id] = c.pending;
+                    continue;
+                }
+                std::shared_ptr<AppMessage> m(new AppMessage());
+                if (decodeMessage(c.message.data(), (int)c.message.size(), *m)) out[id] = std::move(m);
+                continue;
+            }
+            auto writing = _writing.find(id);
+            if (writing != _writing.end()) {
+                out[id] = writing->second;
+                continue;
+            }
+            fromFile.push_back(id);
+        }
+    }
+    if (fromFile.empty()) return;
+    std::lock_guard<std::mutex> guard(_readLock);
+    if (_reader == nullptr) return;
+    sqlite3_stmt* statement = nullptr;
+    if (sqlite3_prepare_v2(_reader, "SELECT message FROM messages WHERE id=?", -1, &statement, nullptr) != SQLITE_OK) {
+        return;
+    }
+    // One read transaction for them all.
+    exec(_reader, "BEGIN");
+    for (uint64_t id : fromFile) {
+        sqlite3_bind_int64(statement, 1, (sqlite3_int64)id);
+        if (sqlite3_step(statement) == SQLITE_ROW) {
+            std::shared_ptr<AppMessage> m(new AppMessage());
+            if (decodeMessage(sqlite3_column_blob(statement, 0), sqlite3_column_bytes(statement, 0), *m)) {
+                out[id] = std::move(m);
+            }
+        }
+        sqlite3_reset(statement);
+    }
+    exec(_reader, "COMMIT");
+    sqlite3_finalize(statement);
 }
 
 GroupStoreStatus GroupStore::status() const {

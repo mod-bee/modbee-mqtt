@@ -240,7 +240,9 @@ message ConsumeOpen {
   Pick pick = 5;
   bool events = 6;                 // also the client events of the clients whose messages it gets
   uint32 expiry_seconds = 7;       // a named group with no member is kept this long (default 86400)
-  OnFull on_full = 8;
+  // What the group does once it holds all it may (absent: ON_FULL_KEEP). Optional, so an explicit ON_FULL_REFUSE is
+  // told from none given; a group opened again with another value changes it.
+  optional OnFull on_full = 8;
   repeated string exclude_origins = 9; // skip messages published through this API with these origins
   // On a managed connection: how it subscribes to each filter on the remote broker. A filter here is one of the
   // group's filters whether `filters` names it or not; one only in `filters` is QoS 1 with no options. On the
@@ -262,6 +264,11 @@ message ConsumeOpen {
   uint64 max_in_flight_bytes = 13;
   string budget = 14;
   uint64 budget_bytes = 15;
+  // ON_FULL_KEEP, a named group on a server that keeps groups on disk (sessions: store: file): what it may keep on
+  // disk once its share of memory is full, in bytes. 0: its share of api.group-disk-mb (the total divided among the
+  // kept groups). Never past the total, which every group's disk counts against; api.group-disk-mb 0 keeps nothing on
+  // disk whatever this says.
+  uint64 max_disk_bytes = 16;
 }
 
 message Subscription {
@@ -285,9 +292,20 @@ enum Pick {
   PICK_ROUND_ROBIN = 1;
 }
 
+// What a group does with a message once it holds all it may - its share of memory (api.group-memory-mb divided among
+// the groups, and api.max-queued messages).
 enum OnFull {
-  ON_FULL_REFUSE = 0;              // the publisher is refused (QoS 1/2: 0x97) and keeps the message (the default)
-  ON_FULL_DROP = 1;                // dropped and counted
+  // The publisher is refused (QoS 1/2: 0x97) and keeps the message. On a managed connection the connection stops
+  // reading while the group is full - every other group on that connection waits with it - so a group that must never
+  // lose anything is best alone on its connection. Only when asked for: no longer the default.
+  ON_FULL_REFUSE = 0;
+  ON_FULL_DROP = 1;                // the new message is dropped and counted
+  // THE DEFAULT (on_full absent). Never holds a publisher or a connection back: past its memory share a named group
+  // keeps its newest messages on disk (api.group-disk-mb, max_disk_bytes; on a server that keeps groups on disk), and
+  // past that too it drops its OLDEST, counted (GroupInfo.dropped_oldest) - that group alone. A stream of its own, or
+  // a group on a server with no disk for it, drops its oldest once its memory share is full. Its application, back,
+  // reads everything still kept, in order.
+  ON_FULL_KEEP = 2;
 }
 
 message Ack {
@@ -446,6 +464,14 @@ message GroupInfo {
   // 1970 UTC); 0 when it holds none. How far behind its application is, in time.
   int64 oldest_ms = 9;
   uint64 queued_bytes = 10;        // what it holds, in memory (every group together: Admin.Stats groups_held_bytes)
+  // ON_FULL_KEEP: of `queued`, the messages kept on disk (past its memory share) and their bytes; what it may keep
+  // there (0: nothing - no disk for groups, or not a named group); and its oldest messages dropped because memory and
+  // disk were both full.
+  uint64 queued_on_disk = 11;
+  uint64 disk_bytes = 12;
+  uint64 disk_limit = 13;
+  uint64 dropped_oldest = 14;
+  OnFull on_full = 15;
 }
 message RefusedSubscription {
   string filter = 1;
@@ -1693,4 +1719,11 @@ message StatsReply {
   uint64 groups_held_limit = 40;
   uint64 groups_full_by_bytes = 41;
   uint64 consume_opens_refused = 42;
+  // Consumer groups past their memory share (ON_FULL_KEEP), every one together: the messages and bytes they keep on
+  // disk now, the cap on those bytes (api.group-disk-mb; 0: no disk for groups), and the oldest messages they dropped
+  // because memory and disk were both full.
+  uint64 groups_on_disk = 43;
+  uint64 groups_disk_bytes = 44;
+  uint64 groups_disk_limit = 45;
+  uint64 groups_dropped_oldest = 46;
 }

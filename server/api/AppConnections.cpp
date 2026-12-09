@@ -1133,6 +1133,31 @@ struct AppConnections::Connection {
         m->qos = message.qos;
         m->retain = message.retain;
         if (message.properties) m->properties.copyForForwarding(*message.properties);
+        // A Kafka link's record carries its ticket across this hop (the
+        // link's pipe parked it, ShardTicket): taken back here and stripped,
+        // so the groups that keep it hold it, and nobody sees the number.
+        ShardTicket* ticket = nullptr;
+        if (self.spec.kafka) {
+            auto& user = m->properties.user;
+            for (auto at = user.begin(); at != user.end();) {
+                if (std::string(at->key.c_str()) != kShardTicketProperty) {
+                    ++at;
+                    continue;
+                }
+                const uint64_t number = std::strtoull(at->value.c_str(), nullptr, 10);
+                if (ShardTicket* parked = number != 0 ? shardTicketTake(number) : nullptr) {
+                    if (ticket != nullptr) ticket->release();
+                    ticket = parked;
+                }
+                at = user.erase(at);
+            }
+        }
+        // Let go once its groups have held it - or at once, none did.
+        struct LetGo {
+            ShardTicket* ticket;
+            ~LetGo() { if (ticket) ticket->release(); }
+        } letGo{ticket};
+        ShardTicketScope handing(ticket);
         m->brokerTimeMs = utcNowMs();
         m->connection = self.spec.id;
         const bool command = self.edge && (m->topic.find("/NCMD/") != std::string::npos ||

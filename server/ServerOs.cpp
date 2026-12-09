@@ -25,6 +25,7 @@
     #include <unistd.h>
     #include <pthread.h>
     #include <sys/resource.h>
+    #include <sys/statvfs.h>
     #include <climits>
     #if defined(__linux__)
         #include <sched.h>
@@ -154,6 +155,32 @@ bool isDirectory(const std::string& path) {
 #else
     struct stat info;
     return ::stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
+#endif
+}
+
+unsigned long long freeDiskBytes(const std::string& path) {
+    // The folder may not exist yet (made at start): the nearest one above it.
+    std::string at = path.empty() ? std::string(".") : path;
+    while (!isDirectory(at)) {
+        const size_t slash = at.find_last_of("/\\");
+        if (slash == std::string::npos) {
+            at = ".";
+            break;
+        }
+        if (slash == 0) {
+            at = "/";
+            break;
+        }
+        at.erase(slash);
+    }
+#if defined(_WIN32)
+    ULARGE_INTEGER available;
+    if (!GetDiskFreeSpaceExA(at.c_str(), &available, nullptr, nullptr)) return 0;
+    return (unsigned long long)available.QuadPart;
+#else
+    struct statvfs info;
+    if (::statvfs(at.c_str(), &info) != 0) return 0;
+    return (unsigned long long)info.f_bavail * (unsigned long long)info.f_frsize;
 #endif
 }
 

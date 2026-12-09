@@ -22,8 +22,11 @@
 //                                 gets until one comes (`replay`)
 //   NOTHING STAYS WITH ONE THAT   what a member had not acknowledged when its
 //   WENT                          stream ended goes to the others (`redelivered`)
-//   THE GROUP MUST TAKE IT        a group at its queue limit refuses: a QoS 1/2
-//                                 publisher is told 0x97 and keeps the message
+//   ONE GROUP NEVER STALLS        past its memory share a group keeps its newest
+//   ANOTHER                       messages on disk, and past its disk allowance
+//                                 drops its oldest (on_full: keep, the default);
+//                                 only a group that asked to refuse when full
+//                                 refuses (0x97) or holds its connection back
 //   KEPT (sessions: store: file)  a named group and what it holds are on disk
 //                                 (GroupStore) before a QoS 1/2 publisher's
 //                                 PUBACK, and back after a restart
@@ -103,7 +106,11 @@ struct AppMessage {
 };
 
 enum class AppPick : uint8_t { Publisher, RoundRobin };
-enum class AppOnFull : uint8_t { Refuse, Drop };
+// What a group does once it holds all it may (app.proto OnFull; the numbers
+// are the wire's and groups.db's). Keep, the default: its newest on disk past
+// its memory share, its oldest dropped past its disk allowance - it never
+// holds a publisher or a connection back.
+enum class AppOnFull : uint8_t { Refuse = 0, Drop = 1, Keep = 2 };
 
 struct AppConsumeOptions {
     std::string group;                           // "": a stream of its own, nothing outlives it
@@ -125,7 +132,10 @@ struct AppConsumeOptions {
     AppPick pick = AppPick::Publisher;
     bool events = false;
     uint32_t expirySeconds = 86400;
-    AppOnFull onFull = AppOnFull::Refuse;
+    AppOnFull onFull = AppOnFull::Keep;
+    // Keep, a kept group: what it may hold on disk past its memory share, in
+    // bytes; 0: its share of AppHubConfig::maxDiskBytes. Never past that total.
+    uint64_t maxDiskBytes = 0;
     std::vector<std::string> excludeOrigins;
     // Topics it does not take though a filter matches: "spBv1.0/#" in a "#"
     // group leaves Sparkplug to the group that wants it.
@@ -185,6 +195,11 @@ struct AppGroupInfo {
     // member, assigned to one, or sent and not acknowledged (ms since 1970
     // UTC); 0 when it holds none. How far behind its application is, in time.
     int64_t oldestMs = 0;
+    // Of `queued`, kept on disk past its memory share (on_full: keep), and
+    // their bytes; what it may keep there; its oldest dropped because memory
+    // and disk were both full.
+    uint64_t onDisk = 0, diskBytes = 0, diskLimit = 0, droppedOldest = 0;
+    AppOnFull onFull = AppOnFull::Keep;
 };
 
 struct AppHubConfig {
@@ -193,6 +208,11 @@ struct AppHubConfig {
     // it costs in memory, not its payload alone): past it a group is full, as
     // at maxQueued. 0: no cap.
     uint64_t maxHeldBytes = 0;
+    // WHAT THE KEPT GROUPS (on_full: keep) MAY HOLD ON DISK together, past
+    // their memory share, in bytes: each its share (this divided among the
+    // kept groups) or its own maxDiskBytes. 0: none - a group past its memory
+    // share drops its oldest. Only with a directory.
+    uint64_t maxDiskBytes = 0;
     bool eventsEnabled = false;                  // events: enabled - $modbee/events/... exist (at start)
     std::string directory;                       // set: named groups are kept in <directory>/groups.db
     bool syncFull = false;                       // and every commit reaches the disk first
@@ -212,6 +232,10 @@ struct AppHubStatus {
     // Every group together, in memory, against AppHubConfig::maxHeldBytes; and
     // messages refused or dropped because that was full.
     uint64_t heldBytes = 0, heldBytesLimit = 0, fullByBytes = 0;
+    // On disk past their memory share (on_full: keep): messages and bytes now,
+    // the cap (AppHubConfig::maxDiskBytes); and the oldest dropped because a
+    // group's memory and disk were both full.
+    uint64_t onDisk = 0, diskBytes = 0, diskBytesLimit = 0, droppedOldest = 0;
 };
 
 class AppConnections;
@@ -261,11 +285,13 @@ public:
     // The groups that took it (0: none on the connection wants it).
     size_t connectionMessage(const std::string& connection, const std::shared_ptr<const AppMessage>& message);
     // Whether every group on `connection` that refuses when full (on_full:
-    // refuse, the default) has room for `more` messages. While one has not,
+    // refuse, asked for) has room for `more` messages. While one has not,
     // the connection reads nothing more (MqttClient::holdReceive): what it is
     // behind by waits where it is kept - the other broker's queue for its
     // session, or Kafka for a Kafka link - rather than being taken and dropped
-    // here. A group that drops when full never holds a connection back.
+    // here. MQTT has one brake a connection, so every group on it waits too.
+    // A group that keeps (the default) or drops when full never holds a
+    // connection back: it deals with its own overflow.
     bool roomFor(const std::string& connection, size_t more) const;
 
     std::vector<AppGroupInfo> groups() const;
@@ -327,12 +353,38 @@ private:
     static AppPublishResult resultOf(const Followed& followed, bool timedOut);
     void expireFollowed();
 
+    // Tickets of messages a kept group holds in memory only, by the store
+    // change that writes them (keepTicket, releaseWritten).
+    std::mutex _ticketLock;
+    std::deque<std::pair<uint64_t, ShardTicket*>> _untilWritten;   // under _ticketLock
+    void keepTicket(uint64_t change);
+    void releaseWritten();
+
     std::atomic<uint64_t> _taken{0}, _delivered{0}, _acknowledged{0}, _redelivered{0}, _refused{0};
-    std::atomic<uint64_t> _dropped{0}, _published{0}, _fullByBytes{0};
+    std::atomic<uint64_t> _dropped{0}, _published{0}, _fullByBytes{0}, _droppedOldest{0};
     uint64_t _heldBytes = 0;                     // every group's queuedBytes, under _lock
+    uint64_t _diskBytes = 0, _onDisk = 0;        // every group's spill, under _lock
+    size_t _keptGroups = 0;                      // groups that may spill (durable, with the store), under _lock
+    uint64_t _nextSerial = 1;                    // Group::serial, under _lock
     void release(Group& group, const Entry& entry);
     uint64_t shareOfHeld() const;                // a group's share of maxHeldBytes, under _lock
     void releaseAll(Group& group);               // a group going, with what it holds
+
+    // --- Past its memory share (on_full: keep) ---
+    bool canSpill(const Group& group) const;     // durable, the store, disk allowed
+    uint64_t diskLimitOf(const Group& group) const;
+    bool memoryFull(const Group& group, uint64_t cost) const;
+    bool keep(Group& group, const std::shared_ptr<const AppMessage>& message, uint64_t cost, uint64_t* change);
+    bool dropOldestInMemory(Group& group);       // the oldest not yet sent; false: none
+    void dropOldestOnDisk(Group& group);
+    void promote(Group& group);                  // the disk's oldest counted in memory, to be read back
+    void droppedOldest(Group& group, uint64_t n);
+    void refill(std::unique_lock<std::mutex>& guard);   // the timer: what was promoted, read back
+    bool _refillWanted = false;                  // under _lock
+    // Into memory, as every group holds a message it has room for.
+    void hold(Group& group, const std::shared_ptr<const AppMessage>& message, uint64_t cost, uint64_t* change);
+    std::chrono::steady_clock::time_point _droppedSaidAt;
+    uint64_t _droppedUnsaid = 0;
 
     // `change`: the GroupStore change that keeps it, 0 when not kept.
     bool take(Group& group, const std::shared_ptr<const AppMessage>& message, uint64_t* change = nullptr);

@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <set>
 #include <thread>
@@ -91,10 +92,70 @@ const mq_time_t kCloseGiveUpMs = 15000;
 // mqtt-to-kafka: every record failing this long, while the cluster answers the
 // pipe's own questions, makes the shard's producer anew.
 const int64_t kProducerFailingMs = 60000;
+// Held records sent again per pass, so a long outage's backlog cannot starve
+// the shard's own connections. The rest go next pass, straight after.
+const size_t kSendHeldBudget = 4096;
+// Kept records are sent again once Kafka answers - and, should nothing say it
+// does (statistics turned off, say), tried this often anyway: they come back
+// if it still does not.
+const mq_time_t kHeldProbeMs = 30000;
 // Records dropped for their age are said at most this often, per mapping.
 const mq_time_t kStaleNoteMs = 10000;
 // The health event ($modbee/events/health), at least this often.
 const mq_time_t kHealthEveryMs = 10000;
+
+// A delivery that failed for a reason that passes - Kafka down or slow, a
+// partition between leaders, a timeout waiting for any of it - and that
+// sending again fixes. Everything else (too large, not allowed, no such
+// topic, a fatal producer error) sending again cannot fix: that one fails.
+// librdkafka retries the broker's retriable errors itself until
+// message.timeout.ms; what reaches a delivery report is mostly the timeout.
+bool retriable(rd_kafka_resp_err_t error) {
+    switch (error) {
+    case RD_KAFKA_RESP_ERR__MSG_TIMED_OUT:
+    case RD_KAFKA_RESP_ERR__TIMED_OUT:
+    case RD_KAFKA_RESP_ERR__TIMED_OUT_QUEUE:
+    case RD_KAFKA_RESP_ERR__TRANSPORT:
+    case RD_KAFKA_RESP_ERR__ALL_BROKERS_DOWN:
+    case RD_KAFKA_RESP_ERR__QUEUE_FULL:
+    case RD_KAFKA_RESP_ERR__RETRY:
+    case RD_KAFKA_RESP_ERR__NODE_UPDATE:
+    case RD_KAFKA_RESP_ERR__WAIT_COORD:
+    case RD_KAFKA_RESP_ERR__PURGE_QUEUE:
+    case RD_KAFKA_RESP_ERR__PURGE_INFLIGHT:
+    case RD_KAFKA_RESP_ERR_INVALID_MSG:          // corrupt on the way (CRC): Kafka's own retriable
+    case RD_KAFKA_RESP_ERR_LEADER_NOT_AVAILABLE:
+    case RD_KAFKA_RESP_ERR_NOT_LEADER_FOR_PARTITION:
+    case RD_KAFKA_RESP_ERR_REQUEST_TIMED_OUT:
+    case RD_KAFKA_RESP_ERR_BROKER_NOT_AVAILABLE:
+    case RD_KAFKA_RESP_ERR_REPLICA_NOT_AVAILABLE:
+    case RD_KAFKA_RESP_ERR_NETWORK_EXCEPTION:
+    case RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS:
+    case RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE:
+    case RD_KAFKA_RESP_ERR_NOT_COORDINATOR:
+    case RD_KAFKA_RESP_ERR_NOT_ENOUGH_REPLICAS:
+    case RD_KAFKA_RESP_ERR_NOT_ENOUGH_REPLICAS_AFTER_APPEND:
+    case RD_KAFKA_RESP_ERR_NOT_CONTROLLER:
+    case RD_KAFKA_RESP_ERR_KAFKA_STORAGE_ERROR:
+    case RD_KAFKA_RESP_ERR_FENCED_LEADER_EPOCH:
+    case RD_KAFKA_RESP_ERR_UNKNOWN_LEADER_EPOCH:
+    case RD_KAFKA_RESP_ERR_OFFSET_NOT_AVAILABLE:
+    case RD_KAFKA_RESP_ERR_THROTTLING_QUOTA_EXCEEDED:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// A producer setting as librdkafka holds it, a number; `otherwise` if not.
+long long producerSetting(rd_kafka_t* producer, const char* name, long long otherwise) {
+    char value[64];
+    size_t size = sizeof value;
+    if (rd_kafka_conf_get(rd_kafka_conf(producer), name, value, &size) != RD_KAFKA_CONF_OK) return otherwise;
+    char* end = nullptr;
+    const long long n = std::strtoll(value, &end, 10);
+    return end != value && n > 0 ? n : otherwise;
+}
 
 int64_t unixMillis() {
     return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -239,12 +300,11 @@ rd_kafka_conf_t* producerConf(const KafkaClusterConfig& cluster, bool allAcks, c
         // The Java client's partitioner, so a key lands on the same partition
         // whether modbee or a Java producer wrote it.
         kafkaSet(conf, "partitioner", "murmur2_random", error) &&
-        // How long a record may wait for Kafka before it is given up on - and
-        // with it, how long a publisher's PUBACK can be held. librdkafka's
-        // default is five minutes, far beyond the point where a device has
-        // given up waiting (this library's client: 60 s). Thirty seconds rides
-        // out a broker restart and still answers inside the client's
-        // patience. The file can change it.
+        // How long one attempt waits for Kafka. A record that times out while
+        // Kafka is down is not given up on: it comes back here and is kept
+        // (Shard::Hold) and sent again - so this is how soon the pipe sees an
+        // outage, and how soon a refused login or certificate fails a record.
+        // librdkafka's default is five minutes. The file can change it.
         kafkaSet(conf, "message.timeout.ms", "30000", error) &&
         // What may wait for Kafka, in memory. librdkafka's default is a
         // gigabyte, per producer - so a Kafka that stalled while devices
@@ -354,6 +414,12 @@ struct KafkaPipe::Watch {
         std::lock_guard<std::mutex> hold(lock);
         auto at = clusters.find(id);
         return at == clusters.end() ? Cluster() : at->second;
+    }
+    // Not known to be unreachable: never asked yet counts as there.
+    bool reachable(const std::string& id) {
+        std::lock_guard<std::mutex> hold(lock);
+        auto at = clusters.find(id);
+        return at == clusters.end() || !at->second.known || at->second.reachable;
     }
 
     void start() {
@@ -504,6 +570,55 @@ struct KafkaPipe::Watch {
 
 // --- One shard's clients -----------------------------------------------------
 
+// --- kafka-to-mqtt: an offset committed once its record is safe -------------
+//
+// AT LEAST ONCE, ACROSS A CRASH. A record's offset may be committed only once
+// nothing that took the record could still lose it with the process. A kept
+// consumer group holds the record's ticket (ShardTicket) until the record is
+// on disk or acknowledged; a live subscriber or a stream of its own takes it
+// with no such promise and holds nothing. Per partition the consumer keeps
+// the records it has handed over, in offset order, and stores the lowest one
+// not yet safe - from the first record on, so a consumer group with nothing
+// committed yet does not start again from the end. A crash reads again, from
+// Kafka, everything not yet safe: a duplicate for whoever had it already.
+//
+// BOUNDED by what holds the tickets: a kept group lets go once the record is
+// written (write-after, 5 s) or acknowledged, and a Kafka link's own broker
+// holds no more than its queue.
+struct KafkaRecordSink {
+    std::mutex lock;
+    struct Finished {
+        uint32_t track;
+        uint64_t serial;
+    };
+    std::vector<Finished> finished;   // under lock
+    WakeSignal* wake = nullptr;       // under lock; null once its consumer has gone
+};
+
+class KafkaRecordTicket : public ShardTicket {
+public:
+    KafkaRecordTicket(const std::shared_ptr<KafkaRecordSink>& owner, uint32_t track, uint64_t serial)
+        : sink(owner), _track(track), _serial(serial) {}
+    uint32_t track() const { return _track; }
+    uint64_t serial() const { return _serial; }
+    const std::shared_ptr<KafkaRecordSink> sink;
+    std::atomic<bool> forgotten{false};       // nobody to tell any more
+    const void* tag() const override { return sink.get(); }
+
+protected:
+    void done() override {
+        if (forgotten.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> guard(sink->lock);
+        if (sink->wake == nullptr) return;
+        sink->finished.push_back(KafkaRecordSink::Finished{_track, _serial});
+        sink->wake->signal();
+    }
+
+private:
+    uint32_t _track;
+    uint64_t _serial;
+};
+
 struct KafkaPipe::Shard {
     KafkaPipe* pipe = nullptr;
     uint32_t index = 0;
@@ -517,6 +632,50 @@ struct KafkaPipe::Shard {
     bool inService = false;
     std::atomic<uint64_t> held{0};         // acknowledgements waiting on Kafka
 
+    // THE HOLD, one per cluster: records Kafka could not take for a reason
+    // that passes (retriable()), kept in order and produced again once the
+    // cluster can be reached - at-least-once, as the record was accepted for
+    // Kafka. While it holds any, a new record for the cluster joins it behind
+    // them rather than overtaking them. A held PUBACK/PUBREC stays held.
+    //
+    // ORDER. A record comes back (onDelivery) older than every record in the
+    // hold - everything in the producer went in before what the hold keeps -
+    // so it goes in front of them, behind the ones that came back before it
+    // (`returned`): librdkafka reports a partition's records in order. Records
+    // are sent again only once the producers have none of the cluster's left
+    // (`queued` 0), so nothing older can come back behind them; a failure
+    // while sending stops it until they have none again.
+    //
+    // BOUND: the producer's own queue.buffering.max.messages and .kbytes,
+    // shared - the hold and the producer's queue together never keep more
+    // than the producer alone would. A record coming back only moves; a new
+    // one with no room fails at once (counted, and a QoS 1/2 publisher told
+    // 0x97), as a full producer queue always has.
+    struct Held {
+        std::shared_ptr<ToKafka> owner;    // the mapping it counts against; sent again by its route
+        std::string topic;                 // its Kafka topic
+        std::string payload, key;
+        bool keyed = false;
+        rd_kafka_headers_t* headers = nullptr;   // ours until produced
+        int64_t timestamp = 0;             // its record time (Unix ms), kept through every try
+        uint64_t deferral = 0;             // a held PUBACK/PUBREC; 0 none
+        bool sent = false;                 // handed to a producer before (counted in send)
+        size_t bytes() const { return payload.size() + (keyed ? key.size() : 0); }
+    };
+    struct Hold {
+        std::deque<Held> records;
+        size_t bytes = 0;                  // payload and key, of records
+        size_t queued = 0, queuedBytes = 0;   // the cluster's records in the producers now
+        size_t returned = 0;               // at the front: came back since the last went out
+        bool sending = false;
+        mq_time_t triedAt = 0;             // sending last began, or a record last came back
+        size_t maxRecords = 100000, maxBytes = (size_t)65536 * 1024;   // the producer's, made
+        bool room(size_t more) const {
+            return records.size() + queued < maxRecords && bytes + queuedBytes + more <= maxBytes;
+        }
+    };
+    std::map<std::string, Hold> holds;     // by cluster id; never erased (a Topic points at one)
+
     // One Kafka topic on one producer. Its delivery reports count against the
     // mapping that writes to it, kept alive here while its records are out.
     struct Topic {
@@ -525,6 +684,7 @@ struct KafkaPipe::Shard {
         bool uniform = false;
         rd_kafka_topic_t* handle = nullptr;
         std::shared_ptr<ToKafka> owner;
+        Hold* hold = nullptr;              // its cluster's
     };
     struct Producer {
         std::string clusterId;
@@ -532,6 +692,10 @@ struct KafkaPipe::Shard {
         rd_kafka_t* handle = nullptr;
         std::vector<std::unique_ptr<Topic>> topics;
         bool retiring = false;             // takes no more; destroyed once Kafka has answered it all
+        bool down = false;                 // no broker up, as it last said (onError, onStatistics, a delivery)
+        // Kafka refused its login or its certificate, as it last said: not an
+        // outage but a setting to fix - what fails meanwhile is failed, not kept.
+        std::string refused;
         Topic* topic(const std::string& name) {
             for (std::unique_ptr<Topic>& t : topics) if (t->name == name) return t.get();
             return nullptr;
@@ -581,14 +745,52 @@ struct KafkaPipe::Shard {
             rd_kafka_message_t* record = nullptr;
             size_t next = 0;               // its first MQTT topic not yet taken
             mq_time_t triedAt = 0;
+            KafkaRecordTicket* ticket = nullptr;   // held: the topics before `next` took it
         };
         std::map<std::pair<std::string, int32_t>, Waiting> waiting;
+
+        // WHAT IS SAFE (KafkaRecordSink): per partition it reads, the records
+        // handed over and not yet safe, in offset order; and what was stored.
+        struct Track {
+            std::string topic;
+            int32_t partition = 0;
+            struct Out {
+                int64_t offset;
+                uint64_t serial;
+                bool safe;
+            };
+            std::deque<Out> out;
+            int64_t stored = -1;           // the offset last stored (the next to read after a restart)
+            bool dirty = false;
+        };
+        std::vector<Track> tracks;
+        std::map<std::pair<std::string, int32_t>, uint32_t> trackOf;
+        std::vector<uint32_t> dirty;       // tracks whose store may have moved
+        uint64_t nextSerial = 1;
+        std::shared_ptr<KafkaRecordSink> sink = std::make_shared<KafkaRecordSink>();
+
+        // A ticket let go of here, its record not handed over after all (its
+        // partition gone): whoever else holds it no longer tells anyone.
+        static void forget(KafkaRecordTicket* ticket) {
+            if (ticket == nullptr) return;
+            ticket->forgotten.store(true, std::memory_order_release);
+            ticket->release();
+        }
         void letGo() {
             for (auto& w : waiting) {
                 rd_kafka_message_destroy(w.second.record);
+                forget(w.second.ticket);
                 if (from) from->counters->waiting.fetch_sub(1, std::memory_order_relaxed);
             }
             waiting.clear();
+            // Nobody to tell from now on; what is parked for a link, let go.
+            {
+                std::lock_guard<std::mutex> guard(sink->lock);
+                sink->wake = nullptr;
+                sink->finished.clear();
+            }
+            const KafkaRecordSink* mine = sink.get();
+            shardTicketDrop([mine](ShardTicket* t) { return t->tag() == mine; });
         }
     };
 
@@ -644,9 +846,16 @@ struct KafkaPipe::Shard {
             for (auto& topic : producer->topics) rd_kafka_topic_destroy(topic->handle);
             rd_kafka_destroy(producer->handle);
         }
+        for (auto& hold : holds) {
+            for (Held& r : hold.second.records) if (r.headers) rd_kafka_headers_destroy(r.headers);
+        }
         wake.close();
     }
 
+    Producer* producerOf(rd_kafka_t* handle) {
+        for (std::unique_ptr<Producer>& p : producers) if (p->handle == handle) return p.get();
+        return nullptr;
+    }
     static void onDelivery(rd_kafka_t*, const rd_kafka_message_t* message, void* opaque);
     static void onError(rd_kafka_t*, int error, const char* reason, void* opaque);
     static int onStatistics(rd_kafka_t*, char* json, size_t length, void* opaque);
@@ -659,11 +868,19 @@ struct KafkaPipe::Shard {
     void beginClose(Consumer& consumer);
     void retire();
     void consume(Consumer& consumer);
-    bool publishRecord(FromKafka& mapping, const rd_kafka_message_t* record, size_t& next);
-    void wait(Consumer& consumer, rd_kafka_message_t* record, size_t next);
+    bool publishRecord(FromKafka& mapping, const rd_kafka_message_t* record, size_t& next,
+                       KafkaRecordTicket* ticket);
+    void wait(Consumer& consumer, rd_kafka_message_t* record, size_t next, KafkaRecordTicket* ticket);
+    uint32_t trackFor(Consumer& consumer, const rd_kafka_message_t* record);
+    KafkaRecordTicket* ticketFor(Consumer& consumer, const rd_kafka_message_t* record);
+    void handedOver(Consumer& consumer, const rd_kafka_message_t* record, KafkaRecordTicket* ticket);
+    void settle(Consumer& consumer);
+    void storeSafe(Consumer& consumer);
     void offerWaiting(Consumer& consumer, mq_time_t now);
     void watch(Consumer& consumer, mq_time_t now);
     void watchProducers(mq_time_t now);
+    void sendHeld(mq_time_t now);
+    void letGoHeld(Held& record, const char* why);
     void noteStale(Watchdog& dog, const FromKafka& from, const rd_kafka_message_t* record, int64_t ageMs);
     void sayStale(Watchdog& dog, const FromKafka& from, mq_time_t now, bool force);
     void reposition(Consumer& consumer, const std::vector<KafkaPartitionHealth>& stuck, bool seek,
@@ -672,9 +889,16 @@ struct KafkaPipe::Shard {
 
 // librdkafka's own errors. Only "every broker is unreachable" changes what the
 // pipe reports (/readyz): the rest it retries by itself.
-void KafkaPipe::Shard::onError(rd_kafka_t*, int error, const char* reason, void* opaque) {
+void KafkaPipe::Shard::onError(rd_kafka_t* handle, int error, const char* reason, void* opaque) {
     Shard& shard = *static_cast<Shard*>(opaque);
+    if (error == RD_KAFKA_RESP_ERR__AUTHENTICATION || error == RD_KAFKA_RESP_ERR_SASL_AUTHENTICATION_FAILED ||
+        (error == RD_KAFKA_RESP_ERR__SSL && reason != nullptr && std::strstr(reason, "verify") != nullptr)) {
+        if (Producer* producer = shard.producerOf(handle)) {
+            producer->refused = reason != nullptr ? reason : rd_kafka_err2str((rd_kafka_resp_err_t)error);
+        }
+    }
     if (error == RD_KAFKA_RESP_ERR__ALL_BROKERS_DOWN) {
+        if (Producer* producer = shard.producerOf(handle)) producer->down = true;
         if (!shard.pipe->_brokersDown.exchange(true)) {
             shard.pipe->_brokersDownSince.store(unixMillis(), std::memory_order_relaxed);
             diagnostics::warning("kafka", "kafka: every broker is unreachable (%s) - publishers' acknowledgements wait\n",
@@ -687,10 +911,14 @@ void KafkaPipe::Shard::onError(rd_kafka_t*, int error, const char* reason, void*
 // Kafka can be reached. This is what turns /readyz back to ready after an
 // outage on a server with no traffic (a delivery would also, but there may be
 // none). A substring test, not a parse: the document is librdkafka's own.
-int KafkaPipe::Shard::onStatistics(rd_kafka_t*, char* json, size_t length, void* opaque) {
+int KafkaPipe::Shard::onStatistics(rd_kafka_t* handle, char* json, size_t length, void* opaque) {
     Shard& shard = *static_cast<Shard*>(opaque);
     const std::string stats(json, length);
     const bool up = stats.find("\"state\":\"UP\"") != std::string::npos;
+    if (Producer* producer = shard.producerOf(handle)) {
+        producer->down = !up;
+        if (up) producer->refused.clear();
+    }
     if (shard.pipe->_brokersDown.exchange(!up, std::memory_order_relaxed) != !up) {
         shard.pipe->_brokersDownSince.store(up ? 0 : unixMillis(), std::memory_order_relaxed);
         if (up) shard.pipe->_brokersUpAt.store(unixMillis(), std::memory_order_relaxed);
@@ -771,13 +999,75 @@ void KafkaMappingCounters::noteFailure(const std::string& mapping, const char* w
     }
 }
 
+void KafkaMappingCounters::noteRetry(const std::string& mapping, const char* why, int64_t now) {
+    retried.fetch_add(1, std::memory_order_relaxed);
+    int64_t none = 0;
+    failingSince.compare_exchange_strong(none, now, std::memory_order_relaxed);
+    std::string reason = std::string(why != nullptr ? why : "unknown") + " (kept, to be sent again)";
+    bool log = false;
+    {
+        std::lock_guard<std::mutex> guard(healthLock);
+        lastFailure = reason;
+        lastFailureAt = now;
+        if (now - failureLoggedAt >= 1000) {
+            failureLoggedAt = now;
+            log = true;
+        }
+    }
+    if (log) {
+        diagnostics::warning("kafka", "mqtt-to-kafka %s: Kafka could not take records: %s - kept, in order, and sent "
+                                      "again once it can (%lld kept now)\n",
+                             mapping.c_str(), why != nullptr ? why : "unknown",
+                             (long long)holding.load(std::memory_order_relaxed));
+    }
+}
+
 // Runs inside rd_kafka_poll(), on the shard's own thread.
-void KafkaPipe::Shard::onDelivery(rd_kafka_t*, const rd_kafka_message_t* message, void* opaque) {
+void KafkaPipe::Shard::onDelivery(rd_kafka_t* handle, const rd_kafka_message_t* message, void* opaque) {
     Shard& shard = *static_cast<Shard*>(opaque);
     const Topic& topic = *static_cast<const Topic*>(rd_kafka_topic_opaque(message->rkt));
     KafkaMappingCounters& counters = *topic.owner->counters;
     const uint64_t deferral = (uint64_t)(uintptr_t)message->_private;
+    Hold& hold = *topic.hold;
+    const size_t bytes = message->len + message->key_len;
+    if (hold.queued > 0) hold.queued--;
+    hold.queuedBytes = hold.queuedBytes > bytes ? hold.queuedBytes - bytes : 0;
+    Producer* producer = shard.producerOf(handle);
+    const bool refused = producer != nullptr && !producer->refused.empty();
+    if (message->err != RD_KAFKA_RESP_ERR_NO_ERROR && retriable(message->err) && !refused) {
+        // Kept, in front of everything the hold has (see Hold), and sent
+        // again once Kafka can be reached. Its acknowledgement stays held.
+        Held record;
+        record.owner = topic.owner;
+        record.topic = topic.name;
+        if (message->payload != nullptr) record.payload.assign((const char*)message->payload, message->len);
+        if (message->key != nullptr) {
+            record.key.assign((const char*)message->key, message->key_len);
+            record.keyed = true;
+        }
+        rd_kafka_headers_t* headers = nullptr;
+        if (rd_kafka_message_headers(message, &headers) == RD_KAFKA_RESP_ERR_NO_ERROR && headers != nullptr) {
+            record.headers = rd_kafka_headers_copy(headers);
+        }
+        record.timestamp = rd_kafka_message_timestamp(message, nullptr);
+        if (record.timestamp <= 0) record.timestamp = unixMillis();
+        record.deferral = deferral;
+        record.sent = true;
+        hold.bytes += record.bytes();
+        const size_t at = std::min(hold.returned, hold.records.size());
+        hold.records.insert(hold.records.begin() + (std::ptrdiff_t)at, std::move(record));
+        hold.returned = at + 1;
+        hold.sending = false;
+        hold.triedAt = mq_millis();
+        counters.holding.fetch_add(1, std::memory_order_relaxed);
+        counters.noteRetry(topic.owner->config.id, rd_kafka_err2str(message->err), unixMillis());
+        return;
+    }
     if (message->err == RD_KAFKA_RESP_ERR_NO_ERROR) {
+        if (producer != nullptr) {
+            producer->down = false;
+            producer->refused.clear();
+        }
         if (shard.pipe->_brokersDown.exchange(false, std::memory_order_relaxed)) {
             shard.pipe->_brokersDownSince.store(0, std::memory_order_relaxed);
             shard.pipe->_brokersUpAt.store(unixMillis(), std::memory_order_relaxed);
@@ -787,6 +1077,10 @@ void KafkaPipe::Shard::onDelivery(rd_kafka_t*, const rd_kafka_message_t* message
         counters.failingSince.store(0, std::memory_order_relaxed);
         const int64_t latency = rd_kafka_message_latency(message);
         if (latency > 0) counters.latencyMicros.fetch_add((uint64_t)latency, std::memory_order_relaxed);
+    } else if (refused) {
+        counters.noteFailure(topic.owner->config.id,
+                             (std::string(rd_kafka_err2str(message->err)) + " - Kafka refused the connection: " +
+                              producer->refused).c_str(), false, unixMillis());
     } else {
         counters.noteFailure(topic.owner->config.id, rd_kafka_err2str(message->err), false, unixMillis());
     }
@@ -976,6 +1270,10 @@ KafkaPipe::Shard::Producer* KafkaPipe::Shard::makeProducer(const KafkaClusterCon
     producer->signature = signature;
     producer->handle = handle;
     producers.push_back(std::move(producer));
+    // The hold shares the producer's allowance (Hold), as librdkafka took it.
+    Hold& hold = holds[cluster.id];
+    hold.maxRecords = (size_t)producerSetting(handle, "queue.buffering.max.messages", (long long)hold.maxRecords);
+    hold.maxBytes = (size_t)producerSetting(handle, "queue.buffering.max.kbytes", (long long)(hold.maxBytes / 1024)) * 1024;
     return producers.back().get();
 }
 
@@ -994,6 +1292,10 @@ bool KafkaPipe::Shard::makeConsumer(Consumer& consumer, const KafkaClusterConfig
     }
     rd_kafka_poll_set_consumer(handle);
     consumer.createdAt = mq_millis();
+    {
+        std::lock_guard<std::mutex> guard(consumer.sink->lock);
+        consumer.sink->wake = &wake;       // a ticket let go of wakes this shard (settle())
+    }
     rd_kafka_queue_t* queue = rd_kafka_queue_get_consumer(handle);
     wakeOnEvents(queue, wake);
     rd_kafka_queue_destroy(queue);
@@ -1146,6 +1448,7 @@ bool KafkaPipe::Shard::reconcile(std::string* error) {
             made->name = to->config.kafkaTopic;
             made->acks = to->config.acks;
             made->uniform = to->config.uniform;
+            made->hold = &holds[to->config.cluster];
             rd_kafka_topic_conf_set_opaque(tconf, made.get());
             made->handle = rd_kafka_topic_new(producer.handle, made->name.c_str(), tconf);
             if (made->handle == nullptr) {
@@ -1200,6 +1503,31 @@ bool KafkaPipe::Shard::reconcile(std::string* error) {
     plan = next;
     generation = now;
     return ok;
+}
+
+// A KAFKA LINK'S DELIVERY, ENDED (prepare()): one lost - expired, or its
+// session gone - never reaches the connection to be taken back, and its ticket
+// would hold its partition's commit for good. Let go: what MQTT itself
+// discarded counts as handled. Acknowledged, the connection took it already.
+// On the link broker's own thread.
+namespace {
+void onLinkConfirm(void*, uint64_t confirm, MqttBrokerConfirm what, uint32_t, uint32_t) {
+    if (what != MqttBrokerConfirm::Lost || confirm == 0) return;
+    if (ShardTicket* parked = shardTicketTake(confirm)) parked->release();
+}
+} // namespace
+
+void KafkaPipe::prepare(uint32_t, MqttBroker& broker) {
+    // Only a link's pipe (its in-mapping skips the link's own records): on any
+    // other broker the confirmations are someone else's (the Application API's).
+    std::shared_ptr<const Plan> plan;
+    {
+        std::lock_guard<std::mutex> hold(_planLock);
+        plan = _plan;
+    }
+    bool link = false;
+    for (const std::shared_ptr<FromKafka>& from : plan->fromKafka) link = link || !from->config.skipLink.empty();
+    if (link) broker.onConfirm(&onLinkConfirm, nullptr);
 }
 
 int KafkaPipe::waitHandle(uint32_t shard) {
@@ -1277,6 +1605,44 @@ uint32_t KafkaPipe::offer(uint32_t shardIndex, MqttBroker& broker, const MqttBro
             continue;
         }
 
+        // KAFKA COULD NOT TAKE THE CLUSTER'S LAST RECORDS: they are kept (the
+        // hold), and this one waits behind them - never overtaking them.
+        Shard::Hold& hold = *shard.route[m]->hold;
+        const size_t bytes = message.payload.length + (keyed ? key.size() : 0);
+        if (!hold.records.empty()) {
+            if (!hold.room(bytes)) {
+                // As a full producer queue: refused at once, never silent.
+                to.counters->noteFailure(to.config.id, "no room to keep it while Kafka cannot take the records before "
+                                         "it (queue.buffering.max.messages / .kbytes)", true, unixMillis());
+                if (headers) rd_kafka_headers_destroy(headers);
+                if (deferral != 0) {
+                    broker.concludeDeferred(deferral, 1, 1, kQuotaExceeded);
+                    parties++;
+                }
+                continue;
+            }
+            Shard::Held record;
+            record.owner = shard.route[m]->owner;
+            record.topic = shard.route[m]->name;
+            record.payload.assign((const char*)message.payload.data, message.payload.length);
+            record.key = key;
+            record.keyed = keyed;
+            record.headers = headers;
+            record.timestamp = unixMillis();
+            record.deferral = wait ? deferral : 0;
+            hold.bytes += bytes;
+            hold.records.push_back(std::move(record));
+            shard.route[m]->owner->counters->holding.fetch_add(1, std::memory_order_relaxed);
+            if (wait) {
+                shard.held.fetch_add(1, std::memory_order_relaxed);
+                parties++;
+            } else if (deferral != 0) {
+                broker.concludeDeferred(deferral, 1, 0);
+                parties++;
+            }
+            continue;
+        }
+
         rd_kafka_vu_t vu[6];
         size_t n = 0;
         vu[n].vtype = RD_KAFKA_VTYPE_RKT; vu[n].u.rkt = topic; n++;
@@ -1308,6 +1674,8 @@ uint32_t KafkaPipe::offer(uint32_t shardIndex, MqttBroker& broker, const MqttBro
             continue;
         }
         to.counters->send.fetch_add(1, std::memory_order_relaxed);
+        hold.queued++;
+        hold.queuedBytes += bytes;
         if (wait) {
             shard.held.fetch_add(1, std::memory_order_relaxed);
             parties++;
@@ -1326,7 +1694,8 @@ uint32_t KafkaPipe::offer(uint32_t shardIndex, MqttBroker& broker, const MqttBro
 // Publishes a record from its MQTT topic `next` on. False only for when-full:
 // wait, when the sessions had no room for topic `next` - left there, the
 // record to be offered again; true when it is done with, taken or not.
-bool KafkaPipe::Shard::publishRecord(FromKafka& from, const rd_kafka_message_t* record, size_t& next) {
+bool KafkaPipe::Shard::publishRecord(FromKafka& from, const rd_kafka_message_t* record, size_t& next,
+                                     KafkaRecordTicket* ticket) {
     const KafkaToMqttConfig& mapping = from.config;
     const char* kafkaTopic = rd_kafka_topic_name(record->rkt);
 
@@ -1403,6 +1772,24 @@ bool KafkaPipe::Shard::publishRecord(FromKafka& from, const rd_kafka_message_t* 
     if (hasExpiry) { properties.messageExpiryInterval = expiry; properties.markPresent(MQ_PROP_MESSAGE_EXPIRY_INTERVAL); }
     for (const auto& user : users) properties.addUserProperty(spanOf(user.first), spanOf(user.second));
 
+    // A KAFKA LINK'S RECORD crosses a connection - this broker to the
+    // connection reading it, in this process - before a group can keep it:
+    // its ticket goes along, parked under a number the message carries
+    // (kShardTicketProperty), which the connection takes back and strips.
+    static const std::string kTicketName = kShardTicketProperty;
+    uint64_t parked = 0;
+    std::string parkedText;
+    if (ticket != nullptr && !mapping.skipLink.empty()) {
+        parked = shardTicketPark(ticket);
+        parkedText = std::to_string((unsigned long long)parked);
+        if (!properties.addUserProperty(spanOf(kTicketName), spanOf(parkedText))) {
+            if (ShardTicket* back = shardTicketTake(parked)) back->release();
+            parked = 0;
+        }
+    }
+    size_t routed = 0;
+    ShardTicketScope handing(ticket);
+
     KafkaOrigin origin;
     origin.cluster = &from.config.cluster;
     origin.topic = kafkaTopic;
@@ -1431,14 +1818,29 @@ bool KafkaPipe::Shard::publishRecord(FromKafka& from, const rd_kafka_message_t* 
         // with several shards, this one cannot know whether another has a
         // subscriber; for the same reason, a wait sees this shard's sessions.
         bool queuesFull = false;
+        size_t routedTo = 0;
         message.queuesFull = &queuesFull;
+        message.routedTo = &routedTo;
+        // Followed under its parked number: a delivery the link's broker
+        // loses (expired, its session gone) lets the ticket go (onLinkConfirm).
+        message.confirm = parked;
         if (!broker->publishMessage(message)) {
-            if (queuesFull && mapping.waitWhenFull) return false;
+            if (queuesFull && mapping.waitWhenFull) {
+                if (parked != 0 && routed == 0) {
+                    if (ShardTicket* back = shardTicketTake(parked)) back->release();
+                }
+                return false;
+            }
             from.counters->refused.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
+        routed += routedTo;
         from.counters->published.fetch_add(1, std::memory_order_relaxed);
         from.counters->lastPublishedAt.store(unixMillis(), std::memory_order_relaxed);
+    }
+    // Routed nowhere: nobody will take the parked ticket back.
+    if (parked != 0 && routed == 0) {
+        if (ShardTicket* back = shardTicketTake(parked)) back->release();
     }
     return true;
 }
@@ -1453,7 +1855,10 @@ void KafkaPipe::Shard::consume(Consumer& consumer) {
     if (!consumer.waiting.empty()) offerWaiting(consumer, read);
     for (int n = 0; n < kConsumeBudget; n++) {
         rd_kafka_message_t* record = rd_kafka_consumer_poll(consumer.handle, 0);
-        if (record == nullptr) return;
+        if (record == nullptr) {
+            storeSafe(consumer);
+            return;
+        }
         if (record->err == RD_KAFKA_RESP_ERR_NO_ERROR && !consumer.waiting.empty() &&
             consumer.waiting.count(std::make_pair(std::string(rd_kafka_topic_name(record->rkt)), record->partition))) {
             // Read before its partition paused, behind the record it waits
@@ -1476,29 +1881,127 @@ void KafkaPipe::Shard::consume(Consumer& consumer) {
             // producer's clock, or the broker's for a LogAppendTime topic.
             rd_kafka_timestamp_type_t kind = RD_KAFKA_TIMESTAMP_NOT_AVAILABLE;
             const int64_t at = rd_kafka_message_timestamp(record, &kind);
+            KafkaRecordTicket* ticket = nullptr;
             if (maxAgeMs > 0 && kind != RD_KAFKA_TIMESTAMP_NOT_AVAILABLE && at > 0 && now - at > maxAgeMs) {
                 from.counters->stale.fetch_add(1, std::memory_order_relaxed);
                 from.counters->staleAt.store(now, std::memory_order_relaxed);
                 noteStale(watchdogs[from.config.id], from, record, now - at);
             } else {
                 size_t next = 0;
-                if (!publishRecord(from, record, next)) {
-                    wait(consumer, record, next);      // kept, not stored
+                ticket = ticketFor(consumer, record);
+                if (!publishRecord(from, record, next, ticket)) {
+                    wait(consumer, record, next, ticket);      // kept, not handed over
                     continue;
                 }
             }
-            // TAKEN: now, and only now, may this offset be committed. A crash
-            // before here re-reads the record - at-least-once - rather than
-            // committing one the broker never saw.
-            rd_kafka_error_t* stored = rd_kafka_offset_store_message(record);
-            if (stored) rd_kafka_error_destroy(stored);
+            // HANDED OVER: its offset is committed once it is safe (settle()).
+            // A crash before then reads it again - at least once - rather
+            // than committing one that was still only in memory.
+            handedOver(consumer, record, ticket);
         } else if (record->err != RD_KAFKA_RESP_ERR__PARTITION_EOF) {
             diagnostics::warning("kafka", "kafka-to-mqtt %s: %s\n", from.config.id.c_str(),
                          rd_kafka_message_errstr(record));
         }
         rd_kafka_message_destroy(record);
     }
+    storeSafe(consumer);
     backlog = true;
+}
+
+uint32_t KafkaPipe::Shard::trackFor(Consumer& consumer, const rd_kafka_message_t* record) {
+    const std::pair<std::string, int32_t> key(rd_kafka_topic_name(record->rkt), record->partition);
+    auto at = consumer.trackOf.find(key);
+    if (at != consumer.trackOf.end()) return at->second;
+    const uint32_t index = (uint32_t)consumer.tracks.size();
+    consumer.tracks.push_back(Consumer::Track());
+    consumer.tracks.back().topic = key.first;
+    consumer.tracks.back().partition = key.second;
+    consumer.trackOf[key] = index;
+    return index;
+}
+
+KafkaRecordTicket* KafkaPipe::Shard::ticketFor(Consumer& consumer, const rd_kafka_message_t* record) {
+    return new KafkaRecordTicket(consumer.sink, trackFor(consumer, record), consumer.nextSerial++);
+}
+
+// A record done with: handed over (its ticket), or dropped as too old (none:
+// safe now). The publisher's hold on the ticket goes; with nobody else holding
+// it - no kept group took it, nothing parked - it is safe at once.
+void KafkaPipe::Shard::handedOver(Consumer& consumer, const rd_kafka_message_t* record, KafkaRecordTicket* ticket) {
+    uint32_t index = 0;
+    uint64_t serial = 0;
+    bool safe = true;
+    if (ticket != nullptr) {
+        index = ticket->track();
+        serial = ticket->serial();
+        safe = ticket->holders() == 1;
+        if (safe) ticket->forgotten.store(true, std::memory_order_relaxed);
+    } else {
+        index = trackFor(consumer, record);
+        serial = consumer.nextSerial++;
+    }
+    Consumer::Track& track = consumer.tracks[index];
+    // Read again from before what it holds (a seek, a partition given back):
+    // from there on it is tracked again.
+    while (!track.out.empty() && track.out.back().offset >= record->offset) track.out.pop_back();
+    track.out.push_back(Consumer::Track::Out{record->offset, serial, safe});
+    if (ticket != nullptr) ticket->release();
+    if (!track.dirty) {
+        track.dirty = true;
+        consumer.dirty.push_back(index);
+    }
+}
+
+// Tickets let go of since: their records safe.
+void KafkaPipe::Shard::settle(Consumer& consumer) {
+    std::vector<KafkaRecordSink::Finished> finished;
+    {
+        std::lock_guard<std::mutex> guard(consumer.sink->lock);
+        if (consumer.sink->finished.empty()) return;
+        finished.swap(consumer.sink->finished);
+    }
+    for (const KafkaRecordSink::Finished& f : finished) {
+        if (f.track >= consumer.tracks.size()) continue;
+        Consumer::Track& track = consumer.tracks[f.track];
+        // In serial order, as handed over.
+        auto at = std::lower_bound(track.out.begin(), track.out.end(), f.serial,
+                                   [](const Consumer::Track::Out& o, uint64_t serial) { return o.serial < serial; });
+        if (at == track.out.end() || at->serial != f.serial) continue;   // read again since: tracked anew
+        at->safe = true;
+        if (!track.dirty) {
+            track.dirty = true;
+            consumer.dirty.push_back(f.track);
+        }
+    }
+    storeSafe(consumer);
+}
+
+// Each partition that moved: its lowest offset not yet safe stored, or the one
+// after its last if all are - what a restart reads from.
+void KafkaPipe::Shard::storeSafe(Consumer& consumer) {
+    if (consumer.dirty.empty()) return;
+    rd_kafka_topic_partition_list_t* list = nullptr;
+    for (uint32_t index : consumer.dirty) {
+        Consumer::Track& track = consumer.tracks[index];
+        track.dirty = false;
+        int64_t next = track.stored;
+        while (!track.out.empty() && track.out.front().safe) {
+            next = track.out.front().offset + 1;
+            track.out.pop_front();
+        }
+        if (!track.out.empty()) next = track.out.front().offset;
+        if (next < 0 || next == track.stored) continue;
+        track.stored = next;
+        if (list == nullptr) list = rd_kafka_topic_partition_list_new((int)consumer.dirty.size());
+        rd_kafka_topic_partition_list_add(list, track.topic.c_str(), track.partition)->offset = next;
+    }
+    consumer.dirty.clear();
+    if (list == nullptr) return;
+    // A partition no longer assigned here is not stored: its next reader
+    // starts from what was committed, before what was not safe.
+    rd_kafka_resp_err_t ignored = rd_kafka_offsets_store(consumer.handle, list);
+    (void)ignored;
+    rd_kafka_topic_partition_list_destroy(list);
 }
 
 // WHEN FULL, WAIT. The sessions this record goes to have no room: its
@@ -1506,7 +2009,8 @@ void KafkaPipe::Shard::consume(Consumer& consumer) {
 // restart or a rebalance reads it again - and offerWaiting() offers it again
 // until they have. Kafka then holds what they are behind by, as lag, where
 // it was dropped and counted as refused before.
-void KafkaPipe::Shard::wait(Consumer& consumer, rd_kafka_message_t* record, size_t next) {
+void KafkaPipe::Shard::wait(Consumer& consumer, rd_kafka_message_t* record, size_t next,
+                            KafkaRecordTicket* ticket) {
     const char* topic = rd_kafka_topic_name(record->rkt);
     rd_kafka_topic_partition_list_t* one = rd_kafka_topic_partition_list_new(1);
     rd_kafka_topic_partition_list_add(one, topic, record->partition);
@@ -1515,11 +2019,13 @@ void KafkaPipe::Shard::wait(Consumer& consumer, rd_kafka_message_t* record, size
     Consumer::Waiting& w = consumer.waiting[std::make_pair(std::string(topic), record->partition)];
     if (w.record != nullptr) {
         rd_kafka_message_destroy(w.record);      // cannot be: one record waits per partition
+        Consumer::forget(w.ticket);
     } else {
         consumer.from->counters->waiting.fetch_add(1, std::memory_order_relaxed);
     }
     w.record = record;
     w.next = next;
+    w.ticket = ticket;
     w.triedAt = mq_millis();
     consumer.from->counters->waits.fetch_add(1, std::memory_order_relaxed);
 }
@@ -1544,10 +2050,10 @@ void KafkaPipe::Shard::offerWaiting(Consumer& consumer, mq_time_t now) {
         const bool ours = assigned != nullptr &&
                           rd_kafka_topic_partition_list_find(assigned, at->first.first.c_str(), at->first.second) != nullptr;
         bool done = !ours;
-        if (ours && publishRecord(*consumer.from, w.record, w.next)) {
+        if (ours && publishRecord(*consumer.from, w.record, w.next, w.ticket)) {
             done = true;
-            rd_kafka_error_t* stored = rd_kafka_offset_store_message(w.record);
-            if (stored) rd_kafka_error_destroy(stored);
+            handedOver(consumer, w.record, w.ticket);
+            w.ticket = nullptr;
             rd_kafka_topic_partition_list_t* one = rd_kafka_topic_partition_list_new(1);
             rd_kafka_topic_partition_list_add(one, at->first.first.c_str(), at->first.second)->offset = w.record->offset + 1;
             rd_kafka_resume_partitions(consumer.handle, one);
@@ -1558,6 +2064,7 @@ void KafkaPipe::Shard::offerWaiting(Consumer& consumer, mq_time_t now) {
         }
         if (!done) { ++at; continue; }
         rd_kafka_message_destroy(w.record);
+        Consumer::forget(w.ticket);              // not ours any more: read again by whoever has it
         consumer.from->counters->waiting.fetch_sub(1, std::memory_order_relaxed);
         at = consumer.waiting.erase(at);
     }
@@ -2009,6 +2516,107 @@ void KafkaPipe::Shard::watchProducers(mq_time_t now) {
     }
 }
 
+// A held record that cannot be sent again after all: failed, counted and said.
+void KafkaPipe::Shard::letGoHeld(Held& record, const char* why) {
+    KafkaMappingCounters& counters = *record.owner->counters;
+    counters.holding.fetch_sub(1, std::memory_order_relaxed);
+    counters.noteFailure(record.owner->config.id, why, false, unixMillis());
+    if (record.headers) rd_kafka_headers_destroy(record.headers);
+    record.headers = nullptr;
+    if (record.deferral == 0) return;
+    held.fetch_sub(1, std::memory_order_relaxed);
+    if (broker != nullptr) broker->concludeDeferred(record.deferral, 1, 1, kQuotaExceeded);
+}
+
+// THE HOLD, SENT AGAIN (Hold): once the producers have none of the cluster's
+// records left and the cluster can be reached, in order, by each record's
+// mapping as it is now - up to kSendHeldBudget a pass, and while the
+// producer's queue has room.
+void KafkaPipe::Shard::sendHeld(mq_time_t now) {
+    for (auto& entry : holds) {
+        Hold& hold = entry.second;
+        if (hold.records.empty()) continue;
+        if (!hold.sending) {
+            if (hold.queued != 0) continue;
+            // Kafka there, as the producer and the pipe's own questions see it:
+            // sent sooner they would only time out and come back.
+            bool down = false;
+            for (std::unique_ptr<Producer>& p : producers) down = down || (p->clusterId == entry.first && p->down);
+            if ((down || (pipe->_watch && !pipe->_watch->reachable(entry.first))) &&
+                mq_elapsed(hold.triedAt, now) < kHeldProbeMs) {
+                continue;
+            }
+            hold.sending = true;
+            hold.returned = 0;
+            hold.triedAt = now;
+            diagnostics::warning("kafka", "mqtt-to-kafka: Kafka cluster %s answers - sending %zu kept records "
+                                          "again, in order (shard %u)\n",
+                                 entry.first.c_str(), hold.records.size(), index);
+        }
+        size_t budget = kSendHeldBudget;
+        while (!hold.records.empty() && hold.sending) {
+            if (budget-- == 0) {
+                backlog = true;            // more, straight after
+                break;
+            }
+            Held& record = hold.records.front();
+            size_t m = route.size();
+            for (size_t i = 0; i < route.size() && m == route.size(); i++) {
+                if (route[i] != nullptr && plan->toKafka[i]->config.id == record.owner->config.id &&
+                    route[i]->name == record.topic) m = i;
+            }
+            for (size_t i = 0; i < route.size() && m == route.size(); i++) {
+                if (route[i] != nullptr && plan->toKafka[i]->config.cluster == entry.first &&
+                    route[i]->name == record.topic) m = i;
+            }
+            const size_t bytes = record.bytes();
+            if (m == route.size()) {
+                hold.bytes -= bytes;
+                letGoHeld(record, "its mapping was removed while it waited for Kafka");
+                hold.records.pop_front();
+                continue;
+            }
+            rd_kafka_vu_t vu[7];
+            size_t n = 0;
+            vu[n].vtype = RD_KAFKA_VTYPE_RKT; vu[n].u.rkt = route[m]->handle; n++;
+            vu[n].vtype = RD_KAFKA_VTYPE_VALUE;
+            vu[n].u.mem.ptr = (void*)record.payload.data();
+            vu[n].u.mem.size = record.payload.size(); n++;
+            if (record.keyed) {
+                vu[n].vtype = RD_KAFKA_VTYPE_KEY;
+                vu[n].u.mem.ptr = (void*)record.key.data();
+                vu[n].u.mem.size = record.key.size(); n++;
+            }
+            if (record.headers) { vu[n].vtype = RD_KAFKA_VTYPE_HEADERS; vu[n].u.headers = record.headers; n++; }
+            vu[n].vtype = RD_KAFKA_VTYPE_TIMESTAMP; vu[n].u.i64 = record.timestamp; n++;
+            vu[n].vtype = RD_KAFKA_VTYPE_MSGFLAGS; vu[n].u.i32 = RD_KAFKA_MSG_F_COPY; n++;
+            vu[n].vtype = RD_KAFKA_VTYPE_OPAQUE; vu[n].u.ptr = (void*)(uintptr_t)record.deferral; n++;
+            rd_kafka_error_t* failure = rd_kafka_produceva(routeProducer[m]->handle, vu, n);
+            if (failure != nullptr) {
+                const rd_kafka_resp_err_t code = rd_kafka_error_code(failure);
+                const std::string why = rd_kafka_error_string(failure);
+                rd_kafka_error_destroy(failure);
+                if (code == RD_KAFKA_RESP_ERR__QUEUE_FULL) break;   // room again as Kafka takes what it has
+                hold.bytes -= bytes;
+                letGoHeld(record, why.c_str());
+                hold.records.pop_front();
+                continue;
+            }
+            record.headers = nullptr;          // the producer's now
+            if (!record.sent) record.owner->counters->send.fetch_add(1, std::memory_order_relaxed);
+            record.owner->counters->holding.fetch_sub(1, std::memory_order_relaxed);
+            hold.queued++;
+            hold.queuedBytes += bytes;
+            hold.bytes -= bytes;
+            hold.records.pop_front();
+        }
+        if (hold.records.empty()) {
+            hold.sending = false;
+            hold.returned = 0;
+        }
+    }
+}
+
 void KafkaPipe::service(uint32_t shardIndex, MqttBroker& broker) {
     Shard& shard = *_shards[shardIndex];
     shard.broker = &broker;
@@ -2027,10 +2635,13 @@ void KafkaPipe::service(uint32_t shardIndex, MqttBroker& broker) {
     shard.inService = true;
     for (size_t i = 0; i < shard.consumers.size(); i++) {
         Shard::Consumer& consumer = *shard.consumers[i];
-        if (consumer.closing == nullptr) shard.consume(consumer);
+        if (consumer.closing != nullptr) continue;
+        shard.settle(consumer);
+        shard.consume(consumer);
     }
     shard.inService = false;
     shard.retire();
+    shard.sendHeld(now);
     if (mq_elapsed(shard.watchedAt, now) >= kWatchIntervalMs) {
         shard.watchedAt = now;
         for (size_t i = 0; i < shard.consumers.size(); i++) {
@@ -2089,6 +2700,20 @@ void KafkaPipe::stop(uint32_t shardIndex, MqttBroker& broker) {
     for (std::unique_ptr<Shard::Producer>& producer : shard.producers) {
         rd_kafka_flush(producer->handle, _flushMillis);
     }
+    // What is still kept for Kafka is not sent: memory only, and the server
+    // is going. Counted and said, never silent.
+    for (auto& entry : shard.holds) {
+        Shard::Hold& hold = entry.second;
+        if (hold.records.empty()) continue;
+        diagnostics::warning("kafka", "mqtt-to-kafka: stopping with %zu records still kept for Kafka cluster %s "
+                                      "(shard %u) - not sent\n",
+                             hold.records.size(), entry.first.c_str(), shardIndex);
+        for (Shard::Held& record : hold.records) shard.letGoHeld(record, "the server stopped before Kafka could take it");
+        hold.records.clear();
+        hold.bytes = 0;
+        hold.returned = 0;
+        hold.sending = false;
+    }
     shard.broker = nullptr;
 }
 
@@ -2142,6 +2767,9 @@ KafkaPipeStatus KafkaPipe::status() const {
         m.success = to->counters->success.load();
         m.failed = to->counters->failed.load();
         m.queueFull = to->counters->queueFull.load();
+        m.retried = to->counters->retried.load();
+        const int64_t holding = to->counters->holding.load();
+        m.holding = holding > 0 ? (uint64_t)holding : 0;
         {
             std::lock_guard<std::mutex> guard(to->counters->healthLock);
             m.lastFailure = to->counters->lastFailure;
@@ -2165,6 +2793,11 @@ KafkaPipeStatus KafkaPipe::status() const {
         }
         if (m.failingSince != 0) {
             std::snprintf(why, sizeof why, "every record has failed for %lld s", (long long)((now - m.failingSince) / 1000));
+            h.reasons.push_back(why);
+        }
+        if (m.holding != 0) {
+            std::snprintf(why, sizeof why, "%llu records kept, to be sent again once Kafka takes them",
+                          (unsigned long long)m.holding);
             h.reasons.push_back(why);
         }
         h.verdict = (down != 0 && now - down >= downMs) || (m.failingSince != 0 && now - m.failingSince >= kProducerFailingMs)
@@ -2261,6 +2894,11 @@ void renderKafkaMetrics(const KafkaPipeStatus& status, std::string& out) {
            "Records Kafka or the producer refused.", status, true, &M::failed);
     series(out, "modbee_kafka_mqtt_to_kafka_queue_full_total", "counter",
            "Of the failed: refused at once, the producer's queue full.", status, true, &M::queueFull);
+    series(out, "modbee_kafka_mqtt_to_kafka_retried_total", "counter",
+           "Deliveries that failed for a reason that passes (Kafka down, a timeout): kept and sent again, not failed.",
+           status, true, &M::retried);
+    series(out, "modbee_kafka_mqtt_to_kafka_held", "gauge",
+           "Records kept now, to be sent again once Kafka takes them.", status, true, &M::holding);
     series(out, "modbee_kafka_mqtt_to_kafka_too_large_total", "counter",
            "Messages over max-record-bytes, never sent.", status, true, &M::tooLarge);
     series(out, "modbee_kafka_mqtt_to_kafka_latency_seconds_sum", "counter",

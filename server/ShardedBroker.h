@@ -137,6 +137,66 @@ public:
     }
 };
 
+// SAFE, OR NOT YET: A MESSAGE'S TICKET. A publisher that must know when the
+// message it handed over is safe - the Kafka pipe, which commits a record's
+// offset only once nothing that took the record could still lose it with the
+// process. Whoever takes the message on keeping it (a kept consumer group)
+// holds the ticket while it could still be lost - in memory only - and lets it
+// go once it is safe: on disk, or acknowledged. Whoever takes it without a
+// promise to keep it (a live subscriber, a stream of its own) never holds it.
+//
+// Made held once, by its publisher, which lets go once it has handed the
+// message over. The last to let go ends it: done(), on that thread, then it is
+// deleted. Thread-safe.
+class ShardTicket {
+public:
+    ShardTicket() : _holders(1) {}
+    virtual ~ShardTicket() {}
+    void hold() { _holders.fetch_add(1, std::memory_order_relaxed); }
+    void release() {
+        if (_holders.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            done();
+            delete this;
+        }
+    }
+    // Only meaningful to a holder that knows nobody else can hold it now.
+    uint32_t holders() const { return _holders.load(std::memory_order_acquire); }
+    // Whose it is, for shardTicketDrop(): its publisher's to say.
+    virtual const void* tag() const { return nullptr; }
+
+protected:
+    virtual void done() = 0;
+
+private:
+    std::atomic<uint32_t> _holders;
+};
+
+// The ticket of the message being handed over on this thread now, or null:
+// set around the call by whoever hands it over (publishMessage(), a managed
+// connection's message to its groups), read by whoever takes it.
+ShardTicket* shardTicket();
+class ShardTicketScope {
+public:
+    explicit ShardTicketScope(ShardTicket* ticket);
+    ~ShardTicketScope();
+    ShardTicketScope(const ShardTicketScope&) = delete;
+    ShardTicketScope& operator=(const ShardTicketScope&) = delete;
+
+private:
+    ShardTicket* _before;
+};
+
+// ACROSS A CONNECTION IN THIS PROCESS (a Kafka link's own broker and the
+// connection reading it): a ticket parked under a number, the number carried
+// in the message as the user property kShardTicketProperty, taken back by the
+// receiving end. park() takes a hold of its own, which take() hands over
+// (null: no such number - never parked, taken already, or forged). drop()
+// lets go of every parked one `which` says.
+extern const char* const kShardTicketProperty;
+uint64_t shardTicketPark(ShardTicket* ticket);
+ShardTicket* shardTicketTake(uint64_t number);
+void shardTicketDrop(const std::function<bool(ShardTicket*)>& which);
+
 // A TLS listener on every shard. Needs a build with a TLS engine (OpenSSL);
 // without one, start() fails and says so.
 struct ShardedTlsConfig {

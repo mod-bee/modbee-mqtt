@@ -406,7 +406,10 @@ modbee-mqtt messages consume --group console --filters 'plant/#' --count 10
   FAILED_PRECONDITION: at most 400 connections without a restart ...` - and
   the exit code is `1` for a refusal, `3` when the server cannot be reached,
   `2` for a command that is not right.
-- `messages consume` acknowledges what it prints; `connections watch` and
+- `messages consume` acknowledges what it prints; its group keeps what it
+  cannot hold in memory on disk, and then drops its oldest, never holding
+  anything back (`--on-full keep`, the default; `--on-full refuse` for one that
+  refuses when full and holds its connection back). `connections watch` and
   `sparkplug-nodes watch` print each change of state, one JSON line each.
 - A device of a running Sparkplug edge node changes in its session:
   `modbee-mqtt sparkplug-devices put --edge-node gw --device plc1-live

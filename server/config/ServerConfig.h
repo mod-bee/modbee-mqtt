@@ -486,6 +486,13 @@ struct ApiSection {
     // What every consumer group holds together, MiB: past it a group is full,
     // as at max-queued (on_full). -1: an eighth of broker.memory; 0: no cap.
     long long groupMemoryMb = -1;
+    // What the consumer groups that keep when full (on_full: keep, the
+    // default) may hold ON DISK together past their memory share, MiB: each
+    // its share (this divided among the named groups) or its own
+    // max_disk_bytes; past it a group drops its oldest. Only where groups are
+    // kept (sessions: store: file). -1: a tenth of the free space where the
+    // sessions are, at most 4096 MiB; 0: nothing on disk (an SD card or eMMC).
+    long long groupDiskMb = -1;
     // Consume streams opened a second, the whole server's and one client's
     // (its address): past them an open is answered RESOURCE_EXHAUSTED, to
     // come back later. -1: 100 a CPU, and a fifth of that a client; 0: no limit.

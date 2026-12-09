@@ -78,6 +78,9 @@ public:
     void publishHealthWhile(std::function<bool()> on) { _healthEvents = std::move(on); }
 
     bool begin(size_t shards, std::string& error) override;
+    // A Kafka link's own broker: told what became of each record's delivery
+    // to the connection reading it (onLinkConfirm).
+    void prepare(uint32_t shard, MqttBroker& broker) override;
     int waitHandle(uint32_t shard) override;
     uint32_t offer(uint32_t shard, MqttBroker& broker, const MqttBrokerRouted& message,
                    uint64_t deferral) override;

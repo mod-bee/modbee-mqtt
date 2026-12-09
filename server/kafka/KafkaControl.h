@@ -79,6 +79,9 @@ struct KafkaMappingCounters {
     std::atomic<uint64_t> success{0};     //   acknowledged by Kafka
     std::atomic<uint64_t> failed{0};      //   refused by Kafka or the producer
     std::atomic<uint64_t> queueFull{0};   //   of them: refused at once, the producer's queue full
+    std::atomic<uint64_t> retried{0};     //   deliveries that failed for a reason that passes (Kafka down, a
+                                          //   timeout): kept, in order, and sent again - not failed
+    std::atomic<int64_t> holding{0};      //   kept now, waiting to be sent again
     std::atomic<uint64_t> tooLarge{0};    //   over max-record-bytes, never sent
     std::atomic<uint64_t> latencyMicros{0};   // sum, for success; / success = mean
     std::atomic<int64_t> lastSuccessAt{0};    //   the last record Kafka acknowledged
@@ -103,6 +106,9 @@ struct KafkaMappingCounters {
     // A record that failed: counted, its reason kept and logged (problems only;
     // the log folds repeats together).
     void noteFailure(const std::string& mapping, const char* why, bool queueWasFull, int64_t now);
+    // A delivery that failed for a reason that passes: the record is kept and
+    // sent again. Counted, its reason kept and logged, never as failed.
+    void noteRetry(const std::string& mapping, const char* why, int64_t now);
 };
 
 struct KafkaPipeStatus {
@@ -112,6 +118,8 @@ struct KafkaPipeStatus {
         std::string cluster;
         uint64_t send = 0, success = 0, failed = 0, tooLarge = 0, latencyMicros = 0;
         uint64_t queueFull = 0;             // of failed: the producer's queue full
+        uint64_t retried = 0;               // deliveries that failed and were kept to send again
+        uint64_t holding = 0;               // kept now, waiting for Kafka
         std::string lastFailure;            // why the last one failed
         int64_t lastFailureAt = 0;          // Unix ms; 0 none since start
         int64_t lastSuccessAt = 0, failingSince = 0;

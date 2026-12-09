@@ -276,6 +276,9 @@ struct MqttBrokerRouted {
     // refused it for a full queue - room that will come back as they drain,
     // where a full retained store will not. The Kafka pipe waits on the one.
     bool* queuesFull = nullptr;
+    // publishMessage(): when not null, set to how many sessions here it was
+    // routed to (0: nobody subscribes - here; other shards are not counted).
+    size_t* routedTo = nullptr;
 #endif
 };
 

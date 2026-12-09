@@ -99,10 +99,12 @@ This is the part to read before relying on the pipe.
 | The publisher sent | It is told | When |
 | --- | --- | --- |
 | QoS 1 or 2, to a topic a mapping takes | **Success** | Once **Kafka** has acknowledged the record, at the mapping's `kafka-acks`. Not before. |
-| … and Kafka refused it, or could not take it within 30 s | **`0x97` Quota exceeded** | When the producer gives up (`message.timeout.ms`, 30 s by default). |
+| … while Kafka cannot be reached | Nothing yet | The record is kept and sent again once Kafka is back ([below](#when-kafka-is-down)); the acknowledgement waits for it. |
+| … and Kafka refused it for good (not allowed, no such topic, a login or certificate it will not take) | **`0x97` Quota exceeded** | When the producer gives up (`message.timeout.ms`, 30 s by default). |
+| … and there is no room left to keep it while Kafka is down | **`0x97`** | At once. |
 | … and the producer's queue is full | **`0x97`** | At once. A full queue is backpressure, and it is answered, not waited out. |
 | … and the record is larger than `max-record-bytes` | **`0x83`** | At once. Never sent, never truncated. |
-| QoS 0 | Nothing (QoS 0 has no answer) | The record is still sent, and its outcome counted. |
+| QoS 0 | Nothing (QoS 0 has no answer) | The record is still sent - kept and sent again through an outage like any other - and its outcome counted. |
 | QoS 1/2 to a mapping with `acknowledge: routed` | Success | As soon as the record is handed to the producer, without waiting for Kafka. |
 
 - **A Kafka refusal decides the answer**, even when MQTT subscribers received
@@ -119,6 +121,49 @@ This is the part to read before relying on the pipe.
 
 Tested by stopping Kafka for 12 seconds in the middle of a 3,000-message run:
 every message acknowledged with success was in Kafka afterwards, exactly once.
+
+### When Kafka is down
+
+A message the server took for Kafka is not lost to a Kafka outage, at any
+QoS. A record whose delivery fails for a reason that passes - Kafka stopped
+or unreachable, a timeout, a partition between leaders, Kafka out of
+replicas or storage for a moment - is **kept**, in order, and sent again
+once Kafka answers. It is counted in `retried_total`, not `failed_total`.
+While any are kept, newer records for the same cluster wait behind them, so
+each key's records reach Kafka in the order they were published. A kept
+record keeps its own time (the record's timestamp is when it was
+published, not when it was finally sent).
+
+- **What counts as failed** is only what sending again cannot fix: a
+  record Kafka will not take (too large, not allowed, no such topic), a
+  login or certificate it refuses, and a record there was no room to keep.
+- **How much is kept**: the producer's own allowance, shared -
+  `queue.buffering.max.messages` (100,000) and `queue.buffering.max.kbytes`
+  (64 MB) per producer (one per shard and cluster), in memory. What waits in
+  the producer and what is kept together never exceed it. Past it a new
+  record is refused at once - counted as failed and queue full, a QoS 1/2
+  publisher told `0x97` - and nothing already kept is dropped for it. Raise
+  them under `properties:` for longer outages at a higher rate.
+- **`message.timeout.ms`** (30 s) is now how long one attempt waits, not
+  how long a record lives: a record that times out while Kafka is down is
+  kept and tried again.
+- **QoS 1 and 2**: the acknowledgement waits until Kafka has the record. A
+  publisher that keeps publishing fills its in-flight window and waits, as
+  for a slow Kafka.
+- **Only in memory**: a server stopped while records are kept does not send
+  them (it says how many in its log, and counts them as failed). For
+  messages that must survive a restart of the server too, use a Kafka
+  connection with store and forward ([below](#kafka-as-a-connections-link)).
+- **At least once**: a record whose send was cut off mid-way may already be
+  in Kafka when it is sent again, so a consumer can see it twice.
+- **Seen from outside**: `/metrics` `modbee_kafka_mqtt_to_kafka_retried_total`
+  and `modbee_kafka_mqtt_to_kafka_held`, `/health` `retried` and `holding`
+  (with a reason while any are kept), and a log line when records are first
+  kept and when they are sent again.
+
+Tested by stopping Kafka for 15 seconds, five times `message.timeout.ms`,
+under a steady 400 QoS 0 and 50 QoS 1 messages a second: every message in
+Kafka afterwards, each key's in order, none refused, `failed_total` 0.
 
 Idempotence (`enable.idempotence`) is on for a cluster whenever every one of
 its mappings uses `kafka-acks: all`, the default. A retried send is then never
@@ -236,12 +281,25 @@ reads and writes exactly this, from one piece of code (`server/kafka/KafkaEnvelo
   multi-machine cluster" in the [README](../README.md#what-it-is-not)). Give
   each server its own `consumer-group:` for every server to publish every
   record.
-- **At-least-once:** a record's offset is stored for commit once the record
-  has been handed to the broker. After a crash, a record may be published
-  twice; it is never skipped. Handed over is not the same as delivered: a
-  record on a topic no session subscribes to reaches nobody and is still
-  committed - MQTT keeps nothing for a client that has no session (a retained
-  record is kept as the retained message, as it would be from any publisher).
+- **At-least-once, across a crash:** a record's offset is committed only
+  once the record is **safe** - once every kept consumer group that took it
+  (a named group of the Application API, with `sessions: store: file`) has it
+  on disk or acknowledged by its application. Until then the record is in
+  memory only, and a server or container killed meanwhile reads it again from
+  Kafka when it starts: a group sees it twice, rather than never. Per
+  partition the commit stops at the lowest record not yet safe. A record that
+  reaches only live MQTT subscribers or a stream of its own (no group name)
+  is safe once handed over: those make no promise to keep it. A kept group
+  writes what its application has not acknowledged after `write-after-ms`
+  (5 s), so a commit runs at most that far behind. The same holds for a
+  [Kafka connection](#kafka-as-a-connections-link): what its own broker and
+  its groups hold in memory is read again after a crash. Handed over is not
+  the same as delivered: a record on a topic no session subscribes to reaches
+  nobody and is still committed - MQTT keeps nothing for a client that has
+  no session (a retained record is kept as the retained message, as it would
+  be from any publisher). Tested by killing the server (SIGKILL) with 2,000
+  records in a kept group's memory only, through a mapping and through a
+  Kafka connection: every one in the group after the restart.
   One the broker could not take - a subscriber's queue, or the retained store,
   was full - is counted as `refused`, and is dropped: unless the mapping
   waits (below).
@@ -366,7 +424,10 @@ The server's verdict is its worst mapping's. A server with no Kafka is
 - **Times** are milliseconds since 1970 (UTC), `null` when never. `since` is
   when the verdict began.
 - **`failed`** counts since the server started; `failedQueueFull` those of
-  them refused at once because the producer's queue was full. `lastFailure`
+  them refused at once because the producer's queue was full. `retried`
+  counts deliveries that failed for a reason that passes and were kept to
+  send again ([when Kafka is down](#when-kafka-is-down)); `holding` is how
+  many are kept now. `lastFailure`
   says why the last one failed and `lastFailureAt` when (absent when none has).
 - **`server`** is the machine's host name - in Docker, the container's
   (`hostname:` in compose).
@@ -481,6 +542,13 @@ What it means:
   messages that must survive a restart: kept on disk until Kafka has them.
   Tested with Kafka stopped and started mid-stream: every message in Kafka
   once, in order.
+- **What it reads survives a crash.** A record read from Kafka is committed
+  only once every kept group on the connection that took it has it on disk
+  or acknowledged ([at-least-once](#kafka--mqtt)); what waits in the link's
+  own broker (up to 50,000 messages) or in a group's memory when the server
+  dies is read again from Kafka when it starts. A message the link's broker
+  itself discards by MQTT's rules - its expiry passed, or the connection's
+  session ended - counts as handled.
 - **One Kafka topic both ways** is allowed (`kafka_topic` among
   `kafka_topics`): many servers can share one topic as one bus. A connection
   never reads back a record it wrote itself - Kafka has no No Local, so the
@@ -493,8 +561,13 @@ What it means:
   not take them (`records_in_refused`, 0 while it works as it should), the
   lag (records not read yet, every 5 s), publishes waiting for Kafka now, and
   `waiting_for_room` / `room_waits`.
-- **Kafka is the buffer.** When the connection is behind - your application
-  is not taking its messages as fast as they come - the link's broker fills
+- **Kafka is the buffer** for a group that refuses when full
+  (`on_full: ON_FULL_REFUSE`, asked for). A group that keeps (the default)
+  never holds the connection back - past its memory and disk allowance it
+  drops its own oldest - so for an application that must lose nothing and
+  have Kafka hold what it is behind by, open its group with `ON_FULL_REFUSE`,
+  best alone on its link. When the connection is behind - that group's
+  application is not taking its messages as fast as they come - the link's broker fills
   (50,000 messages) and the link **stops reading Kafka** (`waiting_for_room`)
   until there is room again: what it is behind by waits in Kafka, as lag, and
   nothing read is dropped (`when-full: wait`). Before 0.1.17 a record it
@@ -617,7 +690,8 @@ setting. A build without librdkafka refuses `--kafka`, saying so.
 ```
 
 The pipe sets `linger.ms: 5`, `compression.type: lz4` and
-`message.timeout.ms: 30000`, and for `kafka-to-mqtt` consumers
+`message.timeout.ms: 30000` (one attempt's wait: a record that times out
+while Kafka is down is kept and tried again - [when Kafka is down](#when-kafka-is-down)), and for `kafka-to-mqtt` consumers
 `session.timeout.ms: 10000` - after a restart of Kafka or of the broker,
 Kafka holds the partitions of a consumer that has gone for this long, so a
 downlink reads again within seconds rather than librdkafka's 45;
@@ -696,7 +770,7 @@ modbee-mqtt kafka status
 | `broker:` | `address`, `plain`, `port`, `tls: {port, cert, key, client-ca, client-certificates, cert-pem, key-pem, client-ca-pem}` ([below](#tls-for-mqtt)), `shards`, `memory`, `max-connections`, `max-connecting`, `max-connect-rate`, `receive-maximum`, `topic-alias-maximum`, `max-sessions`, `max-listener-connections`, `listeners: [{name, port, cert, key, client-ca, cert-pem, key-pem, client-ca-pem, client-certificates, max-connections}]` ([below](#named-listeners)), `max-session-expiry`, `connect-timeout`, `max-keepalive`, `max-packet`, `queue-bytes`, `queue-bytes-total`, `queue`, `subscriptions`, `internal-queue`, `internal-queue-bytes`, `mailbox`, `memory-limit-percent`, `batch-us`, `max-retained`, `pin-threads`, `status-every` ([sizes and safeguards](#sizes-and-safeguards)) |
 | `authentication:` | `database`: device logins in SQLite, managed live ([logins.md](logins.md)), with `username`/`password` (or `password-file`) as the admin. Without `database`: `username`/`password` and `users:` are a fixed set of logins. Any login makes logging in required. `certificate-login`: a verified client certificate logs in as the login its CN names ([logins.md](logins.md#logging-in-with-a-certificate)). `default-topics`: `all` (default) or `none` - what a database login with no rules may use ([logins.md](logins.md#what-a-device-may-do)) |
 | `authentication: authority:` | Logins decided by your application over the Application API: `timeout-ms` (2000), `stale-for` (86400 s), `cache-size`, `max-pending` ([app-api.md](app-api.md#logins-decided-by-your-application)) |
-| `api:` | The Application API: `grpc` (`unix:<path>`, `tcp://<host>:<port>`), `tls: {cert, key, client-ca}`, `token` or `token-file`, `plain` (TCP without TLS where only this machine or a private network reaches it, the token still required), `max-queued` (100000 per consumer group), `max-message-mb` (64: the largest call either way, gRPC and REST), `group-memory-mb` (an eighth of `memory`: every consumer group together), `consume-opens` and `consume-opens-per-client` (Consume streams opened a second), `memory-mb` (a quarter of `memory`, at least 32; `--api-memory-mb`: what calls in progress may hold - past it gRPC reads no more until calls end, so callers wait rather than the server holding what they send without limit; 0 no cap), `batch-us` (1000: a Consume stream waits this long for more deliveries and writes them together; 0 writes each at once), `state-directory` (`/var/lib/modbee`, where managed connections, and Kafka changes made live, are kept), `rest` (the Admin calls as JSON on the metrics listener; off loopback only with a token) ([app-api.md](app-api.md)) |
+| `api:` | The Application API: `grpc` (`unix:<path>`, `tcp://<host>:<port>`), `tls: {cert, key, client-ca}`, `token` or `token-file`, `plain` (TCP without TLS where only this machine or a private network reaches it, the token still required), `max-queued` (100000 per consumer group), `max-message-mb` (64: the largest call either way, gRPC and REST), `group-memory-mb` (an eighth of `memory`: every consumer group together), `group-disk-mb` (a tenth of the free space where sessions are kept, at most 4096: what groups past their memory share keep on disk together; 0 nothing on disk), `consume-opens` and `consume-opens-per-client` (Consume streams opened a second), `memory-mb` (a quarter of `memory`, at least 32; `--api-memory-mb`: what calls in progress may hold - past it gRPC reads no more until calls end, so callers wait rather than the server holding what they send without limit; 0 no cap), `batch-us` (1000: a Consume stream waits this long for more deliveries and writes them together; 0 writes each at once), `state-directory` (`/var/lib/modbee`, where managed connections, and Kafka changes made live, are kept), `rest` (the Admin calls as JSON on the metrics listener; off loopback only with a token) ([app-api.md](app-api.md)) |
 | `retained:` | `store` (`memory`, `file` or `kafka`), `file` (default `/var/lib/modbee/retained.db`), `save-after-ms` (60000: `file` writes the topics changed since the last save, each once, this long after the first change, and everything at a clean stop), `topic` (default `modbee-retained`), `cluster`, `kafka-load-seconds` (300: how long the start waits to read the topic back) |
 | `sessions:` | `store` (`memory` or `file`), `directory` (default `/var/lib/modbee/sessions`), `sync` (`normal` or `full`) ([docker.md](docker.md#sessions)), `write-after-ms` (5000), `write-behind-mb` (256) - see [what is written to the disk](#what-is-written-to-the-disk) |
 | `metrics:` | `enabled`, `address`, `port` (default 9464) |
@@ -842,6 +916,7 @@ held to. A setting always wins.
 | `group-queue` (`api: max-queued`) | an eighth of `memory`, 3 kB a message (as measured) | A consumer group's queue |
 | `api-memory-mb` (`api: memory-mb`) | a quarter of `memory`, at least 32 MB | What the Application API's calls in progress may hold |
 | `group-memory-mb` (`api: group-memory-mb`) | an eighth of `memory`, at least 16 MB | What every consumer group holds together, each message counted at what it costs in memory: past it a group is full, as at `group-queue` |
+| `group-disk-mb` (`api: group-disk-mb`) | a tenth of the space free where sessions are kept (`sessions: store: file`), at most 4096 MB; none without | What consumer groups that keep when full (the default) hold on disk together past their memory share - each its share (this divided among the named groups) or its own `max_disk_bytes` - past which a group drops its oldest. `0` keeps nothing on disk, for an SD card or eMMC |
 | `consume-opens`, `consume-opens-per-client` (`api:`) | 100 a second a CPU; a fifth of that a client address, at least 10 | Consume streams opened a second, the whole server's and one client's: past either an open is answered `RESOURCE_EXHAUSTED` with `retry-after-ms` |
 | `write-behind-mb` (`sessions:`) | an eighth of `memory` | Kept groups' messages waiting for the disk |
 | `authentication: authority: cache-size`, `max-pending` | a sixteenth of `memory` (256 B an answer); `max-connecting` | An authority's answers kept; logins waiting for one |
@@ -983,7 +1058,9 @@ and each Kafka mapping:
 | `modbee_kafka_mqtt_to_kafka_send_total{mapping}` | Records handed to the producer |
 | `modbee_kafka_mqtt_to_kafka_success_total{mapping}` | Acknowledged by Kafka |
 | `modbee_kafka_mqtt_to_kafka_failed_total{mapping}` | Refused by Kafka or the producer, since the server started. Why the last one failed is in `Kafka.Status` (`last_failure`, `last_failure_ms`) and `/health` (`lastFailure`), and the [diagnostics log](diagnostics.md) has a warning naming the reason (at most one a second; repeats folded together) |
-| `modbee_kafka_mqtt_to_kafka_queue_full_total{mapping}` | Of those: refused at once because the producer's queue was full - Kafka slower than the flow |
+| `modbee_kafka_mqtt_to_kafka_queue_full_total{mapping}` | Of those: refused at once because the producer's queue was full - Kafka slower than the flow, or down longer than what may be kept |
+| `modbee_kafka_mqtt_to_kafka_retried_total{mapping}` | Deliveries that failed for a reason that passes (Kafka down, a timeout) - kept and sent again, not failed ([when Kafka is down](#when-kafka-is-down)) |
+| `modbee_kafka_mqtt_to_kafka_held{mapping}` | Records kept now, to be sent again once Kafka takes them |
 | `modbee_kafka_mqtt_to_kafka_too_large_total{mapping}` | Over `max-record-bytes` |
 | `modbee_kafka_mqtt_to_kafka_latency_seconds_sum{mapping}` | Produce-to-acknowledgement time; divide by `success_total` |
 | `modbee_kafka_kafka_to_mqtt_polled_total{mapping}` | Records read |

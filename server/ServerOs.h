@@ -67,6 +67,10 @@ unsigned usableCpu(unsigned index);
 // machine's. What the server's "auto" budgets are a share of. 0: unknown.
 unsigned long long usableMemoryBytes();
 
+// The space free to this process on the file system holding `path` (or the
+// nearest folder above it that exists), in bytes. 0: unknown.
+unsigned long long freeDiskBytes(const std::string& path);
+
 // The memory this process holds now (resident). 0: unknown.
 unsigned long long residentBytes();
 

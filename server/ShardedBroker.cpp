@@ -24,6 +24,62 @@
 
 #include "WakeSignal.h"
 
+// --- Tickets (ShardTicket) ------------------------------------------------------
+
+namespace {
+thread_local ShardTicket* gTicketNow = nullptr;
+std::mutex gParkedLock;
+std::unordered_map<uint64_t, ShardTicket*> gParked;
+uint64_t gNextParked = 0;
+}  // namespace
+
+const char* const kShardTicketProperty = "modbee-ticket";
+
+ShardTicket* shardTicket() { return gTicketNow; }
+
+ShardTicketScope::ShardTicketScope(ShardTicket* ticket) : _before(gTicketNow) { gTicketNow = ticket; }
+ShardTicketScope::~ShardTicketScope() { gTicketNow = _before; }
+
+uint64_t shardTicketPark(ShardTicket* ticket) {
+    ticket->hold();
+    std::lock_guard<std::mutex> guard(gParkedLock);
+    // Numbers start somewhere no one guesses: one taken by a forged property
+    // would let a record count as safe before it is.
+    if (gNextParked == 0) {
+        uint64_t seed = 0;
+        server_os::randomBytes((uint8_t*)&seed, sizeof seed);
+        gNextParked = (seed >> 1) | 1;
+    }
+    const uint64_t number = gNextParked++;
+    gParked[number] = ticket;
+    return number;
+}
+
+ShardTicket* shardTicketTake(uint64_t number) {
+    std::lock_guard<std::mutex> guard(gParkedLock);
+    auto at = gParked.find(number);
+    if (at == gParked.end()) return nullptr;
+    ShardTicket* ticket = at->second;
+    gParked.erase(at);
+    return ticket;
+}
+
+void shardTicketDrop(const std::function<bool(ShardTicket*)>& which) {
+    std::vector<ShardTicket*> gone;
+    {
+        std::lock_guard<std::mutex> guard(gParkedLock);
+        for (auto at = gParked.begin(); at != gParked.end();) {
+            if (which(at->second)) {
+                gone.push_back(at->second);
+                at = gParked.erase(at);
+            } else {
+                ++at;
+            }
+        }
+    }
+    for (ShardTicket* ticket : gone) ticket->release();
+}
+
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>

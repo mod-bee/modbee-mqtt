@@ -161,6 +161,7 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"min-key-length", 0, true, "the shortest site key a person may type (default 16)"},
         {"api-memory-mb", 0, true, "memory the Application API's calls in progress may hold, MiB (default auto: a quarter of the memory, at least 32; 0 no cap)"},
         {"group-memory-mb", 0, true, "what every consumer group holds together, MiB; past it a group is full (default auto: an eighth of the memory; 0 no cap)"},
+        {"group-disk-mb", 0, true, "what consumer groups past their memory share keep on disk together, MiB; past it a group drops its oldest (default auto: a tenth of the free space where sessions are kept, at most 4096; 0 nothing on disk)"},
         {"consume-opens", 0, true, "Consume streams opened a second, the whole server's (default auto: 100 a CPU; 0 no limit)"},
         {"consume-opens-per-client", 0, true, "Consume streams one client address may open a second (default auto: a fifth of consume-opens, at least 10)"},
         {"group-queue", 0, true, "messages a consumer group holds (default auto: an eighth of the memory, 3 kB each)"},
@@ -381,6 +382,15 @@ void renderMetrics(void* context, std::string& out) {
         sample(out, "modbee_groups_refused_total", h.refused);
         family(out, "modbee_groups_dropped_total", "counter", "Messages groups that drop when full dropped.");
         sample(out, "modbee_groups_dropped_total", h.dropped);
+        family(out, "modbee_groups_on_disk", "gauge", "Messages groups past their memory share keep on disk now.");
+        sample(out, "modbee_groups_on_disk", h.onDisk);
+        family(out, "modbee_groups_disk_bytes", "gauge", "What groups past their memory share keep on disk now, bytes.");
+        sample(out, "modbee_groups_disk_bytes", h.diskBytes);
+        family(out, "modbee_groups_disk_limit_bytes", "gauge", "The cap on it (api.group-disk-mb); 0: nothing on disk.");
+        sample(out, "modbee_groups_disk_limit_bytes", h.diskBytesLimit);
+        family(out, "modbee_groups_dropped_oldest_total", "counter",
+               "Oldest messages groups dropped because their memory share and disk allowance were both full.");
+        sample(out, "modbee_groups_dropped_oldest_total", h.droppedOldest);
     }
     family(out, "modbee_consume_opens_refused_total", "counter",
            "Consume streams refused at open for their rate (api.consume-opens, consume-opens-per-client).");
@@ -527,6 +537,23 @@ static bool sizeFromMachine(ServerConfig& file, Sized& z, std::string& error) {
     if (autoGroupMemory) file.api.groupMemoryMb = std::max<long long>(16, (long long)((B / 8) >> 20));
     note("consumer groups together", file.api.groupMemoryMb ? std::to_string(file.api.groupMemoryMb) + " MB" : std::string("no cap"),
          autoGroupMemory);
+    // PAST THEIR MEMORY SHARE, ON DISK: a group whose application is behind
+    // or gone keeps its newest there rather than holding anything back. A
+    // tenth of the space free where the sessions are kept, at most 4 GiB -
+    // room for hours of a busy group, never the disk's last space. Groups are
+    // kept on disk only with sessions: store: file.
+    const bool groupsOnDisk = file.sessions.store == SessionStore::File;
+    const bool autoGroupDisk = file.api.groupDiskMb < 0;
+    if (!groupsOnDisk) {
+        file.api.groupDiskMb = 0;
+    } else if (autoGroupDisk) {
+        const unsigned long long freeBytes = server_os::freeDiskBytes(file.sessions.directory);
+        file.api.groupDiskMb = (long long)std::min<unsigned long long>(4096, (freeBytes / 10) >> 20);
+    }
+    if (groupsOnDisk) {
+        note("consumer groups on disk", file.api.groupDiskMb ? std::to_string(file.api.groupDiskMb) + " MB" : std::string("none"),
+             autoGroupDisk);
+    }
     const bool autoOpens = file.api.consumeOpens < 0, autoOpensClient = file.api.consumeOpensPerClient < 0;
     if (autoOpens) file.api.consumeOpens = 100ll * z.cpus;
     if (autoOpensClient) file.api.consumeOpensPerClient = std::max<long long>(10, file.api.consumeOpens / 5);
@@ -741,6 +768,7 @@ int cmdServe(int argc, char** argv) {
         !flag("group-queue", 0, 1, 100000000, file.api.maxQueued) ||
         !flag("api-memory-mb", 0, 0, 1048576, file.api.memoryMb) ||
         !flag("group-memory-mb", 0, 0, 1048576, file.api.groupMemoryMb) ||
+        !flag("group-disk-mb", 0, 0, 1LL << 30, file.api.groupDiskMb) ||
         !flag("consume-opens", 0, 0, 100000000, file.api.consumeOpens) ||
         !flag("consume-opens-per-client", 0, 0, 100000000, file.api.consumeOpensPerClient) ||
         !flag("api-batch-us", 1000, 0, 100000, file.api.batchUs) ||
@@ -1181,6 +1209,7 @@ int cmdServe(int argc, char** argv) {
         AppHubConfig h;
         h.maxQueued = (size_t)file.api.maxQueued;
         h.maxHeldBytes = file.api.groupMemoryMb > 0 ? (uint64_t)file.api.groupMemoryMb << 20 : 0;
+        h.maxDiskBytes = file.api.groupDiskMb > 0 ? (uint64_t)file.api.groupDiskMb << 20 : 0;
         h.eventsEnabled = file.events.enabled;
         // Named groups are kept wherever sessions are.
         if (file.sessions.store == SessionStore::File) {
