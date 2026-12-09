@@ -148,7 +148,6 @@ jobs:
         id: ndk
         with:
           ndk-version: r27c
-          local-cache: true
       - name: autotools, for wolfSSL's configure
         run: sudo apt-get update -qq && sudo apt-get install -y -qq autoconf automake libtool
       - name: wolfSSL, restored
@@ -180,7 +179,6 @@ jobs:
         id: ndk
         with:
           ndk-version: r27c
-          local-cache: true
       - name: autotools, for wolfSSL's configure
         run: sudo apt-get update -qq && sudo apt-get install -y -qq autoconf automake libtool
       - name: wolfSSL, restored
