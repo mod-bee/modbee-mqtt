@@ -11,14 +11,11 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
-### Fixed
+## [0.1.24]
 
-- **A wolfSSL that cannot check an IP address says so**: a client dialling a broker by its address, trusting a CA,
-  on a wolfSSL built without IP address names (`--enable-ip-alt-name`; a client-only build may leave it out) was
-  refused after the handshake as "not issued to" that address - the wrong reason, sending you to the broker's
-  certificate. It is refused before the handshake now, with what to do: build wolfSSL with it, dial a name the
-  certificate carries, or pin the key. The server's image has it (`opensslall` turns it on), and a board dials
-  TLS through its core's own engine, not wolfSSL.
+Android, and C for any language. The client and a Sparkplug B edge node behind a plain C interface, as one small
+shared library with TLS - in every release for Android's three ABIs, built and tested on an emulator by GitHub. And a
+link to a broker that sends a copy per subscription (Mosquitto) carries each message once.
 
 ### Added
 
@@ -31,7 +28,6 @@ minor version may change the API or the configuration, and says how here.
   Android 5.0 (API 21) and later ([android.md](docs/android.md)).
 
 ### Fixed
-
 - **A random session id on Android before 9**: the broker's session index took its random seed from `getrandom`,
   which Android has only from API 28; it uses `arc4random` there.
 - **A Sparkplug message reaches the application once on a link to Mosquitto**: a broker may send a message once
@@ -40,6 +36,12 @@ minor version may change the API or the configuration, and says how here.
   that too - so every birth, death and data message came to the application twice, and crossed the link twice.
   While a group's subscription, granted, covers the host's or the edge node's own, theirs is taken back (they still
   see every message); it is subscribed again, before the group's goes, once nothing covers it.
+- **A wolfSSL that cannot check an IP address says so**: a client dialling a broker by its address, trusting a CA,
+  on a wolfSSL built without IP address names (`--enable-ip-alt-name`; a client-only build may leave it out) was
+  refused after the handshake as "not issued to" that address - the wrong reason, sending you to the broker's
+  certificate. It is refused before the handshake now, with what to do: build wolfSSL with it, dial a name the
+  certificate carries, or pin the key. The server's image has it (`opensslall` turns it on), and a board dials
+  TLS through its core's own engine, not wolfSSL.
 
 ## [0.1.23]
 
@@ -1457,7 +1459,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.23...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.24...HEAD
+[0.1.24]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.23...v0.1.24
 [0.1.23]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.22...v0.1.23
 [0.1.22]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.21...v0.1.22
 [0.1.21]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.20...v0.1.21
