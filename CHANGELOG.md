@@ -11,6 +11,11 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.22]
+
+Sparkplug alias 0. A metric an edge node numbers 0 - Eclipse Tahu's Java edge node starts there - keeps its birth
+value and its data is read by that alias.
+
 ### Fixed
 
 - **A Sparkplug metric with alias 0 keeps its value and is found by its alias**: 0 is a valid alias, and Eclipse
@@ -1376,7 +1381,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.21...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.22...HEAD
+[0.1.22]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.21...v0.1.22
 [0.1.21]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.20...v0.1.21
 [0.1.20]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.19...v0.1.20
 [0.1.19]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.18...v0.1.19
