@@ -64,7 +64,7 @@ cmake -S . -B build-release-linux -G Ninja \
     -DVCPKG_OVERLAY_TRIPLETS="$PWD/.github/vcpkg-triplets" \
     -DVCPKG_TARGET_TRIPLET="$triplet" -DVCPKG_HOST_TRIPLET="$triplet" \
     -DCMAKE_EXE_LINKER_FLAGS=-static \
-    -DMQTT_BUILD_APP_API=ON -DMQTT_BUILD_EXAMPLES=OFF -DMQTT_BUILD_DEV_TESTS=OFF \
+    -DMQTT_BUILD_APP_API=ON -DMQTT_BUILD_EXAMPLES=OFF -DMQTT_BUILD_DEV_TESTS=OFF -DMQTT_BUILD_C_API=OFF \
     | tee build-release-linux.configure.txt
 # Everything, or no release: a modbee without Kafka or the API would pass
 # every test below and still not be what the release promises.
