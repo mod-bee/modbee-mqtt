@@ -56,7 +56,7 @@ size_t MqttRetainedStore::ownedBy(const std::string& owner) const {
 void MqttRetainedStore::configure(size_t maximum) {
     _owners.clear();
     _maximum = maximum;
-    std::vector<MqttRetainedMessage>().swap(_messages);
+    _messages.clear();
 #if MQTT_RETAINED_INDEX
     _indexed = maximum >= kIndexFrom;
     _index.clear();
@@ -211,8 +211,8 @@ void MqttRetainedStore::clearAll() {
 
 size_t MqttRetainedStore::count() const {
     size_t used = 0;
-    for (const MqttRetainedMessage& message : _messages) {
-        if (message.inUse()) used++;
+    for (size_t index = 0; index < _messages.size(); index++) {
+        if (_messages[index].inUse()) used++;
     }
     return used;
 }

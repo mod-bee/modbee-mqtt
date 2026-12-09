@@ -152,6 +152,17 @@ struct BrokerSection {
     // turned a server on and off every second or two. Past it in its
     // container by ten points more, the kernel's limit near, it acts at once.
     long long memoryGuardMs = 1000;
+    // HELD, NOT GROWING: after holding this long (ms) with the memory no
+    // higher, the guard lets go - retained messages and connected sessions
+    // are kept on purpose and do not drain, and a guard waiting for them held
+    // for ever - and takes hold again only once the memory grows
+    // memoryGuardRegrowPercent points past where it let go (or the container
+    // nears the kernel's limit). 0: it waits until the memory falls.
+    long long memoryGuardSteadyMs = 60000;
+    long long memoryGuardRegrowPercent = 5;
+    // Logins still let in while the guard holds, beside the server's own and
+    // every admin login: names, exactly.
+    std::vector<std::string> overloadExemptLogins;
     // Woken from idle by a message, a shard waits this long (microseconds)
     // before it works, so a pass takes what arrived meanwhile: half the CPU
     // at moderate loads for a fraction of a millisecond. 0: every message
@@ -471,6 +482,14 @@ struct ApiSection {
     bool plain = false;
     long long maxQueued = -1;            // per consumer group: past it, the group refuses; auto: an eighth of the memory, 1 kB each
     long long maxMessageMb = 64;         // the largest gRPC message a call sends or receives, MiB
+    long long memoryMb = -1;             // what calls in progress may hold (gRPC's quota), MiB; -1: a quarter of broker.memory, at least 32; 0: no quota
+    // What every consumer group holds together, MiB: past it a group is full,
+    // as at max-queued (on_full). -1: an eighth of broker.memory; 0: no cap.
+    long long groupMemoryMb = -1;
+    // Consume streams opened a second, the whole server's and one client's
+    // (its address): past them an open is answered RESOURCE_EXHAUSTED, to
+    // come back later. -1: 100 a CPU, and a fifth of that a client; 0: no limit.
+    long long consumeOpens = -1, consumeOpensPerClient = -1;
     long long batchUs = 1000;            // a Consume stream's sender waits this long (us) for more before it writes
     std::string stateDirectory = "/var/lib/modbee";   // managed connections are kept here
     // The REST surface, /v1/..., on the metrics listener: off a loopback

@@ -892,6 +892,13 @@ public:
     // How long since a proof last came back (or since this session began):
     // a link that is slow still proves; one that is dead does not.
     mq_time_t replaySilentMs() const { return mq_elapsed(_replayProvedAt, mq_millis()); }
+    // How long the probe on its way has waited for its answer (0: none on its
+    // way) - the link's lag now, everything written before it ahead of it.
+    // replayOldestMs() stops saying so once the window is full: its oldest
+    // entries go to make room, and what is left is always young.
+    mq_time_t replayProbeWaitingMs() const {
+        return _replayProbeInFlight ? mq_elapsed(_replayProbedAt, mq_millis()) : 0;
+    }
     // How often to prove delivery while values are held; 0 (the default)
     // means half the keepalive.
     void replayProbe(mq_time_t milliseconds) { _replayProbeEvery = milliseconds; }

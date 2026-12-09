@@ -30,6 +30,7 @@
 #include "SessionKeeper.h"
 #include "DiagnosticsLog.h"
 #include "ServerOs.h"
+#include "MemoryGuard.h"
 
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -150,12 +151,19 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"batch-us", 0, true, "woken from idle, a shard waits this long (us) so a pass takes several messages (default 200; 0: lowest latency, most CPU)"},
         {"memory-limit-percent", 0, true, "past this percent of the memory it may use, take nothing new in until 10 points under (default 85, 0 off)"},
         {"memory-guard-ms", 0, true, "how long the memory stays past the guard (or under it again) before it acts (default 1000)"},
+        {"memory-guard-steady-ms", 0, true, "held this long with the memory not growing, the guard lets go (default 60000, 0 never)"},
+        {"memory-guard-regrow-percent", 0, true, "after letting go of held memory, it takes hold again this many points higher (default 5)"},
+        {"overload-exempt-login", 0, true, "a login still let in while the guard holds, beside admins (repeat for more)"},
         {"max-retained", 0, true, "retained topics kept, whole server (default auto: a sixteenth of the memory)"},
         {"max-session-expiry", 0, true, "the longest a disconnected session is kept, seconds (default 3600)"},
         {"connect-timeout", 0, true, "seconds a connection has to send its CONNECT, TLS included (default 10)"},
         {"max-sessions-per-login", 0, true, "sessions one login may hold, per shard (default 0: no limit)"},
         {"min-key-length", 0, true, "the shortest site key a person may type (default 16)"},
-        {"group-queue", 0, true, "messages a consumer group holds (default auto: an eighth of the memory, 1 kB each)"},
+        {"api-memory-mb", 0, true, "memory the Application API's calls in progress may hold, MiB (default auto: a quarter of the memory, at least 32; 0 no cap)"},
+        {"group-memory-mb", 0, true, "what every consumer group holds together, MiB; past it a group is full (default auto: an eighth of the memory; 0 no cap)"},
+        {"consume-opens", 0, true, "Consume streams opened a second, the whole server's (default auto: 100 a CPU; 0 no limit)"},
+        {"consume-opens-per-client", 0, true, "Consume streams one client address may open a second (default auto: a fifth of consume-opens, at least 10)"},
+        {"group-queue", 0, true, "messages a consumer group holds (default auto: an eighth of the memory, 3 kB each)"},
         {"api-batch-us", 0, true, "a Consume stream waits this long (us) for more deliveries before it writes (default 1000; 0: at once)"},
         {"write-after-ms", 0, true, "a group's message or an edge node's value is written once unconfirmed this long (default 5000; sync full: at once)"},
         {"write-behind-mb", 0, true, "group messages waiting for the disk past which groups take no more, MB (default auto: an eighth of the memory)"},
@@ -192,6 +200,7 @@ struct MetricsSources {
 #endif
 #if defined(MODBEE_HAVE_APP_API)
     AppConnections* connections = nullptr;
+    AppHub* hub = nullptr;
 #endif
 };
 
@@ -255,6 +264,12 @@ void renderMemoryMetrics(const MetricsSources& sources, std::string& out) {
     sample(out, "modbee_overloaded", sources.server->overloaded() ? 1 : 0);
     family(out, "modbee_overload_episodes_total", "counter", "Times the memory guard has taken hold.");
     sample(out, "modbee_overload_episodes_total", sources.server->overloadEpisodes());
+    family(out, "modbee_connections_counted", "gauge",
+           "Connections counted against max-connections, every shard together (those being refused included).");
+    sample(out, "modbee_connections_counted", sources.server->liveConnections());
+    family(out, "modbee_overload_steady_releases_total", "counter",
+           "Times the guard let go of memory held and not growing (memory-guard-steady-ms).");
+    sample(out, "modbee_overload_steady_releases_total", sources.server->steadyReleases());
     family(out, "modbee_queued_messages", "gauge", "Messages held for sessions now, every session together.");
     sample(out, "modbee_queued_messages", s.total.queuedMessages);
     family(out, "modbee_queued_bytes", "gauge", "Bytes held for sessions now.");
@@ -353,6 +368,23 @@ void renderMetrics(void* context, std::string& out) {
     renderMemoryMetrics(sources, out);
 #if defined(MODBEE_HAVE_APP_API)
     if (sources.connections) renderConnectionMetrics(*sources.connections, out);
+    if (sources.hub) {
+        const AppHubStatus h = sources.hub->status();
+        family(out, "modbee_groups_held_bytes", "gauge", "What every consumer group holds together, in memory.");
+        sample(out, "modbee_groups_held_bytes", h.heldBytes);
+        family(out, "modbee_groups_held_limit_bytes", "gauge", "The cap on it (api.group-memory-mb); 0: none.");
+        sample(out, "modbee_groups_held_limit_bytes", h.heldBytesLimit);
+        family(out, "modbee_groups_full_by_bytes_total", "counter",
+               "Messages a group refused or dropped because every group together held its cap.");
+        sample(out, "modbee_groups_full_by_bytes_total", h.fullByBytes);
+        family(out, "modbee_groups_refused_total", "counter", "Messages groups that refuse when full refused.");
+        sample(out, "modbee_groups_refused_total", h.refused);
+        family(out, "modbee_groups_dropped_total", "counter", "Messages groups that drop when full dropped.");
+        sample(out, "modbee_groups_dropped_total", h.dropped);
+    }
+    family(out, "modbee_consume_opens_refused_total", "counter",
+           "Consume streams refused at open for their rate (api.consume-opens, consume-opens-per-client).");
+    sample(out, "modbee_consume_opens_refused_total", ApiServer::consumeOpensRefused());
 #endif
 #if defined(MODBEE_HAVE_KAFKA)
     if (sources.pipe) renderKafkaMetrics(sources.pipe->status(), out);
@@ -392,6 +424,14 @@ static std::string bytesText(unsigned long long n) {
     return text;
 }
 
+// WHAT THINGS COST, measured at a stress test's limit (1 GB, two shards): a
+// connection served plain once messages flow to it, one over TLS, a retained
+// topic with its message, a message held by a consumer group.
+constexpr unsigned long long kConnectionBytes = 17ull << 10;
+constexpr unsigned long long kConnectionTlsBytes = 48ull << 10;
+constexpr unsigned long long kRetainedBytes = 850;
+constexpr unsigned long long kGroupMessageBytes = 3072;
+
 static bool sizeFromMachine(ServerConfig& file, Sized& z, std::string& error) {
     BrokerSection& b = file.broker;
     z.cpus = server_os::usableCpus();
@@ -420,11 +460,20 @@ static bool sizeFromMachine(ServerConfig& file, Sized& z, std::string& error) {
         z.chosen.push_back(what + " " + value + (automatic ? "" : " (set)"));
     };
 
-    // Connections: 16 kB each (a TLS one, its buffers and queue, on average),
-    // within the open files - 256 kept for the server's own (its databases,
-    // logs, the API, Kafka).
+    // CONNECTIONS, at what one costs - measured at a stress test's limit: about
+    // 17 kB served plain once messages flow to it (its slot, its buffers and
+    // its first block of deliveries, about 10 kB in the server, and the
+    // kernel's socket besides), about 48 kB over TLS (the engine's state on top)
+    // - with HALF the memory for them. A connection cannot be shed in a hurry
+    // the way a queued message is dropped, so the other half is kept for what
+    // can be (queues, retained messages, groups) and for the server itself.
+    // Sized at 16 kB with all of the memory, 50,000 subscribers took a 1 GB
+    // server past its limit within a second of their first messages. Within
+    // the open files too - 256 kept for the server's own (its databases, logs,
+    // the API, Kafka).
+    const unsigned long long perConnection = b.tls ? kConnectionTlsBytes : kConnectionBytes;
     const bool autoConnections = b.maxConnections < 0, autoListeners = b.maxListenerConnections < 0;
-    if (autoConnections) b.maxConnections = clamp(B / 16384, 64, 100000000);
+    if (autoConnections) b.maxConnections = clamp(B / 2 / perConnection, 64, 100000000);
     if (autoListeners) b.maxListenerConnections = std::max<long long>(100, b.maxConnections / 10);
     if (z.openFiles != 0) {
         const long long room = std::max<long long>(64, (long long)z.openFiles - 256);
@@ -463,8 +512,28 @@ static bool sizeFromMachine(ServerConfig& file, Sized& z, std::string& error) {
     if (autoInternal) b.internalQueueBytes = (long long)std::max<unsigned long long>(B / 4, 16ull << 20);
     note("queued for the server's own", bytesText((unsigned long long)b.internalQueueBytes), autoInternal);
     const bool autoGroups = file.api.maxQueued < 0;
-    if (autoGroups) file.api.maxQueued = clamp(B / 8 / 1024, 1000, 100000000);
+    // 3 kB a held message, as measured (a Sparkplug DDATA of 11 metrics held by
+    // a group): sized at 1 kB, two full groups took a 1 GB server past its limit.
+    if (autoGroups) file.api.maxQueued = clamp(B / 8 / 3072, 1000, 100000000);
     note("a group's queue", std::to_string(file.api.maxQueued), autoGroups);
+    const bool autoApiMemory = file.api.memoryMb < 0;
+    if (autoApiMemory) file.api.memoryMb = (long long)(std::max<unsigned long long>(B / 4, 32ull << 20) >> 20);
+    note("API calls in progress", file.api.memoryMb ? std::to_string(file.api.memoryMb) + " MB" : std::string("no cap"),
+         autoApiMemory);
+    // EVERY CONSUMER GROUP TOGETHER, in bytes as well as each in messages: two
+    // groups an application had stopped reading filled to their message caps
+    // and took a 1 GB server past its memory.
+    const bool autoGroupMemory = file.api.groupMemoryMb < 0;
+    if (autoGroupMemory) file.api.groupMemoryMb = std::max<long long>(16, (long long)((B / 8) >> 20));
+    note("consumer groups together", file.api.groupMemoryMb ? std::to_string(file.api.groupMemoryMb) + " MB" : std::string("no cap"),
+         autoGroupMemory);
+    const bool autoOpens = file.api.consumeOpens < 0, autoOpensClient = file.api.consumeOpensPerClient < 0;
+    if (autoOpens) file.api.consumeOpens = 100ll * z.cpus;
+    if (autoOpensClient) file.api.consumeOpensPerClient = std::max<long long>(10, file.api.consumeOpens / 5);
+    note("Consume opens", file.api.consumeOpens ? std::to_string(file.api.consumeOpens) + "/s, " +
+                                                     std::to_string(file.api.consumeOpensPerClient) + "/s a client"
+                                               : std::string("no limit"),
+         autoOpens && autoOpensClient);
     const bool autoBehind = file.sessions.writeBehindMb < 0;
     if (autoBehind) file.sessions.writeBehindMb = std::max<long long>(16, (long long)((B / 8) >> 20));
     note("write-behind", std::to_string(file.sessions.writeBehindMb) + " MB", autoBehind);
@@ -479,10 +548,37 @@ static bool sizeFromMachine(ServerConfig& file, Sized& z, std::string& error) {
     const bool autoReplay = file.sparkplug.replayWindowMax == 0;
     if (autoReplay) file.sparkplug.replayWindowMax = (long long)std::max<unsigned long long>(4096, B / 64 / 40);
     note("replay window", std::to_string(file.sparkplug.replayWindowMax) + " values", autoReplay);
+
+    // A LIMIT SET PAST THE MEMORY is taken - the memory guard holds before it
+    // is reached - but said, with what it would take: 5,000,000 retained
+    // topics set on a 1 GB server took it to its guard at a million, silently.
+    const auto past = [&](const char* what, long long value, unsigned long long each, bool automatic) {
+        if (automatic || value <= 0 || each == 0) return;
+        const unsigned long long needs = (unsigned long long)value * each;
+        if (needs <= B) return;
+        z.warnings.push_back(std::string(what) + " " + std::to_string(value) + " could take about " + bytesText(needs) +
+                             ", more than the " + bytesText(B) +
+                             " this server may use: the memory guard will hold before it is reached");
+    };
+    past("max-connections", b.maxConnections, perConnection, autoConnections);
+    past("max-retained", b.maxRetained, std::max<unsigned long long>(kRetainedBytes, 216ull * shards + 512), autoRetained);
+    past("queue-bytes-total", b.queueBytesTotal, 1, autoQueued);
+    past("internal-queue-bytes", b.internalQueueBytes, 1, autoInternal);
+    past("group-queue", file.api.maxQueued, kGroupMessageBytes, autoGroups);
+    past("write-behind-mb", file.sessions.writeBehindMb, 1ull << 20, autoBehind);
     return true;
 }
 
 int cmdServe(int argc, char** argv) {
+#if defined(__GLIBC__)
+    // A BLOCK OF 256 kB OR MORE HAS A MAPPING OF ITS OWN, and freeing it gives
+    // it back to the system at once. glibc raises that threshold by itself
+    // after each such block is freed, and then keeps the next ones on its heap -
+    // where a burst's blocks stayed, the server over its memory guard with
+    // nothing to do. (musl, the release binaries' C library, returns them by
+    // itself.)
+    mallopt(M_MMAP_THRESHOLD, 256 * 1024);
+#endif
     const std::vector<ArgSpec>& specs = serveSpecs();
     Args args;
     if (!args.parse(argc, argv, 2, specs)) {
@@ -634,6 +730,8 @@ int cmdServe(int argc, char** argv) {
         !flag("mailbox", 262144, 4096, 1LL << 28, b.mailbox) ||
         !flag("memory-limit-percent", 85, 0, 99, b.memoryLimitPercent) ||
         !flag("memory-guard-ms", 1000, 0, 600000, b.memoryGuardMs) ||
+        !flag("memory-guard-steady-ms", 60000, 0, 86400000, b.memoryGuardSteadyMs) ||
+        !flag("memory-guard-regrow-percent", 5, 1, 99, b.memoryGuardRegrowPercent) ||
         !flag("batch-us", 200, 0, 100000, b.batchUs) ||
         !flag("max-retained", 0, 0, 100000000, retained) ||
         !flag("max-session-expiry", 3600, 0, 4294967295LL, b.maxSessionExpiry) ||
@@ -641,6 +739,10 @@ int cmdServe(int argc, char** argv) {
         !flag("max-sessions-per-login", 0, 0, 1000000, perLogin) ||
         !flag("min-key-length", 16, 8, 1024, file.authentication.minKeyLength) ||
         !flag("group-queue", 0, 1, 100000000, file.api.maxQueued) ||
+        !flag("api-memory-mb", 0, 0, 1048576, file.api.memoryMb) ||
+        !flag("group-memory-mb", 0, 0, 1048576, file.api.groupMemoryMb) ||
+        !flag("consume-opens", 0, 0, 100000000, file.api.consumeOpens) ||
+        !flag("consume-opens-per-client", 0, 0, 100000000, file.api.consumeOpensPerClient) ||
         !flag("api-batch-us", 1000, 0, 100000, file.api.batchUs) ||
         !flag("write-after-ms", 5000, 0, 3600000, file.sessions.writeAfterMs) ||
         !flag("replay-window-max", 0, 0, 1LL << 32, file.sparkplug.replayWindowMax) ||
@@ -653,6 +755,7 @@ int cmdServe(int argc, char** argv) {
         std::fprintf(stderr, "modbee-mqtt serve: %s\n", args.error().c_str());
         return 2;
     }
+    for (const std::string& login : args.all("overload-exempt-login")) b.overloadExemptLogins.push_back(login);
     b.port = (uint16_t)port;
     b.tlsPort = (uint16_t)tlsPort;
     b.shards = (size_t)shards;
@@ -1077,6 +1180,7 @@ int cmdServe(int argc, char** argv) {
     if (!file.api.grpc.empty()) {
         AppHubConfig h;
         h.maxQueued = (size_t)file.api.maxQueued;
+        h.maxHeldBytes = file.api.groupMemoryMb > 0 ? (uint64_t)file.api.groupMemoryMb << 20 : 0;
         h.eventsEnabled = file.events.enabled;
         // Named groups are kept wherever sessions are.
         if (file.sessions.store == SessionStore::File) {
@@ -1095,6 +1199,25 @@ int cmdServe(int argc, char** argv) {
     (void)internalLogin; // only the Application API's connections log in with it
 #endif
     if (!extensions.empty()) config.extension = &extensions;
+    // WHO STILL GETS IN while the memory guard holds: the server's own login,
+    // the file's admin, any login named in broker.overload-exempt-logins, and
+    // every enabled admin login in the login database (read on the shard's
+    // own thread, from its own reader) - to clear what holds the memory.
+    {
+        std::vector<std::string> exempt = b.overloadExemptLogins;
+        exempt.push_back(internalUser);
+        if (file.authentication.hasAdmin && !file.authentication.accounts.empty()) {
+            exempt.push_back(file.authentication.accounts[0].username);
+        }
+        AuthGate* const admins = gate.get();
+        config.overloadExempt = [exempt, admins](uint32_t shard, const std::string& login) {
+            for (const std::string& name : exempt) {
+                if (name == login) return true;
+            }
+            AuthUser user;
+            return admins != nullptr && admins->store().getUser(shard, login, user) && user.admin && user.enabled;
+        };
+    }
 
     cliInstallSignalHandlers();
 #if defined(SIGHUP)
@@ -1133,6 +1256,9 @@ int cmdServe(int argc, char** argv) {
         c.token = file.api.token;
         c.plainTcp = file.api.plain;
         c.maxMessageBytes = (int)(file.api.maxMessageMb << 20);
+        c.memoryQuotaBytes = file.api.memoryMb > 0 ? (size_t)file.api.memoryMb << 20 : 0;
+        c.consumeOpensPerSecond = (uint32_t)std::max<long long>(0, file.api.consumeOpens);
+        c.consumeOpensPerClient = (uint32_t)std::max<long long>(0, file.api.consumeOpensPerClient);
         c.sendGatherMicros = (uint32_t)file.api.batchUs;
         std::string why;
         if (!read) why = "api: a tls file could not be read";
@@ -1318,6 +1444,7 @@ int cmdServe(int argc, char** argv) {
     sources.memoryBudget = sized.budget;
 #if defined(MODBEE_HAVE_APP_API)
     sources.connections = connections.get();
+    sources.hub = hub.get();
 #endif
 #if defined(MODBEE_HAVE_KAFKA)
     sources.pipe = pipe.get();
@@ -1370,58 +1497,72 @@ int cmdServe(int argc, char** argv) {
     // acts, under it again as long before it lets go. Each sample over (or
     // under) counts; one the other way starts the count again. Its container
     // ten points further past - the kernel's limit near - acts at once.
-    const long long guardSamples = std::max<long long>(1, (file.broker.memoryGuardMs + 199) / 200);
-    long long overFor = 0, underFor = 0;
+    // Its decisions: server/MemoryGuard.h - sustained, not a moment; and it
+    // lets go of memory held and not growing (memory-guard-steady-ms), taking
+    // hold again memory-guard-regrow-percent points past where it let go.
+    MemoryGuardSettings guardSettings;
+    guardSettings.percent = guardPercent > 0 && memoryBudget > 0 ? (unsigned long long)guardPercent : 0;
+    guardSettings.sustainSamples = std::max<long long>(1, (file.broker.memoryGuardMs + 199) / 200);
+    guardSettings.steadySamples =
+        file.broker.memoryGuardSteadyMs > 0 ? std::max<long long>(1, (file.broker.memoryGuardSteadyMs + 199) / 200) : 0;
+    guardSettings.regrow = (unsigned long long)std::max<long long>(1, file.broker.memoryGuardRegrowPercent);
+    MemoryGuard guard(guardSettings);
     uint64_t refusedBefore = 0;
     while (!cliStopRequested()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        if (guardPercent > 0 && memoryBudget > 0) {
+        if (guardSettings.percent != 0) {
             unsigned long long held = server_os::residentBytes();
             unsigned long long percent = held * 100 / memoryBudget;
             unsigned long long boxUsed = 0, boxLimit = 0, boxPercent = 0;
             if (server_os::containerMemory(boxUsed, boxLimit) && boxLimit != 0) boxPercent = boxUsed * 100 / boxLimit;
-            unsigned long long worst = std::max(percent, boxPercent);
-            if (!server.overloaded()) {
-                underFor = 0;
-                overFor = worst >= (unsigned long long)guardPercent ? overFor + 1 : 0;
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
-                // What the allocator holds free goes back first: it may be all of it.
-                if (overFor == 1 && percent >= (unsigned long long)guardPercent) {
-                    malloc_trim(0);
-                    held = server_os::residentBytes();
-                    percent = held * 100 / memoryBudget;
-                    worst = std::max(percent, boxPercent);
-                    if (worst < (unsigned long long)guardPercent) overFor = 0;
-                }
+            // What the allocator holds free goes back first: it may be all of it.
+            if (guard.firstPast(percent, boxPercent) && percent >= guard.armedAt()) {
+                malloc_trim(0);
+                held = server_os::residentBytes();
+                percent = held * 100 / memoryBudget;
+            }
 #endif
-                const bool atOnce = boxPercent >= (unsigned long long)guardPercent + 10;
-                if (overFor >= guardSamples || (overFor > 0 && atOnce)) {
-                    server.overloaded(true);
-                    refusedBefore = server.status().total.overloadRefused;
-                    if (percent >= boxPercent) {
-                        diagnostics::error("server", "OVERLOADED: %llu MB held, %llu%% of the %llu MB it may use - taking nothing new in "
-                                           "(new connections wait, publishes are refused 0x97 or dropped at QoS 0, SetValues "
-                                           "refused) until under %lld%%\n",
-                                           held >> 20, percent, memoryBudget >> 20, guardPercent - 10);
-                    } else {
-                        diagnostics::error("server", "OVERLOADED: its container uses %llu MB, %llu%% of its %llu MB limit (this server "
-                                           "%llu MB of it) - taking nothing new in (new connections wait, publishes are refused "
-                                           "0x97 or dropped at QoS 0, SetValues refused) until under %lld%%, so the kernel kills "
-                                           "nothing\n",
-                                           boxUsed >> 20, boxPercent, boxLimit >> 20, held >> 20, guardPercent - 10);
-                    }
+            switch (guard.sample(percent, boxPercent)) {
+            case MemoryGuard::Act::TakeHold:
+                server.overloaded(true);
+                refusedBefore = server.status().total.overloadRefused;
+                if (percent >= boxPercent) {
+                    diagnostics::error("server", "OVERLOADED: %llu MB held, %llu%% of the %llu MB it may use - taking nothing new in "
+                                       "(new connections refused 0x97, publishes refused 0x97 or dropped at QoS 0, "
+                                       "SetValues refused; the server's own and admin logins still taken) until under "
+                                       "%lld%%\n",
+                                       held >> 20, percent, memoryBudget >> 20, guardPercent - 10);
+                } else {
+                    diagnostics::error("server", "OVERLOADED: its container uses %llu MB, %llu%% of its %llu MB limit (this server "
+                                       "%llu MB of it) - taking nothing new in (new connections refused 0x97, publishes "
+                                       "refused 0x97 or dropped at QoS 0, SetValues refused; the server's own and admin "
+                                       "logins still taken) until under %lld%%, so the kernel kills nothing\n",
+                                       boxUsed >> 20, boxPercent, boxLimit >> 20, held >> 20, guardPercent - 10);
                 }
-            } else {
-                overFor = 0;
-                underFor = worst + 10 < (unsigned long long)guardPercent ? underFor + 1 : 0;
-                if (underFor >= guardSamples) {
-                    server.overloaded(false);
-                    diagnostics::warning("server", "no longer overloaded: %llu MB held (%llu%%), its container at %llu%% - taking "
-                                         "connections and publishes again; %llu publish(es) and value(s) were refused or "
-                                         "dropped meanwhile\n",
-                                         held >> 20, percent, boxPercent,
-                                         (unsigned long long)(server.status().total.overloadRefused - refusedBefore));
-                }
+                break;
+            case MemoryGuard::Act::LetGo:
+                server.overloaded(false);
+                diagnostics::warning("server", "no longer overloaded: %llu MB held (%llu%%), its container at %llu%% - taking "
+                                     "connections and publishes again; %llu connection(s), publish(es) and value(s) "
+                                     "were refused or dropped meanwhile\n",
+                                     held >> 20, percent, boxPercent,
+                                     (unsigned long long)(server.status().total.overloadRefused - refusedBefore));
+                break;
+            case MemoryGuard::Act::LetGoSteady:
+                server.overloaded(false);
+                server.noteSteadyRelease();
+                diagnostics::warning("server", "the memory guard lets go: %llu MB held (%llu%%, its container at %llu%%) "
+                                     "and not growing for %lld s - what holds it is kept on purpose (retained "
+                                     "messages, connected sessions), not a load still arriving. It takes hold again "
+                                     "past %llu%%; %llu connection(s), publish(es) and value(s) were refused or "
+                                     "dropped meanwhile\n",
+                                     held >> 20, percent, boxPercent, (long long)(file.broker.memoryGuardSteadyMs / 1000),
+                                     guard.armedAt(),
+                                     (unsigned long long)(server.status().total.overloadRefused - refusedBefore));
+                break;
+            case MemoryGuard::Act::None:
+                break;
             }
         }
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))

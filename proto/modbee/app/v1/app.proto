@@ -445,6 +445,7 @@ message GroupInfo {
   // When the broker took the oldest message the group holds - waiting, assigned or not yet acknowledged (ms since
   // 1970 UTC); 0 when it holds none. How far behind its application is, in time.
   int64 oldest_ms = 9;
+  uint64 queued_bytes = 10;        // what it holds, in memory (every group together: Admin.Stats groups_held_bytes)
 }
 message RefusedSubscription {
   string filter = 1;
@@ -1685,4 +1686,11 @@ message StatsReply {
   uint64 authority_expired_waiting = 36;
   uint32 authority_answer_p50_us = 37;
   uint32 authority_answer_p99_us = 38;
+  // Consumer groups, every one together: what they hold in memory, the cap on it (api.group-memory-mb; 0: none), and
+  // messages refused or dropped because it was full. And Consume streams refused at open for their rate
+  // (api.consume-opens, consume-opens-per-client).
+  uint64 groups_held_bytes = 39;
+  uint64 groups_held_limit = 40;
+  uint64 groups_full_by_bytes = 41;
+  uint64 consume_opens_refused = 42;
 }

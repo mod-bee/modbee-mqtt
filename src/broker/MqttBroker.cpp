@@ -159,6 +159,8 @@ void MqttBrokerConnection::recycle() {
     parkedConnect.clear();
     pool = nullptr;
     pooled = false;
+    overloadExempt = false;
+    overCap = false;
 #endif
 }
 
@@ -1366,7 +1368,7 @@ bool MqttBroker::adopt(MqttTransport& transport, MqttListener* origin,
     // Through a listener with its own pool: counted there already, by the
     // broker that accepted it, and served from the slots kept for such.
     MqttConnectionPool* const pool = origin != nullptr ? origin->connectionPool() : nullptr;
-    MqttBrokerConnection* slot = pool != nullptr ? freeConnection(true) : freeConnection();
+    MqttBrokerConnection* slot = pool != nullptr ? freeConnection(true) : freeConnection(false, true);
     if (slot == nullptr) return false;
 
     slot->recycle();
@@ -1399,7 +1401,7 @@ bool MqttBroker::adopt(MqttTransport& transport, MqttListener* origin,
         slot->pooled = true;
         if (!slot->refuseOnly) _pooledConnections++;
     } else {
-        _liveConnections++;
+        _liveConnections++;           // the server's count kept its place (uncount())
         if (origin != nullptr && origin->isSecure()) _secureConnections++;
     }
     _status.adopted++;
@@ -1531,7 +1533,7 @@ void MqttBroker::poll() {
     _status.connections = liveConnections;
 }
 
-MqttBrokerConnection* MqttBroker::freeConnection(bool pooled) {
+MqttBrokerConnection* MqttBroker::freeConnection(bool pooled, bool handedOver) {
     // The serving slots first. _connections holds maxConnections + 1; the last
     // is the reserve and is never handed out for ordinary service.
     const size_t serving = _connections.size() > 0 ? _connections.size() - 1 : 0;
@@ -1545,8 +1547,10 @@ MqttBrokerConnection* MqttBroker::freeConnection(bool pooled) {
     // A listener's own pool is not limited by maxConnections, only by the
     // slots kept for such listeners (listenerRoom) - and the broker's own
     // connections never take those.
+    // One handed over by another shard was counted when it was let in: the
+    // server's cap is not asked again (it is uncounted there as it comes).
     const bool allowed = pooled ? _pooledConnections < _config.listenerRoom
-                                : _liveConnections < _config.maxConnections;
+                                : _liveConnections < _config.maxConnections && (handedOver || !serverFull());
     while (allowed && !_freeConnections.empty()) {
         const uint32_t index = _freeConnections.back();
         if (index < serving && !_connections[index].inUse()) {
@@ -1556,9 +1560,10 @@ MqttBrokerConnection* MqttBroker::freeConnection(bool pooled) {
         _freeConnections.pop_back();     // stale - never expected, and harmless
     }
     // Every slot built is taken, and the limit allows more: the next block.
-    if (allowed && growConnections()) return freeConnection(pooled);
+    if (allowed && growConnections()) return freeConnection(pooled, handedOver);
 #else
     (void)pooled;
+    (void)handedOver;
     for (size_t index = 0; index < serving; index++) {
         if (!_connections[index].inUse()) {
             _connections[index].refuseOnly = false;
@@ -1623,7 +1628,12 @@ void MqttBroker::uncount(MqttBrokerConnection& connection, bool closed) {
             if (closed) connection.pool->give();
         }
     } else {
-        if (_liveConnections > 0) _liveConnections--;
+        // HANDED ON, IT KEEPS ITS PLACE in the server's count: given up here
+        // and taken there, another could take it in between - two shards
+        // under a storm held 24 more than the cap. The broker that takes it
+        // counts only its own (adopt()); one that cannot gives the place back.
+        if (closed) uncountLive();
+        else if (_liveConnections > 0) _liveConnections--;
         if (connection.origin != nullptr && connection.origin->isSecure() && _secureConnections > 0) {
             _secureConnections--;
         }
@@ -1647,8 +1657,11 @@ MqttBrokerConnection* MqttBroker::refusingSlot() {
 
 void MqttBroker::acceptNew() {
 #if defined(MQTT_PLATFORM_HOST)
-    // Overloaded: new connections wait in the kernel's backlog until it passes.
-    if (_overload != nullptr && _overload->load(std::memory_order_relaxed)) return;
+    // OVERLOADED, NEW CONNECTIONS ARE STILL TAKEN - to be answered at their
+    // CONNECT (handleConnect: 0x97 or 0x03, unless the guard lets them in).
+    // They were left in the kernel's backlog until it passed: a client saw a
+    // timeout and no reason, and an admin could not get in to clear what held
+    // the memory - while it held for ever, the server was locked out.
     // Held by the accept limit: the broker's own listeners wait; one with its
     // own pool (a named listener) is not paced, and goes on.
     bool mainHeld = false;
@@ -1807,7 +1820,17 @@ void MqttBroker::acceptNew() {
             _status.accepted++;
 #if defined(MQTT_PLATFORM_HOST)
             if (pool == nullptr) {
+                // THE SERVER'S CAP, exactly: the count taken first, and a
+                // connection that finds it past the cap (another shard took
+                // the last place meanwhile) is only told so.
+                const size_t cap = _sharedCap != nullptr ? _sharedCap->load(std::memory_order_relaxed) : 0;
                 _liveConnections++;
+                const size_t before =
+                    _sharedLive != nullptr ? _sharedLive->fetch_add(1, std::memory_order_relaxed) : 0;
+                if (cap != 0 && before >= cap) {
+                    slot->refuseOnly = true;
+                    slot->overCap = true;
+                }
                 if (listener->isSecure()) _secureConnections++;
             }
             if (_eventDriven) {
@@ -1992,11 +2015,13 @@ void MqttBroker::serviceConnection(MqttBrokerConnection& connection) {
         // session lives on, so every byte read so far - the CONNECT and
         // anything pipelined behind it - is kept, in case the connection has
         // to move to that broker along with them.
-        // Not one taken only to be told its listener is full: that is
-        // answered here, where its pool was found full.
+        // Not one taken only to be told it is full - its listener's pool, or
+        // the whole server: that is answered here, where it was found full
+        // (handed over, the next broker would have let it in). One on this
+        // broker's reserve goes on to its own: that one may have room.
         const bool placing = _onPlace != nullptr && !connection.connectSeen &&
                              header.type == MQ_PKT_CONNECT &&
-                             !(connection.pool != nullptr && connection.refuseOnly);
+                             !(connection.pool != nullptr && connection.refuseOnly) && !connection.overCap;
         if (placing) {
             _handOffBytes.assign(connection.link.rawPacket(),
                                  connection.link.rawPacket() + connection.link.buffered());
@@ -2807,6 +2832,31 @@ void MqttBroker::handleConnect(MqttBrokerConnection& connection,
     connection.cleanStart = request.cleanStart;
 
     const bool isV5 = connection.version == MqttVersion::V5;
+
+#if defined(MQTT_PLATFORM_HOST)
+    // OVER THE MEMORY GUARD (watchOverload): answered now, with a reason -
+    // 0x97 Quota exceeded at 5.0, 0x03 Server unavailable at 3.1.1 - and
+    // closed. Not the server's own connections (a listener that takes one
+    // login only), and not a login the guard lets in (an admin's tools, to
+    // clear what holds the memory). Its login is checked as ever after this.
+    if (_overload != nullptr && _overload->load(std::memory_order_relaxed)) {
+        const bool own = connection.origin != nullptr && connection.origin->onlyLogin() != nullptr;
+        const bool exempt = request.hasUserName && _overloadExempt != nullptr &&
+                            _overloadExempt(_overloadExemptContext, request.userName);
+        if (!own && !exempt) {
+            const uint8_t code = isV5 ? MQ_REASON_QUOTA_EXCEEDED : MQ_RETURN_SERVER_UNAVAILABLE;
+            sendConnAck(connection, code, false, nullptr);
+            _status.refused++;
+            _status.overloadRefused++;
+            refusalEvent(MqttBrokerClientEventKind::ConnectRefused, request.clientId,
+                         request.hasUserName ? request.userName : MqttSpan(), MqttSpan(), MQ_REASON_QUOTA_EXCEEDED,
+                         &connection, mq_topicSpan("why:the server is over its memory guard"));
+            closeConnection(connection, code, false, false);
+            return;
+        }
+        connection.overloadExempt = exempt;
+    }
+#endif
 
     // [V5:MQTT-4.12.0-1] "If the Server does not support the Authentication
     // Method supplied by the Client, it MAY send a CONNACK with a Reason Code
@@ -4311,7 +4361,12 @@ void MqttBroker::handlePublish(MqttBrokerConnection& connection,
     // at 3.1.1, which has no reason code, the connection is closed and the
     // client sends it again when it is back (no Will: it did nothing wrong).
     // QoS 0: dropped. Every one counted.
-    if (_overload != nullptr && _overload->load(std::memory_order_relaxed)) {
+    // Taken all the same: a login the guard let in (an admin clearing what
+    // holds the memory), and a retained topic deleted (an empty retained
+    // message), which only gives memory back.
+    const bool freesMemory = message.retain && message.payload.length == 0;
+    if (_overload != nullptr && _overload->load(std::memory_order_relaxed) && !connection.overloadExempt &&
+        !freesMemory) {
         _status.overloadRefused++;
         if (message.qos == MQ_QOS_0) return;
         if (isV5) {

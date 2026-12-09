@@ -82,6 +82,45 @@ struct MqttRetainedMessage {
     bool inUse() const { return !topic.empty(); }
 };
 
+// THE SLOTS, IN CHUNKS OF 4096. Growing adds a chunk and never moves one: a
+// single array that doubled at a million topics needed the old array and one
+// twice its size at once - on every shard together, since each holds every
+// retained topic - and a 1 GB server went from 870 MB to its limit inside a
+// second, before its memory guard's next look. Every chunk but the last is
+// full, so a slot is found by its index as before.
+class MqttRetainedSlots {
+public:
+    size_t size() const { return _size; }
+    MqttRetainedMessage& operator[](size_t index) { return _chunks[index / kChunk][index % kChunk]; }
+    const MqttRetainedMessage& operator[](size_t index) const { return _chunks[index / kChunk][index % kChunk]; }
+    void emplace_back() {
+        if (_chunks.empty() || _chunks.back().size() == kChunk) {
+            _chunks.emplace_back();
+            _chunks.back().reserve(kChunk);
+        }
+        _chunks.back().emplace_back();
+        _size++;
+    }
+    // Exactly `count` slots (a small store, made whole at once).
+    void resize(size_t count) {
+        clear();
+        while (_size < count) {
+            const size_t take = count - _size < kChunk ? count - _size : kChunk;
+            _chunks.emplace_back(take);
+            _size += take;
+        }
+    }
+    void clear() {
+        std::vector<std::vector<MqttRetainedMessage>>().swap(_chunks);
+        _size = 0;
+    }
+
+private:
+    static const size_t kChunk = 4096;
+    std::vector<std::vector<MqttRetainedMessage>> _chunks;
+    size_t _size = 0;
+};
+
 class MqttRetainedStore {
 public:
     // Sized once. A broker that grew this without limit would let one client
@@ -170,7 +209,7 @@ public:
     bool indexed() const { return _indexed; }
 
 private:
-    std::vector<MqttRetainedMessage> _messages;
+    MqttRetainedSlots _messages;
     size_t _maximum = 0;
     uint32_t _sequence = 0;     // never reset: clearAll() keeps counting
 

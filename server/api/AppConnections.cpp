@@ -4058,7 +4058,9 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
         // noticed yet. More would pile up in memory, then go to the disk:
         // the caller is told to send again later instead.
         if (busy && node.isBorn()) {
-            const mq_time_t waited = node.replayOldestMs();
+            // The older of what waits for its proof and the proof on its way: a
+            // full window keeps only young entries however far behind the link is.
+            const mq_time_t waited = std::max(node.replayOldestMs(), node.replayProbeWaitingMs());
             // And its client's queue without room for these (a data message
             // of 500 values is some 16 kB, as a rough upper bound per value):
             // what did not fit used to be kept as history - on the disk.

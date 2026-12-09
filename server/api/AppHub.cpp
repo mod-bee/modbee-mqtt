@@ -127,6 +127,7 @@ struct AppHub::Entry {
     uint64_t stored = 0;          // its id in the GroupStore; 0 not kept
     bool replay = false;          // it waited while no member was connected
     bool redelivered = false;     // sent before, to a member that did not acknowledge it
+    uint64_t cost = 0;            // what it is counted at in its group's queuedBytes
 };
 
 struct AppHub::Member {
@@ -144,6 +145,22 @@ struct AppHub::Member {
 
 namespace {
 uint64_t bytesOf(const AppMessage& m) { return (uint64_t)m.topic.size() + m.payload.size(); }
+
+// A string's own allocation, when it has one (short ones live inside it).
+uint64_t heapOf(const std::string& s) { return s.capacity() > 15 ? (uint64_t)s.capacity() + 1 + 16 : 0; }
+
+// WHAT A HELD MESSAGE COSTS IN MEMORY, not its topic and payload alone: the
+// message and its strings, its properties, the entry that holds it, the two
+// shared pointers' blocks and the queue's slot, each with an allocator's
+// header. Counted as payload, a group of small messages held several times
+// what its cap said.
+uint64_t costOf(const AppMessage& m, size_t entry) {
+    uint64_t n = sizeof(AppMessage) + entry + 3 * 32 + 64;
+    n += heapOf(m.topic) + heapOf(m.payload) + heapOf(m.clientId) + heapOf(m.login) + heapOf(m.tag) +
+         heapOf(m.origin) + heapOf(m.connection);
+    if (!m.properties.empty()) n += 64 + (uint64_t)m.properties.user.size() * 96;   // strings it holds, roughly
+    return n;
+}
 }  // namespace
 
 struct AppHub::Group {
@@ -154,6 +171,7 @@ struct AppHub::Group {
     std::deque<std::shared_ptr<Entry>> waiting;    // no member to give it to
     std::vector<std::pair<Clock::time_point, std::shared_ptr<Entry>>> delayed;   // Retry
     size_t queued = 0;                             // everything it holds: waiting, pending, in flight, delayed
+    uint64_t queuedBytes = 0;                      // and what that costs in memory (Entry::cost)
     uint64_t refused = 0;
     size_t nextRound = 0;
     Clock::time_point emptySince = Clock::now();
@@ -236,8 +254,11 @@ bool AppHub::begin(size_t shards, std::string& error) {
                 entry->stored = message.first;
                 entry->replay = true;
                 entry->redelivered = true;     // it may have been sent before the restart
+                entry->cost = costOf(*entry->message, sizeof(Entry));
                 group->waiting.push_back(entry);
                 group->queued++;
+                group->queuedBytes += entry->cost;
+                _heldBytes += entry->cost;
                 _restoredMessages++;
             }
             _restoredGroups++;
@@ -368,13 +389,26 @@ bool AppHub::take(Group& group, const std::shared_ptr<const AppMessage>& message
     // connection's: what it already read is taken, and roomFor() stops it
     // reading more - refused here, it was lost.
     const bool writerBehind = _store && group.durable && group.connection.empty() && _store->behind();
-    if (group.queued >= _config.maxQueued || writerBehind) {
+    // EVERY GROUP TOGETHER (maxHeldBytes): once what they hold reaches it, a
+    // group past its share (the cap divided among the groups) is full -
+    // on_full says what then, as at maxQueued. One under its share still
+    // takes: a group nobody reads, holding the rest, stopped every other group
+    // and held its connection back for good. Together they hold under twice
+    // the cap at worst, and the group that hogs it takes nothing more.
+    const uint64_t cost = costOf(*message, sizeof(Entry));
+    const bool outOfBytes = _config.maxHeldBytes != 0 && _heldBytes + cost > _config.maxHeldBytes &&
+                            group.queuedBytes + cost > shareOfHeld();
+    if (group.queued >= _config.maxQueued || writerBehind || outOfBytes) {
         group.refused++;
         (group.options.onFull == AppOnFull::Refuse ? _refused : _dropped)++;
+        if (outOfBytes) _fullByBytes++;
         return false;
     }
     std::shared_ptr<Entry> entry(new Entry());
     entry->message = message;
+    entry->cost = cost;
+    group.queuedBytes += cost;
+    _heldBytes += cost;
     if (_store && group.durable) {
         entry->stored = _nextStored++;
         const uint64_t n = _store->putMessage(entry->stored, group.name, group.connection, message);
@@ -591,6 +625,7 @@ void AppHub::ack(Member* member, const std::vector<uint64_t>& ids) {
         const uint64_t size = bytesOf(*found->second->message);
         member->inFlightBytes -= std::min(member->inFlightBytes, size);
         if (member->budget != nullptr) member->budget->used -= std::min(member->budget->used, size);
+        release(group, *found->second);
         member->inFlight.erase(found);
         group.queued--;
         _acknowledged++;
@@ -638,6 +673,7 @@ void AppHub::close(Member* member) {
     delete member;
     if (!group.durable && group.members.empty()) {
         if (!group.connection.empty()) groupsChanged(group.connection);
+        releaseAll(group);
         for (auto at = _groups.begin(); at != _groups.end(); ++at) {
             if (at->second.get() == &group) {
                 _groups.erase(at);
@@ -673,6 +709,7 @@ void AppHub::timers() {
             if (group.durable && group.members.empty() &&
                 now - group.emptySince > std::chrono::seconds(group.options.expirySeconds)) {
                 forgetGroup(group);
+                releaseAll(group);
                 at = _groups.erase(at);
                 continue;
             }
@@ -924,8 +961,25 @@ bool AppHub::roomFor(const std::string& connection, size_t more) const {
         if (group.options.onFull != AppOnFull::Refuse) continue;
         if (group.queued + more > _config.maxQueued) return false;
         if (_store && group.durable && _store->behind()) return false;
+        if (_config.maxHeldBytes != 0 && _heldBytes >= _config.maxHeldBytes && group.queuedBytes >= shareOfHeld()) {
+            return false;
+        }
     }
     return true;
+}
+
+uint64_t AppHub::shareOfHeld() const {
+    return _config.maxHeldBytes / std::max<size_t>(1, _groups.size());
+}
+
+void AppHub::release(Group& group, const Entry& entry) {
+    group.queuedBytes -= std::min(group.queuedBytes, entry.cost);
+    _heldBytes -= std::min(_heldBytes, entry.cost);
+}
+
+void AppHub::releaseAll(Group& group) {
+    _heldBytes -= std::min(_heldBytes, group.queuedBytes);
+    group.queuedBytes = 0;
 }
 
 // --- Looking at it -----------------------------------------------------------
@@ -945,6 +999,7 @@ std::vector<AppGroupInfo> AppHub::groups() const {
         }
         info.members = (uint32_t)group.members.size();
         info.queued = group.queued;
+        info.queuedBytes = group.queuedBytes;
         for (const Member* member : group.members) info.inFlight += member->inFlight.size();
         // Each queue is in the order it was taken: its first is its oldest.
         const auto older = [&info](const std::shared_ptr<Entry>& e) {
@@ -980,6 +1035,7 @@ bool AppHub::deleteGroup(const std::string& name, const std::string& connection,
     if (discarded) *discarded = found->second->queued;
     const std::string onConnection = found->second->connection;
     forgetGroup(*found->second);
+    releaseAll(*found->second);
     _groups.erase(found);
     if (!onConnection.empty()) groupsChanged(onConnection);
     return true;
@@ -991,7 +1047,10 @@ AppHubStatus AppHub::status() const {
         std::lock_guard<std::mutex> guard(_lock);
         out.groups = _groups.size();
         for (const auto& named : _groups) out.members += named.second->members.size();
+        out.heldBytes = _heldBytes;
     }
+    out.heldBytesLimit = _config.maxHeldBytes;
+    out.fullByBytes = _fullByBytes.load();
     out.taken = _taken.load();
     out.delivered = _delivered.load();
     out.acknowledged = _acknowledged.load();

@@ -305,9 +305,41 @@ void MqttBrokerSession::retainedProgress(size_t index, size_t next, bool finishe
 // =============================================================================
 
 namespace {
-// What an entry holds: the topic and payload copies. Properties are small and
-// bounded, and are not counted.
+#if defined(MQTT_PLATFORM_HOST)
+// WHAT A QUEUED MESSAGE COSTS IN MEMORY (MqttBrokerSession::limitQueueBytes):
+// the slot it takes, and each buffer it holds as allocated - its capacity,
+// and the allocator's own bookkeeping beside it. An estimate the same on
+// every allocator: about 16 bytes a block is what the common ones add.
+const size_t kAllocOverhead = 16;
+// A string's own room before it allocates (the library's short-string buffer).
+size_t inlineString() {
+    static const size_t room = std::string().capacity();
+    return room;
+}
+size_t heapOf(const std::string& text) {
+    return text.capacity() > inlineString() ? text.capacity() + 1 + kAllocOverhead : 0;
+}
+size_t heapOf(const std::vector<uint8_t>& bytes) {
+    return bytes.capacity() != 0 ? bytes.capacity() + kAllocOverhead : 0;
+}
+size_t bytesOf(const MqttBrokerDelivery& entry) {
+    size_t bytes = sizeof(MqttBrokerDelivery) + heapOf(entry.topic) + heapOf(entry.payload);
+    const MqttOwnedProperties& p = entry.properties;
+    bytes += heapOf(p.contentType) + heapOf(p.responseTopic) + heapOf(p.correlationData);
+    if (p.user.capacity() != 0) {
+        bytes += p.user.capacity() * sizeof(MqttOwnedProperties::UserProperty) + kAllocOverhead;
+        for (const MqttOwnedProperties::UserProperty& u : p.user) bytes += heapOf(u.key) + heapOf(u.value);
+    }
+    return bytes;
+}
+// Before a message is built, from its topic and payload: the slot, and the
+// two buffers they will take.
+size_t costOf(size_t bytes) { return bytes + sizeof(MqttBrokerDelivery) + 2 * kAllocOverhead; }
+#else
+// A board's: the topic and payload copies. Its slots are reserved at start.
 size_t bytesOf(const MqttBrokerDelivery& entry) { return entry.topic.size() + entry.payload.size(); }
+size_t costOf(size_t bytes) { return bytes; }
+#endif
 // A payload buffer above this is given back when its entry is done with;
 // below it, kept for the next message, as every slot always did.
 const size_t kKeptPayloadBytes = 256;
@@ -326,11 +358,14 @@ bool MqttBrokerSession::withinBudget(size_t bytes) const {
     return true;
 }
 
+bool MqttBrokerSession::budgetAllows(size_t bytes) const { return withinBudget(costOf(bytes)); }
+
 void MqttBrokerSession::charge(MqttBrokerDelivery& entry) {
     entry.charged = bytesOf(entry);
     _queuedBytes += entry.charged;
     if (_queuedBytesTotal) *_queuedBytesTotal += entry.charged;
 #if defined(MQTT_PLATFORM_HOST)
+    _queueIdleSince = 0;
     _queuedCount++;
     if (_queuedCountTotal) ++*_queuedCountTotal;
     updateCongestion();
@@ -433,7 +468,7 @@ MqttBrokerDelivery* MqttBrokerSession::reserveDelivery(size_t bytes) {
         return nullptr;
     }
 #endif
-    if (!withinBudget(bytes)) {
+    if (!withinBudget(costOf(bytes))) {
         messagesDropped++;
         return nullptr;
     }
@@ -505,7 +540,7 @@ bool MqttBrokerSession::queueFull() const {
     // And full when its bytes are spent: a queue that has slots but no byte
     // budget takes nothing, and a caller told otherwise - retained messages
     // still owed - would ask again on every pass.
-    if (!withinBudget(1)) return true;
+    if (!withinBudget(costOf(1))) return true;
     if (_queue.empty()) return false;
 #if defined(MQTT_PLATFORM_HOST)
     if (_queuedCount >= _maxQueued) return true;
@@ -572,10 +607,40 @@ MqttBrokerDelivery* MqttBrokerSession::nextUnsent(bool allowQos12) {
     MqttBrokerDelivery* zero = _unsent[0].empty() ? nullptr : &_queue[_unsent[0].front().slot];
     MqttBrokerDelivery* higher =
         !allowQos12 || _unsent[1].empty() ? nullptr : &_queue[_unsent[1].front().slot];
+    if (zero == nullptr && higher == nullptr) {
+#if defined(MQTT_PLATFORM_HOST)
+        releaseIdleQueue();
+#endif
+        return nullptr;
+    }
     if (zero == nullptr) return higher;
     if (higher == nullptr) return zero;
     return higher->sequence < zero->sequence ? higher : zero;
 }
+
+#if defined(MQTT_PLATFORM_HOST)
+void MqttBrokerSession::releaseIdleQueue() {
+    // Nothing live anywhere (nextUnsent pulled the extent in to the last
+    // slot in use), nothing counted, no retained messages about to come.
+    if (_reservedUpFront || _queue.empty()) return;
+    if (_queueExtent != 0 || _queuedCount != 0 || _retainedOwed != 0) {
+        _queueIdleSince = 0;
+        return;
+    }
+    const mq_time_t now = mq_millis();
+    if (_queueIdleSince == 0) {
+        _queueIdleSince = now != 0 ? now : 1;
+        return;
+    }
+    if (mq_elapsed(_queueIdleSince, now) < kQueueIdleReleaseMs) return;
+    _queue.release();
+    std::vector<uint32_t>().swap(_freeSlots);
+    _unsent[0].clear();
+    _unsent[1].clear();
+    _orderStale = false;
+    _queueIdleSince = 0;
+}
+#endif
 
 MqttBrokerDelivery* MqttBrokerSession::findByPacketId(uint16_t packetId) {
     if (packetId == MQ_PACKET_ID_NONE) return nullptr;

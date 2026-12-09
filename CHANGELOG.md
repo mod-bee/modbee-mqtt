@@ -11,6 +11,69 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **max-connections is the whole server's, exactly**: each shard took its share and a quarter more, for an uneven
+  spread, and checked only its own count - two shards held 81,952 connections where 65,536 were asked. One count
+  for the server now; the one past it is told 0x89 Server busy, wherever it lands.
+- **Connections are sized from what they cost**: the default allowed a connection per 16 kB of the memory, all of it,
+  while one being sent to costs about 17 kB (48 kB with TLS) - 50,000 subscribers took a 1 GB server past its limit
+  within a second of their first messages. Half the memory now, at the measured cost.
+- **Over the memory guard, a new connection is answered, not left waiting**: it sat in the kernel's backlog while
+  the guard held - a timeout and no reason, and an admin locked out with everyone else. It is told 0x97 Quota
+  exceeded (3.1.1: 0x03) and closed; the server's own connections, every admin login (and any in
+  `overload-exempt-logins`) still get in, and their publishes and empty retained messages (deletions) are taken.
+- **The memory guard lets go of memory held on purpose**: retained messages and connected sessions do not drain,
+  and the guard held for ever, every publish refused until a restart. Held a minute with the memory not growing
+  (`memory-guard-steady-ms`), it lets go, and takes hold again 5 points higher (`memory-guard-regrow-percent`) or
+  with the container near the kernel's limit (`modbee_overload_steady_releases_total`).
+- **The retained store grows a chunk at a time**: its slots were one array that doubled when full, and at a
+  million topics a growth needed the old array and one twice its size at once - on every shard together, since each
+  holds every retained topic. A 1 GB server went from 870 MB to its limit within a second, before its memory guard
+  looked again, and was killed. Slots come 4,096 at a time now, and none moves.
+- **A limit set past the memory is said at start**: `max-retained` 5,000,000 on a 1 GB server, about 4 GB of
+  retained messages, was taken silently. It is still taken - the guard holds before it is reached - with what it
+  could take, at start and in the diagnostics log.
+- **Every consumer group together is held to a share of the memory**: each group was capped in messages only, so
+  two groups an application had stopped reading filled to their caps - 131,072 messages each, about 3 kB a
+  message - and a 1 GB server was killed for its memory. What they hold together is counted at what each message
+  costs in memory and capped (`api.group-memory-mb`, `--group-memory-mb`; an eighth of the memory): past it a group
+  holding more than its share is full, refusing (0x97, the connection held back) or dropping as it says, counted,
+  and room comes back as the application reads. A group under its share still takes, so one nobody reads cannot
+  stop the others. `GroupInfo.queued_bytes`, `Admin.Stats` `groups_held_bytes`, `groups_held_limit`,
+  `groups_full_by_bytes`, and the same in `/metrics`.
+- **Consume streams are opened at the pace the server keeps up with**: a client opening and dropping streams in a
+  loop, 16,000 a second, took the server's time from everything else, and other callers went unanswered for
+  seconds. Opens are paced for the whole server and for each client address (`api.consume-opens`,
+  `api.consume-opens-per-client`; 100 a second a CPU, a fifth of that a client): past either, an open is answered
+  `RESOURCE_EXHAUSTED` with `retry-after-ms`, counted (`consume_opens_refused`, `modbee_consume_opens_refused_total`).
+- **An edge node's link that falls behind is refused, whatever its replay window holds**: `SetValues` says "send
+  again later" once what it sent waits too long for its proof. That was read from the oldest entry of the replay
+  window, and once the window was full its oldest went to make room - what was left was always young, so a gateway
+  sending more than its link carried accepted everything while the link fell tens of seconds behind and its queue
+  grew. The probe the node sends behind its data says how far behind the link is, and is read now.
+- **The Application API's calls hold no more memory than the server allows**: each call is read whole before it is
+  answered, so many large `SetValues` at once held hundreds of MB the memory guard could not refuse - a gateway's
+  box was killed for its memory at a million values a second. gRPC's own quota now bounds what calls in progress
+  hold (`api.memory-mb`, `--api-memory-mb`; a quarter of `memory` by default, at least 32 MB): past it, callers
+  wait. A `SetValues`, and an edge node's info read (`GetEdgeNode`, `ListEdgeNodes`, `ListNodes`), are made in a
+  block of memory of their own and freed whole: their thousands of small pieces left the heap fragmented, and a
+  server polled for a large node's info every 10 s went over its memory guard while idle.
+- **A Consume stream acknowledging as it ends no longer takes the server down**: the acknowledgement was handled on
+  one thread while the stream's end freed its group member on another, and the server used the freed member - a
+  client that reconnected in a loop crashed it within seconds under load.
+- **A consumer group's default limit is sized from what a held message really costs**: 3 kB as measured, not 1 kB -
+  two groups full at the old default took a 1 GB server past its memory.
+- **A subscriber that is sent little holds little**: each session's queue started at a block of 16 delivery slots,
+  about 6.7 kB with their buffers, kept for as long as it was connected - 50,000 subscribers took 330 MB, and a
+  1 GB server was killed for its memory. A queue starts at two slots now and grows by doubling, and one that has
+  been empty for 5 seconds gives its slots back.
+- **The queue byte caps count the memory a message holds**: `queue-bytes` and `queue-bytes-total` counted a queued
+  message's topic and payload alone, about 110 bytes for a 100-byte message holding about 560, so a cap bounded a
+  sixth of the memory it said. A message is counted as its slot, its buffers as allocated and the allocator's own
+  share; `queued_bytes` in `Admin.Stats` and `modbee_queued_bytes` say the same. A cap set for small messages now
+  holds fewer of them, as it always meant to.
+
 ## [0.1.24]
 
 Android, and C for any language. The client and a Sparkplug B edge node behind a plain C interface, as one small

@@ -239,22 +239,25 @@ struct MqttBrokerWill {
 
 // A SESSION'S DELIVERY SLOTS.
 //
-// On a board, one array, reserved once at its limit. On a host, BLOCKS OF
-// kBlock THAT NEVER MOVE: the queue starts at one block and grows a block at a
-// time as a backlog needs it, up to the session's limit. It was one array,
+// On a board, one array, reserved once at its limit. On a host, BLOCKS THAT
+// NEVER MOVE, each as large as all before it: two slots first, then 2, 4, 8 ...
+// as a backlog needs them, up to the session's limit. It was one array,
 // reserved whole on the first message - so the limit had to stay small (64),
 // since every session that ever received anything paid for all of it, and a
 // subscriber taking in a whole site (a Sparkplug host on spBv1.0/#) lost what
 // arrived in a burst past 64: 2,662 of 4,614 values in one link flap in the
-// cellular rig. Blocks let the limit be what other brokers' is (1000) while a
-// device that receives a command now and then holds one block. And they never
+// cellular rig. Blocks let the limit be 1000 while a device that receives a
+// command now and then holds two slots - a first block of 16 was 6.7 kB a
+// subscriber, 330 MB for 50,000 of them, and the server was killed for its
+// memory - and doubling keeps a deep backlog to a few blocks. They never
 // move, so the pointers the broker holds into the queue while it works stay
 // good, as they did with the array reserved once - an array that grew would
-// move under them.
+// move under them. A queue empty for a while gives them all back
+// (MqttBrokerSession::nextUnsent).
 class MqttDeliverySlots {
 public:
 #if defined(MQTT_PLATFORM_HOST)
-    static const size_t kBlock = 16;
+    static const size_t kFirstBlock = 2;
     MqttDeliverySlots() = default;
     // Copied whole - a session is copied only where the broker builds its
     // array of them (std::vector needs it), before any has a message.
@@ -267,13 +270,24 @@ public:
         return *this;
     }
     size_t size() const { return _count; }
-    MqttBrokerDelivery& operator[](size_t index) { return _blocks[index / kBlock][index % kBlock]; }
-    const MqttBrokerDelivery& operator[](size_t index) const { return _blocks[index / kBlock][index % kBlock]; }
-    // Room for at least `slots`, a whole block at a time; nothing there moves.
+    // Block 0 holds slots [0, 2); block k after it [2^k, 2^(k+1)).
+    MqttBrokerDelivery& operator[](size_t index) {
+        size_t block, offset;
+        locate(index, block, offset);
+        return _blocks[block][offset];
+    }
+    const MqttBrokerDelivery& operator[](size_t index) const {
+        size_t block, offset;
+        locate(index, block, offset);
+        return _blocks[block][offset];
+    }
+    // Room for at least `slots`, a whole block at a time, each the size of
+    // all before it; nothing there moves.
     void growTo(size_t slots) {
         while (_count < slots) {
-            _blocks.push_back(std::unique_ptr<MqttBrokerDelivery[]>(new MqttBrokerDelivery[kBlock]));
-            _count += kBlock;
+            const size_t add = _count == 0 ? kFirstBlock : _count;
+            _blocks.push_back(std::unique_ptr<MqttBrokerDelivery[]>(new MqttBrokerDelivery[add]));
+            _count += add;
         }
     }
     void release() {
@@ -282,6 +296,17 @@ public:
     }
 
 private:
+    static void locate(size_t index, size_t& block, size_t& offset) {
+        if (index < kFirstBlock) {
+            block = 0;
+            offset = index;
+            return;
+        }
+        size_t k = 0;
+        for (size_t v = index; v > 1; v >>= 1) k++;     // floor(log2(index)), index >= 2
+        block = k;
+        offset = index - ((size_t)1 << k);
+    }
     std::vector<std::unique_ptr<MqttBrokerDelivery[]>> _blocks;
     size_t _count = 0;
 #else
@@ -455,9 +480,10 @@ public:
     // thread from sleeping.
     bool retainedBlocked() const { return _retainedBlocked; }
     void setRetainedBlocked(bool blocked) { _retainedBlocked = blocked; }
-    // Whether a message of `bytes` fits the byte budgets, without counting a
-    // drop when it does not.
-    bool budgetAllows(size_t bytes) const { return withinBudget(bytes); }
+    // Whether a message whose topic and payload are `bytes` fits the byte
+    // budgets (as the memory it would hold), without counting a drop when it
+    // does not.
+    bool budgetAllows(size_t bytes) const;
 
     // --- The delivery queue ---
     bool enqueue(const MqttBrokerDelivery& message);
@@ -484,12 +510,21 @@ public:
     // 64 kB for each of a few thousand sessions - offline ones fill as well -
     // is gigabytes. `perSession` caps one session, `totalMax` all of them
     // together through the broker's `total`; 0 = no cap.
+    //
+    // ON A HOST THE BYTES ARE ITS MEMORY: the slot a message takes, its topic,
+    // payload and properties as the buffers that hold them, and what the
+    // allocator adds to each. Topic and payload alone counted a 100-byte
+    // message as about 100 while it held about 600, so a cap bounded a sixth
+    // of what it said. On a board, its topic and payload (its slots are
+    // reserved at start, whatever is queued).
     void limitQueueBytes(size_t perSession, size_t* total, size_t totalMax) {
         _maxQueuedBytes = perSession;
         _queuedBytesTotal = total;
         _maxQueuedBytesTotal = totalMax;
     }
     size_t queuedBytes() const { return _queuedBytes; }
+    // Delivery slots it holds now, used or not (0: none - an idle session).
+    size_t queueSlots() const { return _queue.size(); }
 #if defined(MQTT_PLATFORM_HOST)
     // Messages queued now, here and - through `total` - in every session.
     void attachQueuedCount(size_t* total) { _queuedCountTotal = total; }
@@ -531,7 +566,16 @@ public:
     // one behind it keeps every ordering the standard asks for. Without this,
     // one unacknowledged setpoint silenced a telemetry stream completely -
     // which deliverQueued()'s own comment said it did not.
+    //
+    // A HOST'S IDLE QUEUE IS GIVEN BACK here: when nothing is queued and
+    // nothing has been for kQueueIdleReleaseMs, its slots go - a subscriber
+    // connected for days and sent something once an hour held them all along.
+    // Here because nothing points into the queue when this finds nothing to
+    // send; the next message makes the first block again.
     MqttBrokerDelivery* nextUnsent(bool allowQos12 = true);
+#if defined(MQTT_PLATFORM_HOST)
+    static const uint32_t kQueueIdleReleaseMs = 5000;
+#endif
     MqttBrokerDelivery* findByPacketId(uint16_t packetId);
     MqttBrokerDelivery* deliveryAt(size_t index);
     void releaseDelivery(uint16_t packetId);
@@ -705,7 +749,7 @@ private:
     void reserveSubscriptions() { _subscriptions.growFor(_subscriptionsUsed + 1, _maxSubscriptions); }
     void reserveQueue() {
 #if defined(MQTT_PLATFORM_HOST)
-        if (_queue.empty()) _queue.growTo(_maxQueued < MqttDeliverySlots::kBlock ? _maxQueued : MqttDeliverySlots::kBlock);
+        if (_queue.empty()) _queue.growTo(_maxQueued < MqttDeliverySlots::kFirstBlock ? _maxQueued : MqttDeliverySlots::kFirstBlock);
 #else
         if (_queue.empty()) _queue.growTo(_maxQueued);
 #endif
@@ -743,6 +787,10 @@ private:
     size_t _maxQueuedBytesTotal = 0;
     bool withinBudget(size_t bytes) const;
     void charge(MqttBrokerDelivery& entry);
+#if defined(MQTT_PLATFORM_HOST)
+    void releaseIdleQueue();
+    mq_time_t _queueIdleSince = 0;        // 0: not idle (or not looked at since)
+#endif
     size_t _retainedOwed = 0;
     bool _retainedBlocked = false;
 

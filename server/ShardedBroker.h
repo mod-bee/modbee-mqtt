@@ -70,6 +70,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -200,6 +201,10 @@ struct ShardedBrokerConfig {
     // and untouched when they are turned off or moved. Listed nowhere a
     // client would look (internalPort()). Empty: none.
     std::string internalLogin;
+    // Logins the memory guard still lets in while it holds (an admin's, to
+    // clear what holds the memory), asked on the shard's own thread with its
+    // index; the internal login always is. Unset: only the internal one.
+    std::function<bool(uint32_t shard, const std::string& login)> overloadExempt;
     size_t shards = 0;                 // 0: one per core
     // Messages waiting in one shard's inbox, from all the other shards
     // together - each sender's ring gets an equal share, a power of two, at
@@ -239,7 +244,11 @@ struct ShardedBrokerStatus {
 
 class ShardedBroker {
     std::atomic<bool> _overloaded{false};
-    std::atomic<uint64_t> _overloadEpisodes{0}, _refusedElsewhere{0};
+    std::atomic<uint64_t> _overloadEpisodes{0}, _refusedElsewhere{0}, _steadyReleases{0};
+    // Every shard's live connections, held to _maxConnections together.
+    std::atomic<size_t> _liveTotal{0};
+    std::function<bool(uint32_t, const std::string&)> _overloadExempt;
+    static bool exemptFromOverload(void* shard, const MqttSpan& login);
     uint32_t _batchMicros = 0;
 public:
     ShardedBroker();
@@ -275,6 +284,11 @@ public:
         if (!on) _overloaded.store(false, std::memory_order_relaxed);
     }
     uint64_t overloadEpisodes() const { return _overloadEpisodes.load(std::memory_order_relaxed); }
+    // The guard let go of memory held and not growing (cmd_serve's guard loop).
+    void noteSteadyRelease() { _steadyReleases.fetch_add(1, std::memory_order_relaxed); }
+    uint64_t steadyReleases() const { return _steadyReleases.load(std::memory_order_relaxed); }
+    // Live connections on every shard together (held to maxConnections()).
+    size_t liveConnections() const { return _liveTotal.load(std::memory_order_relaxed); }
     // Refused for the guard outside the shards (the Application API's
     // SetValues, a value each): in status().total.overloadRefused too.
     void noteOverloadRefused(uint64_t n) { _refusedElsewhere.fetch_add(n, std::memory_order_relaxed); }

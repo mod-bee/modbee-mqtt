@@ -696,7 +696,7 @@ modbee-mqtt kafka status
 | `broker:` | `address`, `plain`, `port`, `tls: {port, cert, key, client-ca, client-certificates, cert-pem, key-pem, client-ca-pem}` ([below](#tls-for-mqtt)), `shards`, `memory`, `max-connections`, `max-connecting`, `max-connect-rate`, `receive-maximum`, `topic-alias-maximum`, `max-sessions`, `max-listener-connections`, `listeners: [{name, port, cert, key, client-ca, cert-pem, key-pem, client-ca-pem, client-certificates, max-connections}]` ([below](#named-listeners)), `max-session-expiry`, `connect-timeout`, `max-keepalive`, `max-packet`, `queue-bytes`, `queue-bytes-total`, `queue`, `subscriptions`, `internal-queue`, `internal-queue-bytes`, `mailbox`, `memory-limit-percent`, `batch-us`, `max-retained`, `pin-threads`, `status-every` ([sizes and safeguards](#sizes-and-safeguards)) |
 | `authentication:` | `database`: device logins in SQLite, managed live ([logins.md](logins.md)), with `username`/`password` (or `password-file`) as the admin. Without `database`: `username`/`password` and `users:` are a fixed set of logins. Any login makes logging in required. `certificate-login`: a verified client certificate logs in as the login its CN names ([logins.md](logins.md#logging-in-with-a-certificate)). `default-topics`: `all` (default) or `none` - what a database login with no rules may use ([logins.md](logins.md#what-a-device-may-do)) |
 | `authentication: authority:` | Logins decided by your application over the Application API: `timeout-ms` (2000), `stale-for` (86400 s), `cache-size`, `max-pending` ([app-api.md](app-api.md#logins-decided-by-your-application)) |
-| `api:` | The Application API: `grpc` (`unix:<path>`, `tcp://<host>:<port>`), `tls: {cert, key, client-ca}`, `token` or `token-file`, `plain` (TCP without TLS where only this machine or a private network reaches it, the token still required), `max-queued` (100000 per consumer group), `max-message-mb` (64: the largest call either way, gRPC and REST), `batch-us` (1000: a Consume stream waits this long for more deliveries and writes them together; 0 writes each at once), `state-directory` (`/var/lib/modbee`, where managed connections, and Kafka changes made live, are kept), `rest` (the Admin calls as JSON on the metrics listener; off loopback only with a token) ([app-api.md](app-api.md)) |
+| `api:` | The Application API: `grpc` (`unix:<path>`, `tcp://<host>:<port>`), `tls: {cert, key, client-ca}`, `token` or `token-file`, `plain` (TCP without TLS where only this machine or a private network reaches it, the token still required), `max-queued` (100000 per consumer group), `max-message-mb` (64: the largest call either way, gRPC and REST), `group-memory-mb` (an eighth of `memory`: every consumer group together), `consume-opens` and `consume-opens-per-client` (Consume streams opened a second), `memory-mb` (a quarter of `memory`, at least 32; `--api-memory-mb`: what calls in progress may hold - past it gRPC reads no more until calls end, so callers wait rather than the server holding what they send without limit; 0 no cap), `batch-us` (1000: a Consume stream waits this long for more deliveries and writes them together; 0 writes each at once), `state-directory` (`/var/lib/modbee`, where managed connections, and Kafka changes made live, are kept), `rest` (the Admin calls as JSON on the metrics listener; off loopback only with a token) ([app-api.md](app-api.md)) |
 | `retained:` | `store` (`memory`, `file` or `kafka`), `file` (default `/var/lib/modbee/retained.db`), `save-after-ms` (60000: `file` writes the topics changed since the last save, each once, this long after the first change, and everything at a clean stop), `topic` (default `modbee-retained`), `cluster`, `kafka-load-seconds` (300: how long the start waits to read the topic back) |
 | `sessions:` | `store` (`memory` or `file`), `directory` (default `/var/lib/modbee/sessions`), `sync` (`normal` or `full`) ([docker.md](docker.md#sessions)), `write-after-ms` (5000), `write-behind-mb` (256) - see [what is written to the disk](#what-is-written-to-the-disk) |
 | `metrics:` | `enabled`, `address`, `port` (default 9464) |
@@ -714,7 +714,11 @@ modbee-mqtt kafka status
   memory - or for good, with `sessions: store: file`.
 - **`broker: queue-bytes`** and **`queue-bytes-total`** bound the memory queued
   messages hold - each is its own copy of topic and payload, and a session
-  that is offline queues as well: 1 MB for one session, 64 MB for all of them
+  that is offline queues as well. A message is counted as the memory it
+  holds: the slot it takes in its session's queue, its topic, payload and
+  properties as allocated, and what the allocator adds to each (about 560
+  bytes for a 100-byte message), the same as `Admin.Stats` `queued_bytes` and
+  `modbee_queued_bytes`. The defaults: 1 MB for one session, 64 MB for all of them
   together by default (0 = no cap). A message that would go past either is
   not queued for that subscriber, and is counted as dropped, as with a full
   `queue`; a QoS 1 or 2 publisher whose every subscriber refused it hears
@@ -818,7 +822,7 @@ held to. A setting always wins.
 | Setting (flag / `broker:` key) | Default | What it is |
 | --- | --- | --- |
 | `memory` | all it detects | THE MEMORY THIS SERVER MAY USE: bytes (`512MB`, `2GB`) or a percent of what it detects (`25%` - its container's limit, else the machine's). Every default below that is a share of memory is a share of this, and the memory guard is a percent of it - a gateway's broker sharing its container with other programs is given its part, not the whole |
-| `max-connections` | from the memory (16 kB a connection) and the open files | The whole server. Never more than the open files the process may hold leave room for: at start the soft limit is raised to the hard one, and a setting past it is lowered to fit - and said |
+| `max-connections` | half the memory at what a connection costs (about 17 kB plain, 48 kB with TLS), and the open files | The whole server, held exactly across its shards: the one past it is told `0x89` Server busy (3.1.1: `3`). Never more than the open files the process may hold leave room for: at start the soft limit is raised to the hard one, and a setting past it is lowered to fit - and said |
 | `max-listener-connections` | a tenth of `max-connections` | The room kept for every named listener together |
 | `max-connecting` | 256 a CPU | PACED BY LOAD: connections taken and not yet answered - a TLS handshake, a CONNECT, an authority's answer - at most this many at once; the rest wait in the kernel's backlog, a slower connect rather than a refusal a client would back off from for long. Taken as fast as they are answered, so as fast as the server keeps up, and never a hundred thousand handshakes and authority questions at once after a restart. Named listeners are not held by it. `Admin.PutListeners` `max_connecting`; `Admin.ListListeners` says how many are in progress (`connecting`) and how often one waited (`connects_held`) |
 | `max-connect-rate` | 0: none | A fixed cap on new connections a second as well, if you want one |
@@ -831,8 +835,14 @@ held to. A setting always wins.
 | `max-retained` | a sixteenth of `memory` | Retained topics, the whole server (every shard holds a 216-byte slot for each, reserved at start) |
 | `memory-limit-percent` | 85 | THE MEMORY GUARD, below |
 | `memory-guard-ms` | 1000 | How long the memory stays past the guard before it acts, and under it again before it lets go |
+| `memory-guard-steady-ms` | 60000 | Held this long with the memory not growing, the guard lets go (`0`: it waits until the memory falls) |
+| `memory-guard-regrow-percent` | 5 | After letting go of held memory, it takes hold again this many points higher |
+| `overload-exempt-logins` | none | Logins still let in while the guard holds, beside the server's own and every admin |
 | `batch-us` | 200 | Woken from idle by a message, a shard waits this long (microseconds) before it works, so one pass - its system calls, its writes to each subscriber - takes several messages. Half the CPU at moderate loads for a median of about half a millisecond; `0` sends every message the moment it arrives, the lowest latency and the most CPU |
-| `group-queue` (`api: max-queued`) | an eighth of `memory`, 1 kB a message | A consumer group's queue |
+| `group-queue` (`api: max-queued`) | an eighth of `memory`, 3 kB a message (as measured) | A consumer group's queue |
+| `api-memory-mb` (`api: memory-mb`) | a quarter of `memory`, at least 32 MB | What the Application API's calls in progress may hold |
+| `group-memory-mb` (`api: group-memory-mb`) | an eighth of `memory`, at least 16 MB | What every consumer group holds together, each message counted at what it costs in memory: past it a group is full, as at `group-queue` |
+| `consume-opens`, `consume-opens-per-client` (`api:`) | 100 a second a CPU; a fifth of that a client address, at least 10 | Consume streams opened a second, the whole server's and one client's: past either an open is answered `RESOURCE_EXHAUSTED` with `retry-after-ms` |
 | `write-behind-mb` (`sessions:`) | an eighth of `memory` | Kept groups' messages waiting for the disk |
 | `authentication: authority: cache-size`, `max-pending` | a sixteenth of `memory` (256 B an answer); `max-connecting` | An authority's answers kept; logins waiting for one |
 | `replay-window-max` (`sparkplug:`) | a 64th of `memory`, 40 B a value | An edge node's replay window, at most |
@@ -856,23 +866,37 @@ flash wear can be watched.
 container, past that percent of the container's limit for every process in
 it together (less the file cache the kernel can drop): the kernel kills at
 that limit whichever process filled it, and a gateway's broker was killed
-while its own share was a quarter of it - it takes nothing new in: new connections wait in the kernel's
-backlog, a QoS 1 or 2 publish is refused with 0x97 (Quota exceeded - the
+while its own share was a quarter of it - it takes nothing new in: a new connection is answered at once with
+CONNACK 0x97 (Quota exceeded; at 3.1.1, 0x03 Server unavailable) and closed, a QoS 1 or 2 publish is refused
+with 0x97 (Quota exceeded - the
 client keeps it and sends it again; at MQTT 3.1.1, which has no reason code,
 the connection is closed and the client sends it again when it is back), a
 QoS 0 publish is dropped, and `Sparkplug.SetValues` is refused
 (`RESOURCE_EXHAUSTED`: send again later). Acknowledgements and deliveries go
-on, so the queues drain; ten points under, it takes everything again.
+on, so the queues drain; ten points under, it takes everything again. Still
+let in: the server's own connections, every admin login (and any in
+`overload-exempt-logins`), and their publishes - so what holds the memory can
+be cleared - and an empty retained message from anyone, which only deletes.
 
 It acts on memory that **stays** past it, for `memory-guard-ms` (1000), and
 lets go once it has stayed ten points under as long: a moment's spike - a
 large message built and freed - is not an overload, and a guard that acted on
 each turned a server on and off every second or two. In a container ten
-points past it, the kernel's limit near, it acts at once. Every refusal is
-counted, SetValues' values among them (`Admin.Stats` `overloaded`,
+points past it, the kernel's limit near, it acts at once.
+
+**Memory held on purpose is not an overload.** Retained messages and connected
+sessions do not drain, and a guard that waited for them held for ever - every
+publish refused, the server locked out until it was restarted. Once it has
+held for `memory-guard-steady-ms` (a minute) with the memory no higher, it
+lets go and takes hold again only `memory-guard-regrow-percent` (5) points
+past where it let go - or with its container ten points past the guard, the
+kernel's limit near, when it never lets go. Every refusal is counted -
+connections, publishes and SetValues' values (`Admin.Stats` `overloaded`,
 `overload_refused`; `modbee_overloaded`, `modbee_overload_refused_total`,
-`modbee_overload_episodes_total`) and both changes are in the diagnostics
-log. A server is slowed at its limit, never killed for its memory. `0` turns
+`modbee_overload_episodes_total`, `modbee_overload_steady_releases_total`) -
+and every change is in the diagnostics log. A limit set past the memory -
+`max-retained`, `max-connections`, `queue-bytes-total` and the like - is
+taken, and said at start with what it could take. A server is slowed at its limit, never killed for its memory. `0` turns
 it off.
 
 ### What is written to the disk

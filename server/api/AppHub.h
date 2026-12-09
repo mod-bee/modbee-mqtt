@@ -180,6 +180,7 @@ struct AppGroupInfo {
     std::vector<uint8_t> subscribeOptions;       // one per filter
     uint32_t members = 0;
     uint64_t queued = 0, inFlight = 0, refused = 0;
+    uint64_t queuedBytes = 0;                    // what it holds, in memory
     // When the broker took the oldest message it holds - waiting for a
     // member, assigned to one, or sent and not acknowledged (ms since 1970
     // UTC); 0 when it holds none. How far behind its application is, in time.
@@ -188,6 +189,10 @@ struct AppGroupInfo {
 
 struct AppHubConfig {
     size_t maxQueued = 100000;                   // per group: past it, the group refuses
+    // What every group holds together, in bytes (each message counted at what
+    // it costs in memory, not its payload alone): past it a group is full, as
+    // at maxQueued. 0: no cap.
+    uint64_t maxHeldBytes = 0;
     bool eventsEnabled = false;                  // events: enabled - $modbee/events/... exist (at start)
     std::string directory;                       // set: named groups are kept in <directory>/groups.db
     bool syncFull = false;                       // and every commit reaches the disk first
@@ -204,6 +209,9 @@ struct AppHubStatus {
     uint64_t taken = 0, delivered = 0, acknowledged = 0, redelivered = 0, refused = 0, dropped = 0;
     uint64_t published = 0;
     uint64_t restoredGroups = 0, restoredMessages = 0;   // put back at start
+    // Every group together, in memory, against AppHubConfig::maxHeldBytes; and
+    // messages refused or dropped because that was full.
+    uint64_t heldBytes = 0, heldBytesLimit = 0, fullByBytes = 0;
 };
 
 class AppConnections;
@@ -320,7 +328,11 @@ private:
     void expireFollowed();
 
     std::atomic<uint64_t> _taken{0}, _delivered{0}, _acknowledged{0}, _redelivered{0}, _refused{0};
-    std::atomic<uint64_t> _dropped{0}, _published{0};
+    std::atomic<uint64_t> _dropped{0}, _published{0}, _fullByBytes{0};
+    uint64_t _heldBytes = 0;                     // every group's queuedBytes, under _lock
+    void release(Group& group, const Entry& entry);
+    uint64_t shareOfHeld() const;                // a group's share of maxHeldBytes, under _lock
+    void releaseAll(Group& group);               // a group going, with what it holds
 
     // `change`: the GroupStore change that keeps it, 0 when not kept.
     bool take(Group& group, const std::shared_ptr<const AppMessage>& message, uint64_t* change = nullptr);

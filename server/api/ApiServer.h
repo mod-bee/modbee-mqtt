@@ -44,6 +44,16 @@ struct ApiServerConfig {
     // 4 MiB, and a Sparkplug edge node of 50,000 metrics declared in one
     // PutEdgeNode is 11 MB.
     int maxMessageBytes = 64 << 20;
+    // THE MEMORY ITS CALLS MAY HOLD (api.memory-mb): gRPC's own quota on what
+    // it reads and keeps for calls in progress. Past it, it reads no more
+    // until calls end - callers wait - rather than hold what they send without
+    // limit: 42 calls of 39,000 values each held 300 MB the memory guard could
+    // not refuse, as each is whole before it is seen. 0: no quota.
+    size_t memoryQuotaBytes = 0;
+    // Consume streams opened a second - the whole server's, and one client
+    // address's; 0: no limit. Past one, an open is answered RESOURCE_EXHAUSTED
+    // with a retry hint (trailing metadata "retry-after-ms").
+    uint32_t consumeOpensPerSecond = 0, consumeOpensPerClient = 0;
     // How long a Consume stream's sender waits for more deliveries before it
     // writes (api.batch-us): those of that time go out in one write. 0: at once.
     uint32_t sendGatherMicros = 1000;
@@ -53,6 +63,9 @@ class ApiServer {
 public:
     ApiServer();
     ~ApiServer();
+
+    // Consume streams refused at open for their rate (ApiServerConfig::consumeOpensPerSecond).
+    static uint64_t consumeOpensRefused();
 
     // What it serves. None is owned; each outlives stop(). One left null has
     // its service say so: Authority without an authority (logins are the

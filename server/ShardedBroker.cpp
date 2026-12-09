@@ -855,6 +855,10 @@ void ShardedBroker::Shard::drain(bool stopping) {
                 // Counted in its pool when it was accepted; it ends here.
                 if (!adopted && pool != nullptr) pool->give();
 #endif
+                // Its place in the server's count, kept across the hand-off, goes now.
+                if (!adopted && (envelope.listener == nullptr || envelope.listener->connectionPool() == nullptr)) {
+                    server->_liveTotal.fetch_sub(1, std::memory_order_relaxed);
+                }
                 if (!adopted) {
                     // Nowhere to put it (a full shard, or shutting down): it goes
                     // home and is closed there, by the only thread that may.
@@ -1272,6 +1276,8 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
 
         s.broker.begin(s.config);
         s.broker.watchOverload(&_overloaded);
+        s.broker.exemptFromOverload(&ShardedBroker::exemptFromOverload, &s);
+        s.broker.shareConnectionCount(&_liveTotal, &_maxConnections);
         s.broker.setAcceptLimit(_connectRate.get());
         if (config.plain && listens) s.broker.addListener(s.listener);
         if (!config.internalLogin.empty() && listens) s.broker.addListener(s.internal);
@@ -1337,6 +1343,7 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
 #endif
     }
 
+    _overloadExempt = config.overloadExempt;
     _address = config.address;
     _port = config.plain ? port : 0;
     _tlsPort = config.tls.enabled ? tlsPort : 0;
@@ -1558,6 +1565,12 @@ std::vector<ShardedNamedListenerInfo> ShardedBroker::namedListeners() const {
 }
 
 // --- Listeners and limits, while running -------------------------------------
+
+bool ShardedBroker::exemptFromOverload(void* shard, const MqttSpan& login) {
+    Shard& s = *static_cast<Shard*>(shard);
+    if (!s.server->_overloadExempt) return false;
+    return s.server->_overloadExempt(s.index, std::string((const char*)login.data, login.length));
+}
 
 size_t ShardedBroker::perShard(size_t total, size_t shards) {
     if (shards <= 1) return total;

@@ -575,6 +575,9 @@ void readBroker(Loader& loader, Section broker, BrokerSection& out) {
     broker.integer("mailbox", out.mailbox, 4096, 1LL << 28);
     broker.integer("memory-limit-percent", out.memoryLimitPercent, 0, 99);
     broker.integer("memory-guard-ms", out.memoryGuardMs, 0, 600000);
+    broker.integer("memory-guard-steady-ms", out.memoryGuardSteadyMs, 0, 86400000);
+    broker.integer("memory-guard-regrow-percent", out.memoryGuardRegrowPercent, 1, 99);
+    broker.list("overload-exempt-logins", out.overloadExemptLogins);
     broker.integer("batch-us", out.batchUs, 0, 100000);
     broker.integer("max-session-expiry", out.maxSessionExpiry, 0, 4294967295LL);
     broker.integer("connect-timeout", out.connectTimeout, 1, 300);
@@ -1113,6 +1116,10 @@ bool loadServerConfig(const std::string& yamlText, const ConfigSource& source,
     api.flag("plain", out.api.plain);
     api.integer("max-queued", out.api.maxQueued, 1, 100000000);
     api.integer("max-message-mb", out.api.maxMessageMb, 4, 1024);
+    api.integer("memory-mb", out.api.memoryMb, -1, 1048576);
+    api.integer("group-memory-mb", out.api.groupMemoryMb, -1, 1048576);
+    api.integer("consume-opens", out.api.consumeOpens, -1, 100000000);
+    api.integer("consume-opens-per-client", out.api.consumeOpensPerClient, -1, 100000000);
     api.integer("batch-us", out.api.batchUs, 0, 100000);
     api.text("state-directory", out.api.stateDirectory);
     api.flag("rest", out.api.rest);

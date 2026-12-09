@@ -13,6 +13,7 @@
 #include "TestClient.h"
 
 #include "ShardedBroker.h"
+#include "MemoryGuard.h"
 #include "SessionKeeper.h"
 #include "RetainedKeeper.h"
 #include "AuthGate.h"
@@ -408,11 +409,162 @@ void namedListenerLive() {
 
 } // namespace
 
+
+// A client id whose session is shard `shard`'s.
+static std::string ownedBy(const std::string& stem, uint32_t shard, size_t shards) {
+    for (int n = 0;; n++) {
+        const std::string id = stem + "-" + std::to_string(n);
+        if (ShardedBroker::ownerOf((const uint8_t*)id.data(), id.size(), shards) == shard) return id;
+    }
+}
+
+// THE SERVER'S CAP, NOT EACH SHARD'S: each shard takes its share and a
+// quarter more, for an uneven spread, and only its own count was checked -
+// two shards held 81,952 where 65,536 was asked. One count for the server
+// now, held exactly; the one past it is told so (0x89), wherever it lands.
+static void serverWideCap() {
+    section("max-connections holds for the whole server, not each shard's share");
+    ShardedBroker broker;
+    ShardedBrokerConfig c;
+    c.address = "127.0.0.1";
+    c.port = 0;
+    c.shards = 2;
+    c.maxConnectionsTotal = 4;
+    c.broker.maxConnections = ShardedBroker::perShard(4, 2);
+    c.broker.maxSessions = 64;
+    ok(broker.start(c), "two shards, four connections for the server");
+    Fleet fleet(broker.port());
+    size_t in = 0;
+    std::vector<Client*> clients;
+    for (int n = 0; n < 6; n++) {
+        Client& one = fleet.make(ownedBy("cap-" + std::to_string(n), (uint32_t)(n % 2), 2));
+        clients.push_back(&one);
+        if (fleet.connected(one, 1500)) in++;
+    }
+    equal<size_t>("  four connect, three on one shard's share or not", in, 4u);
+    bool refused = true;
+    for (Client* one : clients) {
+        if (!one->mqtt.isConnected()) refused = refused && one->mqtt.status().connectReasonCode == 0x89;
+    }
+    ok(refused, "  the others are told 0x89 Server busy, not left waiting");
+    equal<size_t>("  the server counts four", broker.liveConnections(), 4u);
+    clients[0]->mqtt.disconnect();
+    fleet.until([&] { return broker.liveConnections() == 3; }, 3000);
+    Client& late = fleet.make(ownedBy("cap-late", 1, 2));
+    ok(fleet.connected(late, 3000), "one leaves: the next gets its place");
+    broker.stop();
+}
+
+// OVER THE MEMORY GUARD, A NEW CONNECTION IS ANSWERED: it waited in the
+// kernel's backlog for as long as the guard held - a timeout and no reason,
+// and an admin locked out with everyone else. 0x97 Quota exceeded at 5.0,
+// 0x03 Server unavailable at 3.1.1; the server's own login and an exempt one
+// (an admin's) still get in, and an empty retained message - a deletion -
+// is taken, since it only gives memory back.
+static void refusedWhileOverloaded() {
+    section("over the memory guard: new connections answered 0x97, the server's own and admins let in");
+    ShardedBroker broker;
+    ShardedBrokerConfig c;
+    c.address = "127.0.0.1";
+    c.port = 0;
+    c.shards = 2;
+    c.broker.maxConnections = 64;
+    c.broker.maxSessions = 128;
+    c.internalLogin = "own";
+    c.overloadExempt = [](uint32_t, const std::string& login) { return login == "admin"; };
+    ok(broker.start(c), "a server");
+    Fleet fleet(broker.port());
+    Client& before = fleet.make("before");
+    ok(fleet.connected(before), "a device connected before");
+    broker.overloaded(true);
+    Client& v5 = fleet.make("late-5");
+    ok(!fleet.connected(v5, 3000) && v5.mqtt.status().connectReasonCode == 0x97,
+       "  overloaded: a new one at 5.0 is told 0x97 Quota exceeded");
+    Client& v311 = fleet.make("late-311", MqttVersion::V311);
+    ok(!fleet.connected(v311, 3000) && v311.mqtt.status().connectReasonCode == 0x03,
+       "  and at 3.1.1, 0x03 Server unavailable");
+    Client& admin = fleet.make("admin-tool");
+    admin.login("admin", "x");
+    ok(fleet.connected(admin), "  an admin's login is let in");
+    Fleet own(broker.internalPort());
+    Client& self = own.make("own-conn");
+    self.login("own", "x");
+    ok(own.connected(self), "  the server's own login, on its own listener, is let in");
+    ok(before.mqtt.isConnected(), "  the device connected before stays");
+    admin.publish("plant/keep", "", MQ_QOS_1, true);
+    // Taken: acknowledged, here with 0x10 (nobody subscribes to it) - not 0x97.
+    ok(fleet.until([&] { return admin.completed + admin.failed >= 1; }) &&
+           (admin.completed == 1 || admin.lastFailure == MqttResult::NoMatchingSubscribers),
+       "  the admin's publish is taken (it clears what holds the memory)");
+    before.publish("plant/value", "1", MQ_QOS_1);
+    ok(fleet.until([&] { return before.completed + before.failed >= 1; }) &&
+           before.lastFailure == MqttResult::QuotaExceededByPeer,
+       "  a device's publish is refused 0x97, as before");
+    broker.overloaded(false);
+    Client& after = fleet.make("after");
+    ok(fleet.connected(after), "let go: a new one connects");
+    broker.stop();
+}
+
+// THE GUARD LETS GO OF MEMORY HELD ON PURPOSE. Retained messages and
+// connected sessions do not drain: a guard that waited for them held for
+// ever, every publish refused and every new connection with it.
+static void memoryGuardLetsGoOfHeldMemory() {
+    section("the memory guard: sustained, and it lets go of memory held and not growing");
+    MemoryGuardSettings s;
+    s.percent = 85;
+    s.sustainSamples = 5;
+    s.steadySamples = 20;
+    s.regrow = 5;
+    MemoryGuard g(s);
+    int acts = 0;
+    for (int i = 0; i < 4; i++) acts += g.sample(90, 0) != MemoryGuard::Act::None;
+    ok(acts == 0 && !g.holding(), "four samples past: not yet (a moment is not an overload)");
+    ok(g.sample(90, 0) == MemoryGuard::Act::TakeHold, "the fifth: it takes hold");
+    MemoryGuard spike(s);
+    ok(spike.sample(50, 96) == MemoryGuard::Act::TakeHold, "its container ten points past: at once");
+    MemoryGuard::Act act = MemoryGuard::Act::None;
+    int held = 0;
+    for (; held < 100 && act == MemoryGuard::Act::None; held++) act = g.sample(91 + (held % 2), 0);
+    ok(act == MemoryGuard::Act::LetGoSteady && held >= 20 && held <= 22,
+       "held and not growing for its steady time: it lets go (" + std::to_string(held) + " samples)");
+    equal<unsigned long long>("  and takes hold again five points past where it let go", g.armedAt(), 97u);
+    for (int i = 0; i < 10; i++) act = g.sample(92, 0);
+    ok(!g.holding(), "  the same memory: not again");
+    for (int i = 0; i < 5; i++) act = g.sample(98, 0);
+    ok(g.holding(), "  grown past it: again");
+    MemoryGuard growing(s);
+    for (int i = 0; i < 5; i++) growing.sample(86, 0);
+    bool letGo = false;
+    for (unsigned long long p = 87; p < 140; p += 2) letGo = letGo || growing.sample(p, 0) != MemoryGuard::Act::None;
+    ok(!letGo && growing.holding(), "still growing: it holds");
+    MemoryGuard near(s);
+    for (int i = 0; i < 5; i++) near.sample(90, 0);
+    bool nearLetGo = false;
+    for (int i = 0; i < 100; i++) nearLetGo = nearLetGo || near.sample(90, 96) == MemoryGuard::Act::LetGoSteady;
+    ok(!nearLetGo, "  never with the container near the kernel's limit");
+    MemoryGuard off(s);
+    for (int i = 0; i < 5; i++) off.sample(90, 0);
+    bool fell = false;
+    for (int i = 0; i < 5; i++) fell = off.sample(70, 0) == MemoryGuard::Act::LetGo || fell;
+    ok(fell, "ten points under for as long: it lets go");
+    MemoryGuardSettings never = s;
+    never.steadySamples = 0;
+    MemoryGuard waits(never);
+    for (int i = 0; i < 5; i++) waits.sample(90, 0);
+    bool waitsLetGo = false;
+    for (int i = 0; i < 200; i++) waitsLetGo = waitsLetGo || waits.sample(90, 0) != MemoryGuard::Act::None;
+    ok(!waitsLetGo, "memory-guard-steady-ms 0: it waits until the memory falls");
+}
+
 int main() {
     acrossShards();
     takeover();
     keptAcrossRestart();
     adminSetBeside();
+    serverWideCap();
+    refusedWhileOverloaded();
+    memoryGuardLetsGoOfHeldMemory();
 #if MQTT_TLS_SOCKETS
     namedListenerCaps();
     namedListenerLive();

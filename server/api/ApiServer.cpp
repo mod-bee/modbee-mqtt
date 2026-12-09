@@ -25,10 +25,13 @@
 
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/health_check_service_interface.h>
+#include <grpcpp/support/message_allocator.h>
+#include <google/protobuf/arena.h>
 #include <google/protobuf/util/json_util.h>
 #include <google/protobuf/stubs/common.h>   // GOOGLE_PROTOBUF_VERSION
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
@@ -40,6 +43,7 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 
 #if !defined(_WIN32)
 #include <sys/stat.h>   // chmod: the local socket's permissions
@@ -75,6 +79,94 @@ bool allowed(grpc::CallbackServerContext* context, const std::string& token) {
 grpc::Status refusedToken() {
     return grpc::Status(grpc::StatusCode::UNAUTHENTICATED,
                         "this call needs \"authorization: Bearer <token>\" (api.token)");
+}
+
+// CONSUME STREAMS OPENED AT THE PACE THE SERVER KEEPS UP WITH. Each open makes
+// a member, perhaps a group and its subscriptions; a client opening and
+// dropping streams in a loop - 16,000 a second - took the server's time from
+// everything else, and its own probe went unanswered for seconds. A bucket for
+// the whole server and one for each client address, each a second's worth of
+// opens deep: past either, RESOURCE_EXHAUSTED and when to come back.
+class OpenAdmission {
+public:
+    void configure(uint32_t total, uint32_t perClient) {
+        std::lock_guard<std::mutex> guard(_lock);
+        _total = total;
+        _perClient = perClient;
+        _all = Bucket{(double)total, Clock::now()};
+        _clients.clear();
+    }
+
+    // True: admitted. False: refused, `retryMs` from now it would be.
+    bool admit(const std::string& peer, uint32_t& retryMs) {
+        std::lock_guard<std::mutex> guard(_lock);
+        const Clock::time_point now = Clock::now();
+        Bucket* client = nullptr;
+        if (_perClient != 0) {
+            if (_clients.size() > 10000) prune(now);
+            auto at = _clients.find(peer);
+            if (at == _clients.end()) at = _clients.emplace(peer, Bucket{(double)_perClient, now}).first;
+            client = &at->second;
+            refill(*client, _perClient, now);
+        }
+        if (_total != 0) refill(_all, _total, now);
+        const bool allOk = _total == 0 || _all.tokens >= 1.0;
+        const bool clientOk = client == nullptr || client->tokens >= 1.0;
+        if (allOk && clientOk) {
+            if (_total != 0) _all.tokens -= 1.0;
+            if (client) client->tokens -= 1.0;
+            return true;
+        }
+        double wait = 0;
+        if (!allOk) wait = std::max(wait, (1.0 - _all.tokens) / _total);
+        if (!clientOk) wait = std::max(wait, (1.0 - client->tokens) / _perClient);
+        retryMs = (uint32_t)std::max(1.0, wait * 1000.0 + 1.0);
+        _refused++;
+        return false;
+    }
+
+    uint64_t refused() const { return _refused.load(); }
+
+private:
+    typedef std::chrono::steady_clock Clock;
+    struct Bucket {
+        double tokens;
+        Clock::time_point at;
+    };
+    static void refill(Bucket& b, uint32_t rate, Clock::time_point now) {
+        const double seconds = std::chrono::duration<double>(now - b.at).count();
+        b.at = now;
+        b.tokens = std::min((double)rate, b.tokens + seconds * rate);
+    }
+    // Clients whose bucket has filled again hold nothing worth keeping.
+    void prune(Clock::time_point now) {
+        for (auto at = _clients.begin(); at != _clients.end();) {
+            refill(at->second, _perClient, now);
+            at = at->second.tokens >= _perClient ? _clients.erase(at) : std::next(at);
+        }
+    }
+    std::mutex _lock;
+    uint32_t _total = 0, _perClient = 0;
+    Bucket _all{0, Clock::now()};
+    std::unordered_map<std::string, Bucket> _clients;
+    std::atomic<uint64_t> _refused{0};
+};
+
+OpenAdmission& openAdmission() {
+    static OpenAdmission admission;
+    return admission;
+}
+
+uint64_t consumeOpensRefused() { return openAdmission().refused(); }
+
+// A client's address without its port: "ipv4:10.0.0.7:51234" is "ipv4:10.0.0.7".
+std::string clientAddressOf(const std::string& peer) {
+    const size_t colon = peer.rfind(':');
+    if (colon == std::string::npos || colon + 1 >= peer.size()) return peer;
+    for (size_t i = colon + 1; i < peer.size(); i++) {
+        if (peer[i] < '0' || peer[i] > '9') return peer;
+    }
+    return peer.substr(0, colon);
 }
 
 grpc::Status noAuthority() {
@@ -347,6 +439,7 @@ void groupTo(const AppGroupInfo& info, v1::GroupInfo& group) {
     group.set_in_flight(info.inFlight);
     group.set_refused(info.refused);
     group.set_oldest_ms(info.oldestMs);
+    group.set_queued_bytes(info.queuedBytes);
 }
 
 // A Put refused: a kafka connection in a build without Kafka is not the
@@ -1296,6 +1389,13 @@ public:
             reply->set_authority_answer_p50_us(a.answerP50Us);
             reply->set_authority_answer_p99_us(a.answerP99Us);
         }
+        if (_s.messages) {
+            const AppHubStatus h = _s.messages->status();
+            reply->set_groups_held_bytes(h.heldBytes);
+            reply->set_groups_held_limit(h.heldBytesLimit);
+            reply->set_groups_full_by_bytes(h.fullByBytes);
+        }
+        reply->set_consume_opens_refused(consumeOpensRefused());
         done(grpc::Status::OK);
     }
 
@@ -1541,11 +1641,12 @@ class ConsumeReactor : public grpc::ServerBidiReactor<v1::ConsumeUp, v1::Consume
                        public AppConsumer,
                        public StreamSenders::Stream {
 public:
-    ConsumeReactor(AppHub& hub, StreamSenders& senders, bool allowedIn)
+    ConsumeReactor(AppHub& hub, StreamSenders& senders, bool allowedIn,
+                   const grpc::Status& refused = grpc::Status::OK)
         : _hub(hub), _senders(senders), _lane(senders.lane()) {
-        if (!allowedIn) {
+        if (!allowedIn || !refused.ok()) {
             _finished = true;
-            Finish(refusedToken());
+            Finish(!allowedIn ? refusedToken() : refused);
             return;
         }
         StartRead(&_up);
@@ -1597,17 +1698,36 @@ public:
             end(grpc::Status::OK);
             return;
         }
-        if (_member == nullptr) {
-            if (!_up.has_open()) {
-                end(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "the first message on a Consume stream is open"));
-                return;
+        grpc::Status failed = grpc::Status::OK;
+        {
+            // THE MEMBER IN USE: leave() - from OnWriteDone or OnDone, on
+            // another thread - closes it under this same lock. An ack read as
+            // the stream ended reached a member already closed and freed: a
+            // client acknowledging and going at once, as one that reconnects
+            // in a loop does, took the server down.
+            std::lock_guard<std::mutex> inUse(_memberLock);
+            AppHub::Member* member = nullptr;
+            bool ending = false;
+            {
+                std::lock_guard<std::mutex> guard(_lock);
+                member = _member;
+                ending = _ending;
             }
-            if (!open(_up.open())) return;
-        } else if (_up.has_ack()) {
-            _hub.ack(_member, std::vector<uint64_t>(_up.ack().ids().begin(), _up.ack().ids().end()));
-        } else if (_up.has_retry()) {
-            _hub.retry(_member, std::vector<uint64_t>(_up.retry().ids().begin(), _up.retry().ids().end()),
-                       _up.retry().after_ms());
+            if (ending) return;            // it is going: nothing more is read
+            if (!_opened) {
+                failed = _up.has_open() ? open(_up.open())
+                                        : grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                                                       "the first message on a Consume stream is open");
+            } else if (member != nullptr && _up.has_ack()) {
+                _hub.ack(member, std::vector<uint64_t>(_up.ack().ids().begin(), _up.ack().ids().end()));
+            } else if (member != nullptr && _up.has_retry()) {
+                _hub.retry(member, std::vector<uint64_t>(_up.retry().ids().begin(), _up.retry().ids().end()),
+                           _up.retry().after_ms());
+            }
+        }
+        if (!failed.ok()) {
+            end(failed);
+            return;
         }
         StartRead(&_up);
     }
@@ -1675,7 +1795,9 @@ private:
         sparkplug.set_gap((hosted.second & AppMessage::kSparkplugGap) != 0);
     }
 
-    bool open(const v1::ConsumeOpen& wire) {
+    // Under _memberLock (OnReadDone): the stream is ended by the caller on a failure.
+    grpc::Status open(const v1::ConsumeOpen& wire) {
+        _opened = true;
         _sparkplug = wire.sparkplug();
         AppConsumeOptions options;
         options.group = wire.group();
@@ -1714,13 +1836,10 @@ private:
                 next = _queue.front().down;
             }
         }
-        if (member == nullptr) {
-            end(grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, error));
-            return false;
-        }
+        if (member == nullptr) return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, error);
         dress(next);
         StartWrite(next);
-        return true;
+        return grpc::Status::OK;
     }
 
     // The member leaves the group - what it held goes to the others - and the
@@ -1741,6 +1860,7 @@ private:
     }
 
     void leave() {
+        std::lock_guard<std::mutex> inUse(_memberLock);     // not while an ack uses it (OnReadDone)
         AppHub::Member* member = nullptr;
         {
             std::lock_guard<std::mutex> guard(_lock);
@@ -1757,6 +1877,8 @@ private:
     bool _posted = false;     // on its sender's list (under _lock)
     bool _gone = false;       // OnDone() has been (under _lock)
     AppHub::Member* _member = nullptr;
+    bool _opened = false;                // its open was read (OnReadDone's thread only)
+    std::mutex _memberLock;              // held while _member is used, and while it is closed
     v1::ConsumeUp _up;
     std::mutex _lock;
     // A delivery, freed when it has been written.
@@ -2666,7 +2788,17 @@ public:
         : _config(config), _hub(hub), _senders(senders) {}
 
     grpc::ServerBidiReactor<v1::ConsumeUp, v1::ConsumeDown>* Consume(grpc::CallbackServerContext* context) override {
-        return new ConsumeReactor(_hub, _senders, allowed(context, _config.token));
+        const bool allowedIn = allowed(context, _config.token);
+        uint32_t retryMs = 0;
+        if (allowedIn && !openAdmission().admit(clientAddressOf(context->peer()), retryMs)) {
+            context->AddTrailingMetadata("retry-after-ms", std::to_string(retryMs));
+            return new ConsumeReactor(_hub, _senders, true,
+                                      grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
+                                                   "Consume streams are opened faster than the server takes them "
+                                                   "(api.consume-opens): open again in " +
+                                                       std::to_string(retryMs) + " ms"));
+        }
+        return new ConsumeReactor(_hub, _senders, allowedIn);
     }
 
     grpc::ServerUnaryReactor* Publish(grpc::CallbackServerContext* context, const v1::PublishRequest* request,
@@ -2915,11 +3047,47 @@ void hostInfoTo(const AppSparkplugHostInfo& info, v1::SparkplugHostInfo& wire) {
     wire.set_metrics_refused(info.metricsRefused);
 }
 
+// A CALL'S MESSAGES IN AN ARENA OF THEIR OWN: a SetValues of thousands of
+// values, or an edge node's info with a hundred thousand declarations, is as
+// many small objects, and freed one by one they left the heap in pieces - a
+// gateway's broker held 270 MB with nothing to do after a burst, and one read
+// every 10 s of a large node's info took an idle server over its memory guard
+// in five minutes. In an arena they come and go in a few blocks (from 64 kB,
+// at most 1 MB each).
+template <typename Request, typename Reply>
+class ArenaMessages : public grpc::MessageAllocator<Request, Reply> {
+    class Holder : public grpc::MessageHolder<Request, Reply> {
+    public:
+        Holder() : _arena(options()) {
+            this->set_request(google::protobuf::Arena::CreateMessage<Request>(&_arena));
+            this->set_response(google::protobuf::Arena::CreateMessage<Reply>(&_arena));
+        }
+        void Release() override { delete this; }
+
+    private:
+        static google::protobuf::ArenaOptions options() {
+            google::protobuf::ArenaOptions o;
+            o.start_block_size = 64 << 10;
+            o.max_block_size = 1 << 20;
+            return o;
+        }
+        google::protobuf::Arena _arena;
+    };
+
+public:
+    grpc::MessageHolder<Request, Reply>* AllocateMessages() override { return new Holder(); }
+};
+
 class SparkplugService final : public v1::Sparkplug::CallbackService {
 public:
     SparkplugService(const ApiServerConfig& config, AppConnections* connections, AppHub* hub,
                      const ApiServer::Services& services)
-        : _config(config), _connections(connections), _hub(hub), _services(services) {}
+        : _config(config), _connections(connections), _hub(hub), _services(services) {
+        SetMessageAllocatorFor_SetValues(&_valuesMessages);
+        SetMessageAllocatorFor_GetEdgeNode(&_edgeNodeMessages);
+        SetMessageAllocatorFor_ListEdgeNodes(&_edgeNodesMessages);
+        SetMessageAllocatorFor_ListNodes(&_nodesMessages);
+    }
 
     // --- Edge nodes ---
 
@@ -3541,6 +3709,10 @@ public:
 
 private:
     const ApiServerConfig& _config;
+    ArenaMessages<v1::SparkplugValuesRequest, v1::SparkplugValuesReply> _valuesMessages;
+    ArenaMessages<v1::SparkplugEdgeNodeRef, v1::SparkplugEdgeNodeInfo> _edgeNodeMessages;
+    ArenaMessages<v1::Empty, v1::SparkplugEdgeNodeList> _edgeNodesMessages;
+    ArenaMessages<v1::SparkplugNodesRequest, v1::SparkplugNodesReply> _nodesMessages;
     AppConnections* _connections;
     AppHub* _hub;
     const ApiServer::Services& _services;
@@ -3654,11 +3826,14 @@ ApiServer::ApiServer() : _impl(new Impl()) {}
 
 ApiServer::~ApiServer() { stop(); }
 
+uint64_t ApiServer::consumeOpensRefused() { return openAdmission().refused(); }
+
 bool ApiServer::start(const ApiServerConfig& config, const Services& services, std::string& error) {
     (void)thisRun();     // started now, not at the first Hello
     Impl& self = *_impl;
     self.config = config;
     self.services = services;
+    openAdmission().configure(config.consumeOpensPerSecond, config.consumeOpensPerClient);
     Authority* authority = services.authority;
     AppHub* messages = services.messages;
     AppConnections* connections = services.connections;
@@ -3683,6 +3858,11 @@ bool ApiServer::start(const ApiServerConfig& config, const Services& services, s
     grpc::ServerBuilder builder;
     builder.SetMaxReceiveMessageSize(config.maxMessageBytes);
     builder.SetMaxSendMessageSize(config.maxMessageBytes);
+    if (config.memoryQuotaBytes > 0) {
+        grpc::ResourceQuota quota("modbee-api");
+        quota.Resize(config.memoryQuotaBytes);
+        builder.SetResourceQuota(quota);
+    }
     std::vector<std::unique_ptr<int>> ports;
     for (const std::string& address : config.addresses) {
         if (address.compare(0, 5, "unix:") == 0) {

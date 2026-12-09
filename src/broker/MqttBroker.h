@@ -466,6 +466,13 @@ struct MqttBrokerConnection {
     // yet: told admitted() once, when its CONNECT is accepted or it closes.
     bool admitting = false;
 
+    // Let in while the memory guard held (an admin's login): its publishes are
+    // taken too, so it can clear what holds the memory.
+    bool overloadExempt = false;
+    // Taken past the whole server's cap (shareConnectionCount): answered where
+    // it landed, never handed on - every broker is as full.
+    bool overCap = false;
+
     MqttLink link;
 
     // The quota for messages going TOWARDS this client, bounded by the
@@ -739,6 +746,23 @@ public:
     // reading acknowledgements. Set by whoever watches the memory: a server
     // near the memory it may use. Null: never.
     void watchOverload(const std::atomic<bool>* flag) { _overload = flag; }
+    // WHO STILL GETS IN while it holds: a connection on a listener that takes
+    // one login only (the server's own), and any login `exempt` says yes to
+    // (an admin's tools, to clear what holds the memory). Everyone else is
+    // answered at once - CONNACK 0x97 Quota exceeded at 5.0, 0x03 Server
+    // unavailable at 3.1.1 - and closed: never left waiting in the backlog.
+    void exemptFromOverload(bool (*exempt)(void* context, const MqttSpan& login), void* context) {
+        _overloadExempt = exempt;
+        _overloadExemptContext = context;
+    }
+    // ONE COUNT FOR THE WHOLE SERVER: the live connections of every broker
+    // sharing `live`, held to `cap` (0: no cap of the server's) beside this
+    // broker's own maxConnections. A connection past it is answered 0x89
+    // Server busy and closed, as one past this broker's own limit is.
+    void shareConnectionCount(std::atomic<size_t>* live, const std::atomic<size_t>* cap) {
+        _sharedLive = live;
+        _sharedCap = cap;
+    }
 #endif
 
 #if defined(MQTT_PLATFORM_HOST)
@@ -899,6 +923,25 @@ private:
     MqttBrokerClientEventFn _onClientEvent = nullptr;
 #if defined(MQTT_PLATFORM_HOST)
     const std::atomic<bool>* _overload = nullptr;
+    bool (*_overloadExempt)(void* context, const MqttSpan& login) = nullptr;
+    void* _overloadExemptContext = nullptr;
+    std::atomic<size_t>* _sharedLive = nullptr;
+    const std::atomic<size_t>* _sharedCap = nullptr;
+    // The server's count, kept with this broker's own.
+    void countLive() {
+        _liveConnections++;
+        if (_sharedLive != nullptr) _sharedLive->fetch_add(1, std::memory_order_relaxed);
+    }
+    void uncountLive() {
+        if (_liveConnections == 0) return;
+        _liveConnections--;
+        if (_sharedLive != nullptr) _sharedLive->fetch_sub(1, std::memory_order_relaxed);
+    }
+    bool serverFull() const {
+        if (_sharedLive == nullptr || _sharedCap == nullptr) return false;
+        const size_t cap = _sharedCap->load(std::memory_order_relaxed);
+        return cap != 0 && _sharedLive->load(std::memory_order_relaxed) >= cap;
+    }
     bool _listenerReady = true;      // the readiness set said a listener has a connection waiting
 #endif
     void* _clientEventContext = nullptr;
@@ -1184,7 +1227,7 @@ private:
     void finishClosing(MqttBrokerConnection& connection, mq_time_t now);
     // `pooled`: for a connection counted in a listener's own pool, which
     // maxConnections does not limit - only the slots kept for them.
-    MqttBrokerConnection* freeConnection(bool pooled = false);
+    MqttBrokerConnection* freeConnection(bool pooled = false, bool handedOver = false);
     MqttBrokerConnection* connectionForSession(const MqttBrokerSession& session);
 
     // --- Packets in ---
