@@ -3848,7 +3848,7 @@ void MqttSparkplugNode::handleCommand(const MqttSparkplugTopicParts& parts,
             continue;
         }
 
-        acceptWrite((size_t)point, metric.value);
+        if (_applyWrites) acceptWrite((size_t)point, metric.value);
         _commandsApplied++;
 
         MqttSparkplugCommand command;

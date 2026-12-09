@@ -597,6 +597,16 @@ public:
     void queueWrites(size_t depth);
     size_t writeQueueDepth() const { return _writeDepth; }
 
+    // WHETHER A WRITE BECOMES THE METRIC'S VALUE. On by default: a host's
+    // write to a writable metric is its value (or waits in the write queue),
+    // reported at the next publish - a node that acts on its own commands.
+    // Off: the command is handed on (onCommand()) and nothing else; the value
+    // stays what the application last set, and it reports the outcome itself
+    // once it has acted (a gateway that writes a PLC first). A write is a
+    // request, and its echo before the act told the host it was done.
+    void applyWrites(bool on) { _applyWrites = on; }
+    bool appliesWrites() const { return _applyWrites; }
+
     // The oldest write waiting, without taking it - for a program that looks
     // before it decides. Its text stays valid until it is taken.
     bool peekAt(size_t index, MqttSparkplugValue& into) const;
@@ -1360,6 +1370,7 @@ private:
     size_t _pointSlots = 0;
     size_t _metricLimit = 0;   // 0: the platform's default, metricLimit()
     size_t _writeDepth = 0;    // queueWrites(); 0 = the latest write wins
+    bool _applyWrites = true;  // applyWrites()
     uint32_t _writesLost = 0;
     uint64_t _nextAlias = 1;
 

@@ -32,6 +32,12 @@ minor version may change the API or the configuration, and says how here.
   its environment - `MODBEE_SESSIONS_SYNC=full` ran as `normal`. And `metrics:` was read only when the file had
   the section, so `MODBEE_METRICS_PORT` and `--set metrics.port=` did nothing: a setting of it alone turns
   metrics on now.
+- **An API edge node no longer echoes a host's write as the metric's value**: a write to a metric declared
+  `writable` was kept as its value and published back at the node's next publish (NDATA, its next NBIRTH),
+  though the API says the node applies none itself - a write is a request, and the echo told the host it was done
+  before the application had acted. A platform's Live Demand lease came back as data and flapped on it. The
+  command still reaches the application; the value is what it sets (SetValues). The library's node has
+  `applyWrites(false)` for this; its default, a node that carries out its own writes, is unchanged.
 - **A watch keeps a slow reader's newest state, not every change**: `Connections.Watch` and
   `Sparkplug.WatchEdgeNodes` queued every change for a caller that read slower than they came, without limit;
   what waits is at most one for each connection or edge node now.

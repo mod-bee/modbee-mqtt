@@ -1636,6 +1636,8 @@ void AppConnections::startEdgeNode(Connection& c) {
         node.node(e->spec.node.c_str());
         if (!e->spec.primaryHostId.empty()) node.primaryHost(e->spec.primaryHostId.c_str());
         node.rebirthOnHostOnline(e->spec.rebirthOnHostOnline);
+        // A write is the application's to act on, and to report (SetValues) once it has.
+        node.applyWrites(false);
         node.epochNow((uint64_t)utcNowMs());
         for (const std::string& d : e->spec.devices) node.addDevice(d.c_str());
         // The definitions first: an instance set later is checked against them.

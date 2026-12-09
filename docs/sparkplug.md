@@ -306,6 +306,16 @@ counts the drop (`writesLost()`, `writesLostAt(index)`). A queued write
 becomes the metric's value when it is taken, and is reported back then. Text
 is copied, so a queued STRING survives the packets that follow it.
 
+A node whose writes are carried out elsewhere - a gateway that writes the PLC
+first - turns applying them off: the command is still handed to `onCommand()`,
+but the metric keeps the value the application last set, and the application
+reports the outcome with `set()` once it has acted. A write is a request;
+echoed at once, it told the host it was done before it was.
+
+```cpp
+node.applyWrites(false);        // the server's API edge nodes run this way
+```
+
 A write the node refuses is not given to `onCommand()` - so an application
 that acts on what its handler is given never acts on one - but it can be seen,
 with the reason, through `onCommandRefused()`:
