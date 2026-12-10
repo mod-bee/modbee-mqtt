@@ -55,7 +55,7 @@ MODBEE_API=unix:/tmp/modbee-api.sock npm run tck
   PASS          SendCommandTest  (39 passed, 0 failed)
                 OVERALL: PASS
   SKIP          MultipleBrokerTest
-                needs a second broker for the host to fail over to (item 6: client broker failover)
+                needs a second broker for the host to fail over to
 
   5 of 5 run passed, 1 skipped; 131 assertions passed, 0 failed.
 ```

@@ -26,7 +26,16 @@
 //
 // PAST A GROUP'S MEMORY SHARE (on_full: keep) its newest messages are kept
 // here alone: put at once (no write-after wait - nothing else holds them),
-// and read back (readMessages) as the group has room in memory again.
+// and read back (readMessages) as the group has room in memory again. What
+// AppHub holds of them does not grow with how many there are: it reads the
+// next few ids ahead (readSpilled) and only counts the rest.
+//
+// SMALL ON DISK. Each message is one row: its group by number, not by name,
+// and its fields with varint lengths. What a Sparkplug host knew of its
+// aliases - the same table for every message of a device until its next
+// birth - is written once, in `names`, and each message names the row.
+// Each commit deletes before it adds, so the pages a dropped message frees
+// are filled again in the same commit, and journaled once.
 //
 // WHAT IS NOT KEPT: which member held a message. After a restart every message
 // waits for the group again, marked `replay` and `redelivered` - the server
@@ -41,6 +50,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -54,6 +64,7 @@ std::string encodeAppMessage(const AppMessage& message);
 bool decodeAppMessage(const void* data, int size, AppMessage& message);
 
 struct sqlite3;
+struct sqlite3_stmt;
 
 struct GroupStoreConfig {
     std::string directory;       // groups.db in it
@@ -76,18 +87,24 @@ struct GroupStoreConfig {
     // message wrote several times its bytes (a dead group spilling to disk).
     // What waits for it is held in memory meanwhile, as for writeAfterMs; a
     // publisher whose acknowledgement waits for the disk waits this much
-    // longer at most. 0: each change as soon as it is due.
-    uint32_t batchMs = 200;
+    // longer at most. 0: each change as soon as it is due. A second: every
+    // commit also rewrites a few pages whatever it holds (the table's and its
+    // index's ends, the file's header, the journal's) - at 200 ms those were
+    // half again what a dead group spilling a thousand messages a second
+    // wrote; a spilled message waits in memory this long at most.
+    uint32_t batchMs = 1000;
 };
 
 // A group as it was kept, and its messages, oldest first: read into memory
-// up to its share, the rest left on disk (id, bytes), newer than all of those.
+// up to its share, the rest left on disk, newer than all of those - counted,
+// not listed: a group that kept millions does not come back as a list of them.
 struct StoredGroup {
     std::string name, connection;
     AppConsumeOptions options;
     int64_t emptySinceMs = 0;    // UTC: when its last member left
     std::vector<std::pair<uint64_t, std::shared_ptr<AppMessage>>> messages;   // by the id it was kept under
-    std::vector<std::pair<uint64_t, uint64_t>> onDisk;                         // id, bytes
+    uint64_t onDisk = 0, diskBytes = 0;   // left on disk: how many, and their bytes (GroupStore::diskCostOf)
+    uint64_t onDiskFrom = 0;              // the id of the first of them; every later one of the group is too
 };
 
 struct GroupStoreStatus {
@@ -103,7 +120,7 @@ public:
     // free for a new message. `committed` is called on the writer's thread
     // after every commit. Each group's messages are read into memory up to
     // `memoryBytes` divided among the groups (0: no cap) and `maxMessages`;
-    // past that, StoredGroup::onDisk names them, to be read back later.
+    // past that, StoredGroup::onDisk counts them, to be read back later.
     bool open(std::vector<StoredGroup>& groups, uint64_t& nextId, std::function<void()> committed,
               std::string& error, uint64_t memoryBytes = 0, size_t maxMessages = (size_t)-1);
     // Whatever is still to be written, then the writer stops.
@@ -117,14 +134,23 @@ public:
     // The message is shared, not copied: encoded only if it is written.
     // `now`: kept here alone (past a group's memory share) - written without
     // the writeAfterMs wait, ahead of younger messages still in theirs.
+    // `diskBytes`: what it is counted at on disk (diskCostOf; 0: worked out
+    // here), as readSpilled and open give it back.
     uint64_t putMessage(uint64_t id, const std::string& name, const std::string& connection,
-                        const std::shared_ptr<const AppMessage>& message, bool now = false);
-    uint64_t dropMessage(uint64_t id);
+                        const std::shared_ptr<const AppMessage>& message, bool now = false, uint64_t diskBytes = 0);
+    uint64_t dropMessage(uint64_t id, const std::string& name, const std::string& connection);
     // READ BACK messages put with `now`, by id, from wherever each is: still
     // waiting for the writer, being written, or in the file. One not found
     // (dropped, or its write failed) is left out. From one thread at a time.
     void readMessages(const std::vector<uint64_t>& ids,
                       std::unordered_map<uint64_t, std::shared_ptr<const AppMessage>>& out);
+    // THE NEXT A GROUP KEPT, after id `after`, in order: (id, diskBytes) of
+    // at most `most`, from the file - what is still waiting for the writer is
+    // not there yet. From one thread at a time, as readMessages.
+    void readSpilled(const std::string& name, const std::string& connection, uint64_t after, size_t most,
+                     std::vector<std::pair<uint64_t, uint64_t>>& out);
+    // What a message takes in the file, about: its row, its index entry.
+    static uint64_t diskCostOf(const AppMessage& message);
 
     // Every change up to this number is on disk.
     uint64_t committed() const { return _committed.load(); }
@@ -136,6 +162,7 @@ public:
     bool flush(uint32_t ms);
 
     GroupStoreStatus status() const;
+    uint64_t commits() const { return _commits.load(std::memory_order_relaxed); }
     std::string path() const;
 
     // A change on its way to the file. Defined here, not in the .cpp: a
@@ -146,9 +173,12 @@ public:
         std::string name, connection;
         AppConsumeOptions options;
         int64_t emptySinceMs = 0;
+        int64_t key = 0;              // the group's number in the file
         std::string message;          // encoded - as it is written
         std::shared_ptr<const AppMessage> pending;    // PutMessage: until then
+        std::shared_ptr<const AppSparkplugNames> names;   // PutMessage: written once, named by its row
         size_t bytes = 0;             // PutMessage: its payload, for behind()
+        uint64_t diskBytes = 0;       // PutMessage: diskCostOf
         bool now = false;             // PutMessage: no writeAfterMs wait (putMessage's `now`)
         std::chrono::steady_clock::time_point at;     // made
         uint64_t number = 0;          // queue()'s answer
@@ -184,9 +214,29 @@ private:
     std::chrono::steady_clock::time_point _lastCommit{};
     std::atomic<uint64_t> _commits{0}, _changes{0}, _failures{0};
 
+    // Each group's number in the file, by (connection, name); under _lock.
+    std::map<std::pair<std::string, std::string>, int64_t> _keys;
+    int64_t _nextKey = 1;
+    int64_t keyOf(const std::string& name, const std::string& connection);   // under _lock: made if new
+
+    // The writer's: each alias table a group wrote lately, by the group and
+    // the table, and the row it is in (the id of the message that wrote it).
+    // A message names a row its group wrote fewer than kNamesSpan ids before
+    // it, so a row older than that by the group's oldest message still kept
+    // is named by none and goes.
+    struct NamesRow {
+        std::weak_ptr<const AppSparkplugNames> names;
+        uint64_t row = 0;
+    };
+    std::map<std::pair<int64_t, const AppSparkplugNames*>, NamesRow> _namesRows;
+    std::map<int64_t, uint64_t> _namesFloor;   // by group: every names row of it below this is gone
+
     uint64_t queue(Change change);
     void write();
-    bool apply(const std::vector<Change>& batch);
+    bool apply(std::vector<Change>& batch);
     bool load(std::vector<StoredGroup>& groups, uint64_t& nextId, std::string& error, uint64_t memoryBytes,
               size_t maxMessages);
+    bool migrate(const std::map<std::pair<std::string, std::string>, int64_t>& keys, std::string& error);
+    uint64_t namesRowFor(const Change& change, sqlite3_stmt* putNames, bool& ok);
+    bool forgetNames(int64_t key);
 };

@@ -164,14 +164,9 @@ uint64_t costOf(const AppMessage& m, size_t entry) {
     return n;
 }
 
-// What a message kept on disk takes there, about: its fields as GroupStore
-// encodes them, its row's group and id.
-uint64_t diskCostOf(const AppMessage& m, const std::string& name, const std::string& connection) {
-    uint64_t n = 64 + m.topic.size() + m.payload.size() + m.clientId.size() + m.login.size() + m.tag.size() +
-                 m.origin.size() + m.connection.size() + name.size() + connection.size();
-    if (!m.properties.empty()) n += 64 + (uint64_t)m.properties.user.size() * 48;
-    return n;
-}
+// What one kept on disk will cost once read back, about (as GroupStore::open
+// reckons it): its bytes there, the message, its entry and their blocks.
+uint64_t memoryOfSpilled(uint64_t disk) { return disk + sizeof(AppMessage) + 256; }
 }  // namespace
 
 struct AppHub::Group {
@@ -189,20 +184,38 @@ struct AppHub::Group {
     uint64_t serial = 0;                           // this group, not another made later under its name
     uint64_t nextSeq = 1;                          // Entry::seq
     // PAST ITS MEMORY SHARE (on_full: keep): its newest, on disk alone, in
-    // order - every one newer than all it holds in memory. The first
-    // `promoted` are counted in memory already (queued, queuedBytes), room
-    // having come: the timer reads them back (refill) and deals them.
+    // order - every one newer than all it holds in memory. WHAT IT HOLDS OF
+    // THEM DOES NOT GROW WITH HOW MANY THERE ARE: the oldest few are known
+    // here (`ahead`: id and bytes, read ahead from the file as they are
+    // wanted - GroupStore::readSpilled), the rest only counted (`past`). A
+    // list of every one, 24 bytes each until it was read back, grew with the
+    // disk allowance - 450 MB for a 4 GB allowance on a gateway given 256.
+    // The first `promoted` of `ahead` are counted in memory already (queued,
+    // queuedBytes), room having come: the timer reads them back (refill) and
+    // deals them. `ahead` itself is counted in queuedBytes, at kAheadCost each.
     struct Spilled {
         uint64_t id = 0;                           // in the GroupStore
-        uint64_t disk = 0;                         // what it takes there, about
-        uint64_t memory = 0;                       // what it will cost held, about
+        uint64_t disk = 0;                         // what it takes there (GroupStore::diskCostOf)
     };
-    std::deque<Spilled> spill;
+    std::deque<Spilled> ahead;
     size_t promoted = 0;
-    uint64_t diskBytes = 0;                        // of `spill` past `promoted`
+    uint64_t pastCount = 0, pastBytes = 0;         // on disk after `ahead`: how many, their bytes
+    uint64_t lastKnown = 0;                        // every one in `past` has a greater id than this
+    uint64_t lastSpill = 0;                        // the GroupStore change that put the newest
+    // A read ahead found no more at the store's commit count readAheadAt:
+    // none again until it has had another.
+    bool readAheadDry = false;
+    uint64_t readAheadAt = 0;
+    uint64_t diskBytes = 0;                        // of `ahead` past `promoted`, and `past`
     uint64_t droppedOldest = 0;
-    size_t onDisk() const { return spill.size() - promoted; }
+    size_t onDisk() const { return ahead.size() - promoted + (size_t)pastCount; }
+    bool spilling() const { return !ahead.empty() || pastCount != 0; }
 };
+
+namespace {
+// What one entry of Group::ahead costs held: itself and its deque's slot.
+const uint64_t kAheadCost = sizeof(AppHub::Group::Spilled) + 16;
+}  // namespace
 
 struct AppHub::Shard {
     uint32_t index = 0;
@@ -264,7 +277,7 @@ bool AppHub::begin(size_t shards, std::string& error) {
         c.syncFull = _config.syncFull;
         c.maxPendingBytes = _config.maxPendingBytes;
         c.writeAfterMs = _config.syncFull ? 0 : _config.writeAfterMs;
-        c.batchMs = _config.writeBatchMs >= 0 ? (uint32_t)_config.writeBatchMs : (_config.syncFull ? 0u : 200u);
+        c.batchMs = _config.writeBatchMs >= 0 ? (uint32_t)_config.writeBatchMs : (_config.syncFull ? 0u : 1000u);
         _store.reset(new GroupStore(c));
         std::vector<StoredGroup> kept;
         // After each commit the shards look at the PUBACKs they hold. Each
@@ -303,17 +316,16 @@ bool AppHub::begin(size_t shards, std::string& error) {
                 _heldBytes += entry->cost;
                 _restoredMessages++;
             }
-            // Past its share: still on disk, read back as it has room.
-            for (const auto& onDisk : one.onDisk) {
-                Group::Spilled spilled;
-                spilled.id = onDisk.first;
-                spilled.disk = onDisk.second;
-                spilled.memory = onDisk.second + sizeof(AppMessage) + sizeof(Entry) + 160;
-                group->spill.push_back(spilled);
-                group->diskBytes += spilled.disk;
-                _diskBytes += spilled.disk;
-                _onDisk++;
-                _restoredMessages++;
+            // Past its share: still on disk, counted; read ahead and back as
+            // it has room.
+            if (one.onDisk != 0) {
+                group->pastCount = one.onDisk;
+                group->pastBytes = one.diskBytes;
+                group->lastKnown = one.onDiskFrom - 1;
+                group->diskBytes += one.diskBytes;
+                _diskBytes += one.diskBytes;
+                _onDisk += one.onDisk;
+                _restoredMessages += one.onDisk;
             }
             _keptGroups++;
             _restoredGroups++;
@@ -493,7 +505,7 @@ bool AppHub::take(Group& group, const std::shared_ptr<const AppMessage>& message
     // committed past it (a crash then had nothing to replay).
     const bool connectionsRefuse = !group.connection.empty() && group.options.onFull == AppOnFull::Refuse;
     if (!connectionsRefuse &&
-        (group.queued >= _config.maxQueued || writerBehind || outOfBytes || !group.spill.empty())) {
+        (group.queued >= _config.maxQueued || writerBehind || outOfBytes || group.spilling())) {
         group.refused++;
         (group.options.onFull == AppOnFull::Refuse ? _refused : _dropped)++;
         if (outOfBytes) _fullByBytes++;
@@ -548,14 +560,14 @@ uint64_t AppHub::diskLimitOf(const Group& group) const {
 // every message, so neither a publisher nor a connection is ever held back.
 bool AppHub::keep(Group& group, const std::shared_ptr<const AppMessage>& message, uint64_t cost, uint64_t* change) {
     // Room in memory, and nothing on disk ahead of it: held, as by any group.
-    if (group.spill.empty() && !memoryFull(group, cost)) {
+    if (!group.spilling() && !memoryFull(group, cost)) {
         hold(group, message, cost, change);
         return true;
     }
     uint64_t dropped = 0;
     // A writer that has fallen behind takes nothing more to keep alone.
     if (canSpill(group) && !_store->behind()) {
-        const uint64_t disk = diskCostOf(*message, group.name, group.connection);
+        const uint64_t disk = GroupStore::diskCostOf(*message);
         const uint64_t limit = diskLimitOf(group);
         bool room = disk <= limit;
         // Its oldest go until it has room: the oldest not yet sent in memory
@@ -567,18 +579,32 @@ bool AppHub::keep(Group& group, const std::shared_ptr<const AppMessage>& message
                 room = false;
                 break;
             }
+            // Its oldest on disk not read ahead yet - the file has not given
+            // them back so far (a moment after a start, or a burst): over its
+            // allowance by what comes meanwhile, until the timer has them. Not
+            // the newest dropped for the oldest, nor all it holds in memory
+            // for none of the disk's.
+            if (group.ahead.size() == group.promoted) {
+                wantReadAhead(group);
+                break;
+            }
             if (!dropOldestInMemory(group)) dropOldestOnDisk(group);
             dropped++;
             promote(group);
         }
         if (room) {
-            Group::Spilled spilled;
-            spilled.id = _nextStored++;
-            spilled.disk = disk;
-            spilled.memory = cost;
-            const uint64_t n = _store->putMessage(spilled.id, group.name, group.connection, message, true);
+            const uint64_t id = _nextStored++;
+            const uint64_t n = _store->putMessage(id, group.name, group.connection, message, true, disk);
             if (change) *change = n;
-            group.spill.push_back(spilled);
+            if (!group.spilling()) group.lastKnown = id - 1;
+            // Next after all it knows of: known too, while `ahead` has room.
+            if (group.pastCount == 0 && group.ahead.size() < aheadCap()) {
+                pushAhead(group, id, disk);
+            } else {
+                group.pastCount++;
+                group.pastBytes += disk;
+            }
+            group.lastSpill = n;
             group.diskBytes += disk;
             _diskBytes += disk;
             _onDisk++;
@@ -591,7 +617,7 @@ bool AppHub::keep(Group& group, const std::shared_ptr<const AppMessage>& message
     // NO DISK FOR IT - a stream of its own, a server that keeps nothing on
     // disk, api.group-disk-mb 0, or the disk not taking more now: in memory,
     // its oldest not yet sent dropped to make room.
-    if (group.spill.empty()) {
+    if (!group.spilling()) {
         while (memoryFull(group, cost) && dropOldestInMemory(group)) dropped++;
         if (dropped) droppedOldest(group, dropped);
         if (!memoryFull(group, cost)) {
@@ -606,6 +632,44 @@ bool AppHub::keep(Group& group, const std::shared_ptr<const AppMessage>& message
     group.refused++;
     _dropped++;
     return false;
+}
+
+// READ AHEAD: at most a 16th of a group's memory share in ids and bytes of
+// what it kept on disk - enough for the timer's next passes - and at least a
+// few hundred.
+size_t AppHub::aheadCap() const {
+    const uint64_t share = _config.maxHeldBytes != 0 ? shareOfHeld() : (uint64_t)_config.maxQueued * 1024;
+    return (size_t)std::max<uint64_t>(256, share / 16 / kAheadCost);
+}
+
+void AppHub::pushAhead(Group& group, uint64_t id, uint64_t disk) {
+    Group::Spilled spilled;
+    spilled.id = id;
+    spilled.disk = disk;
+    group.ahead.push_back(spilled);
+    group.lastKnown = id;
+    group.queuedBytes += kAheadCost;
+    _heldBytes += kAheadCost;
+}
+
+std::pair<uint64_t, uint64_t> AppHub::popAhead(Group& group) {
+    const Group::Spilled oldest = group.ahead.front();
+    group.ahead.pop_front();
+    group.queuedBytes -= std::min(group.queuedBytes, kAheadCost);
+    _heldBytes -= std::min(_heldBytes, kAheadCost);
+    return std::make_pair(oldest.id, oldest.disk);
+}
+
+// The timer reads ahead when few known are left, and only once the file has
+// had a commit since it last found nothing more: not at every message.
+void AppHub::wantReadAhead(Group& group) {
+    if (group.pastCount == 0 || !_store) return;
+    if (group.ahead.size() - group.promoted >= aheadCap() / 2) return;
+    if (group.readAheadDry && group.readAheadAt == _store->commits()) return;
+    if (!_refillWanted) {
+        _refillWanted = true;
+        _tick.notify_all();
+    }
 }
 
 bool AppHub::dropOldestInMemory(Group& group) {
@@ -625,38 +689,43 @@ bool AppHub::dropOldestInMemory(Group& group) {
     if (from == nullptr) return false;
     std::shared_ptr<Entry> entry = std::move(from->front());
     from->pop_front();
-    if (_store && entry->stored != 0) _store->dropMessage(entry->stored);
+    if (_store && entry->stored != 0) _store->dropMessage(entry->stored, group.name, group.connection);
     release(group, *entry);
     group.queued -= std::min<size_t>(group.queued, 1);
     return true;
 }
 
-void AppHub::dropOldestOnDisk(Group& group) {
-    if (group.spill.empty()) return;
-    const Group::Spilled oldest = group.spill.front();
-    group.spill.pop_front();
+bool AppHub::dropOldestOnDisk(Group& group) {
+    if (group.ahead.empty()) return false;
+    const std::pair<uint64_t, uint64_t> popped = popAhead(group);
+    Group::Spilled oldest;
+    oldest.id = popped.first;
+    oldest.disk = popped.second;
     if (group.promoted > 0) {
         // Counted in memory already, not yet read back.
+        const uint64_t memory = memoryOfSpilled(oldest.disk);
         group.promoted--;
         group.queued -= std::min<size_t>(group.queued, 1);
-        group.queuedBytes -= std::min(group.queuedBytes, oldest.memory);
-        _heldBytes -= std::min(_heldBytes, oldest.memory);
+        group.queuedBytes -= std::min(group.queuedBytes, memory);
+        _heldBytes -= std::min(_heldBytes, memory);
     } else {
         group.diskBytes -= std::min(group.diskBytes, oldest.disk);
         _diskBytes -= std::min(_diskBytes, oldest.disk);
         _onDisk -= std::min<uint64_t>(_onDisk, 1);
     }
-    if (_store) _store->dropMessage(oldest.id);
+    if (_store) _store->dropMessage(oldest.id, group.name, group.connection);
+    return true;
 }
 
 void AppHub::promote(Group& group) {
     const size_t before = group.promoted;
-    while (group.promoted < group.spill.size()) {
-        const Group::Spilled& next = group.spill[group.promoted];
-        if (memoryFull(group, next.memory)) break;
+    while (group.promoted < group.ahead.size()) {
+        const Group::Spilled& next = group.ahead[group.promoted];
+        const uint64_t memory = memoryOfSpilled(next.disk);
+        if (memoryFull(group, memory)) break;
         group.queued++;
-        group.queuedBytes += next.memory;
-        _heldBytes += next.memory;
+        group.queuedBytes += memory;
+        _heldBytes += memory;
         group.diskBytes -= std::min(group.diskBytes, next.disk);
         _diskBytes -= std::min(_diskBytes, next.disk);
         _onDisk -= std::min<uint64_t>(_onDisk, 1);
@@ -666,6 +735,7 @@ void AppHub::promote(Group& group) {
         _refillWanted = true;
         _tick.notify_all();
     }
+    wantReadAhead(group);
 }
 
 // Counted, and said - at most once a second, what came since folded in.
@@ -686,31 +756,55 @@ void AppHub::droppedOldest(Group& group, uint64_t n) {
     _droppedUnsaid = 0;
 }
 
-// READ BACK what was promoted: off the hub's lock (the shards go on taking),
-// then dealt in order - each still the group's oldest on disk, unless it was
-// dropped meanwhile.
+// READ BACK what was promoted, and READ AHEAD the ids of what comes after:
+// off the hub's lock (the shards go on taking), then dealt in order - each
+// still the group's oldest on disk, unless it was dropped meanwhile.
 void AppHub::refill(std::unique_lock<std::mutex>& guard) {
     if (!_store || !_refillWanted) return;
     _refillWanted = false;
     struct Job {
-        std::string key;
-        uint64_t serial;
+        std::string key, name, connection;
+        uint64_t serial = 0;
         std::vector<uint64_t> ids;
+        // Read ahead: after this id, at most this many; and whether every one
+        // the group put was through the writer before the read.
+        uint64_t after = 0;
+        size_t most = 0;
+        uint64_t commits = 0;
+        bool allWritten = false;
     };
     std::vector<Job> jobs;
+    const size_t cap = aheadCap();
     for (auto& named : _groups) {
         Group& group = *named.second;
-        if (group.promoted == 0) continue;
+        const bool readAhead = group.pastCount != 0 && group.ahead.size() - group.promoted < cap / 2 &&
+                               !(group.readAheadDry && group.readAheadAt == _store->commits());
+        if (group.promoted == 0 && !readAhead) continue;
         Job job;
         job.key = named.first;
         job.serial = group.serial;
-        for (size_t i = 0; i < group.promoted; i++) job.ids.push_back(group.spill[i].id);
+        for (size_t i = 0; i < group.promoted; i++) job.ids.push_back(group.ahead[i].id);
+        if (readAhead) {
+            job.name = group.name;
+            job.connection = group.connection;
+            job.after = group.lastKnown;
+            const size_t room = cap > group.ahead.size() ? cap - group.ahead.size() : 0;
+            job.most = (size_t)std::min<uint64_t>(group.pastCount, room);
+            job.commits = _store->commits();
+            job.allWritten = _store->committed() >= group.lastSpill;
+        }
         jobs.push_back(std::move(job));
     }
     if (jobs.empty()) return;
     guard.unlock();
     std::vector<std::unordered_map<uint64_t, std::shared_ptr<const AppMessage>>> read(jobs.size());
-    for (size_t j = 0; j < jobs.size(); j++) _store->readMessages(jobs[j].ids, read[j]);
+    std::vector<std::vector<std::pair<uint64_t, uint64_t>>> next(jobs.size());
+    for (size_t j = 0; j < jobs.size(); j++) {
+        if (!jobs[j].ids.empty()) _store->readMessages(jobs[j].ids, read[j]);
+        if (jobs[j].most != 0) {
+            _store->readSpilled(jobs[j].name, jobs[j].connection, jobs[j].after, jobs[j].most, next[j]);
+        }
+    }
     guard.lock();
     uint64_t lost = 0;
     for (size_t j = 0; j < jobs.size(); j++) {
@@ -718,12 +812,11 @@ void AppHub::refill(std::unique_lock<std::mutex>& guard) {
         if (found == _groups.end() || found->second->serial != jobs[j].serial) continue;
         Group& group = *found->second;
         for (uint64_t id : jobs[j].ids) {
-            if (group.promoted == 0 || group.spill.front().id != id) continue;    // dropped meanwhile
-            const Group::Spilled spilled = group.spill.front();
-            group.spill.pop_front();
+            if (group.promoted == 0 || group.ahead.front().id != id) continue;    // dropped meanwhile
+            const uint64_t memory = memoryOfSpilled(popAhead(group).second);
             group.promoted--;
-            group.queuedBytes -= std::min(group.queuedBytes, spilled.memory);
-            _heldBytes -= std::min(_heldBytes, spilled.memory);
+            group.queuedBytes -= std::min(group.queuedBytes, memory);
+            _heldBytes -= std::min(_heldBytes, memory);
             auto message = read[j].find(id);
             if (message == read[j].end()) {
                 // Not in the file (its write failed): gone.
@@ -739,6 +832,33 @@ void AppHub::refill(std::unique_lock<std::mutex>& guard) {
             group.queuedBytes += entry->cost;
             _heldBytes += entry->cost;
             assign(group, entry);
+        }
+        // What was read ahead follows what it knows - unless what it knew
+        // changed meanwhile (all of it read back and a new spill begun).
+        if (jobs[j].most != 0 && group.lastKnown == jobs[j].after) {
+            for (const auto& one : next[j]) {
+                if (group.pastCount == 0 || group.ahead.size() >= cap) break;
+                pushAhead(group, one.first, one.second);
+                group.pastCount--;
+                group.pastBytes -= std::min(group.pastBytes, one.second);
+            }
+            if (next[j].size() < jobs[j].most) {
+                if (jobs[j].allWritten && group.pastCount != 0) {
+                    // Everything it put is through the writer and the file has
+                    // no more: their writes failed - gone.
+                    lost += group.pastCount;
+                    group.diskBytes -= std::min(group.diskBytes, group.pastBytes);
+                    _diskBytes -= std::min(_diskBytes, group.pastBytes);
+                    _onDisk -= std::min<uint64_t>(_onDisk, group.pastCount);
+                    group.pastCount = 0;
+                }
+                // Nothing more until the file has had another commit.
+                group.readAheadDry = true;
+                group.readAheadAt = jobs[j].commits;
+            } else {
+                group.readAheadDry = false;
+            }
+            if (group.pastCount == 0) group.pastBytes = 0;
         }
         promote(group);
     }
@@ -959,7 +1079,9 @@ void AppHub::ack(Member* member, const std::vector<uint64_t>& ids) {
     for (uint64_t id : ids) {
         auto found = member->inFlight.find(id);
         if (found == member->inFlight.end()) continue;
-        if (_store && found->second->stored != 0) _store->dropMessage(found->second->stored);
+        if (_store && found->second->stored != 0) {
+            _store->dropMessage(found->second->stored, group.name, group.connection);
+        }
         const uint64_t size = bytesOf(*found->second->message);
         member->inFlightBytes -= std::min(member->inFlightBytes, size);
         if (member->budget != nullptr) member->budget->used -= std::min(member->budget->used, size);
@@ -1307,7 +1429,7 @@ bool AppHub::roomFor(const std::string& connection, size_t more) const {
         if (group.connection != connection) continue;
         if (group.options.onFull != AppOnFull::Refuse) continue;
         if (group.queued + more > _config.maxQueued) return false;
-        if (!group.spill.empty()) return false;          // still reading back what it kept on disk
+        if (group.spilling()) return false;              // still reading back what it kept on disk
         if (_store && group.durable && _store->behind()) return false;
         if (_config.maxHeldBytes != 0 && _heldBytes >= _config.maxHeldBytes && group.queuedBytes >= shareOfHeld()) {
             return false;
@@ -1331,8 +1453,9 @@ void AppHub::releaseAll(Group& group) {
     _diskBytes -= std::min(_diskBytes, group.diskBytes);
     _onDisk -= std::min<uint64_t>(_onDisk, group.onDisk());
     group.diskBytes = 0;
-    group.spill.clear();
+    group.ahead.clear();
     group.promoted = 0;
+    group.pastCount = group.pastBytes = 0;
     if (_store && group.durable && _keptGroups > 0) _keptGroups--;
 }
 
@@ -1398,6 +1521,10 @@ bool AppHub::deleteGroup(const std::string& name, const std::string& connection,
     _groups.erase(found);
     if (!onConnection.empty()) groupsChanged(onConnection);
     return true;
+}
+
+bool AppHub::flushStore(uint32_t ms) {
+    return !_store || _store->flush(ms);
 }
 
 AppHubStatus AppHub::status() const {

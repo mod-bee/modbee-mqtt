@@ -13,6 +13,13 @@ minor version may change the API or the configuration, and says how here.
 
 ### Fixed
 
+- **Records kept through a Kafka outage reach Kafka in the order they were published**: when Kafka came back between
+  the moments its waiting records timed out, the older records of a key were kept to be sent again while the newer
+  ones still waiting were delivered first, so a consumer read that key out of order (the outage test caught it once
+  in eleven runs; a test that starts Kafka again at that moment did it every time). The server now keeps
+  `message.timeout.ms` itself: when a record has waited that long, every record not yet sent is kept with it, each in
+  its place, and all are sent again in publish order. Nothing accepted is lost, a QoS 1 publish is still acknowledged
+  only once Kafka has it, and the timeout means what it did.
 - **A gateway's edge node costs a fraction of the CPU it did**: every pass of the managed connections' loop - up to
   200 a second, busy or idle - asked each of an edge node's points whether a host had written to it, walked every
   slot of each connection's send queue whether anything was in it or not, and opened a transaction on the outbox
@@ -44,11 +51,24 @@ minor version may change the API or the configuration, and says how here.
 - **A consumer group keeping its messages on disk wears the disk far less**: a group nobody read, keeping its
   newest messages on disk past its memory share, wrote each one in a commit of its own, and the file wrote every
   page twice (a write-ahead log, then the file) - 10.5 GB written for 2.1 GB kept; in a test at 4,000 messages a
-  second, 11 times the bytes it was given. The file is now written at most every 200 ms with what changed meanwhile
+  second, 11 times the bytes it was given. The file is now written at most once a second with what changed meanwhile
   (`--write-batch-ms`, `sessions.write-batch-ms`; 0 with `sync: full`, where a publisher's acknowledgement waits
-  for the write), and with a rollback journal, so a page it adds is written once: 1.3 times the bytes the file
-  keeps while a group is filling its allowance, about 3 times what it was given once it is full and dropping its
-  oldest. The journal is synced at every commit, so a power cut leaves the file whole.
+  for the write), and with a rollback journal, so a page it adds is written once. The journal is synced at every
+  commit, so a power cut leaves the file whole.
+- **A consumer group keeping millions of messages on disk no longer fills the server's memory, and writes less**: a
+  group whose application was gone kept a 24-byte note in memory for every message it had put on disk - outside its
+  memory share, bounded only by its disk allowance: with 4 GB allowed, some 450 MB, more than a 256 MB gateway has. A
+  gateway whose site application stopped reading grew 1.3 MB a minute until its memory guard refused devices and
+  sign-ins took seconds, and a restart made the same list again. A group now knows only the next few messages on disk,
+  read ahead from the file as it wants them, and counts the rest: two million on disk take the same memory as two
+  hundred thousand, before and after a restart. The same gateway, its site application gone for 25 minutes with a
+  million messages on disk, now holds at 79 MB where it climbed to 104. On disk, each message carried its Sparkplug
+  host's whole alias table (300 bytes beside a 280-byte DDATA) with every number 8 bytes wide, and a group that was
+  full journaled each page twice as it dropped its oldest for its newest: 8 times the bytes it was given. A message is
+  now kept with varint lengths, its alias table once for every message that shares it, and the pages a commit frees
+  are filled again in the same commit; commits come once a second, not five times (`--write-batch-ms`,
+  `sessions.write-batch-ms`). The same full group writes 2.8 times the bytes it is given, and one filling its
+  allowance 1.3 times (4 times before). A groups file from an earlier version is converted when the server starts.
 - **Deleting retained messages through the API no longer kills a server held by its memory guard**:
   `Admin.DeleteRetained` (`modbee-mqtt retained delete`, `DELETE /v1/retained`) listed every matching topic and
   queued a deletion for each at once. A server held by its memory guard for its retained messages - just when an

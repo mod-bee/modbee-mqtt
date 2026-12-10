@@ -10,21 +10,41 @@
 #include "MqttProperties.h"
 #include "MqttWire.h"
 
+#include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <deque>
 #include <map>
+#include <set>
+#include <unordered_map>
 
 
 
 namespace {
 
+// `kept`: every message a group holds that is in the file - its group by
+// number (groups.gkey), what it is counted at (GroupStore::diskCostOf), the
+// alias table it names (`names`, NULL: none) and its fields (encodeRecord).
+// The index gives a group's messages in order, with their bytes, without
+// reading the messages. (A file from before has `messages` instead, the
+// group's name on every row: moved into these at open - migrate().)
 const char* const kTables =
     "CREATE TABLE IF NOT EXISTS groups(connection BLOB, name BLOB, filters BLOB, events INTEGER, "
     "  pick INTEGER, expiry INTEGER, on_full INTEGER, exclude BLOB, empty_since INTEGER, subscribe BLOB, "
     "  PRIMARY KEY(connection, name)) WITHOUT ROWID;"
-    "CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, connection BLOB, name BLOB, message BLOB);"
-    "CREATE INDEX IF NOT EXISTS messages_by_group ON messages(connection, name);";
+    "CREATE TABLE IF NOT EXISTS kept(id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, bytes INTEGER NOT NULL, "
+    "  names INTEGER, message BLOB NOT NULL);"
+    "CREATE INDEX IF NOT EXISTS kept_by_group ON kept(grp, id, bytes);"
+    "CREATE TABLE IF NOT EXISTS names(id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, data BLOB NOT NULL);"
+    "CREATE INDEX IF NOT EXISTS names_by_group ON names(grp, id);";
+
+// A message names an alias table its group wrote at most this many ids
+// before it; past that the table is written again. So a table no message can
+// name any more is known by its id alone: older by this than the oldest its
+// group still keeps - each group's own, so one holding an old message does
+// not keep every other group's tables.
+const uint64_t kNamesSpan = 16384;
 
 bool exec(sqlite3* db, const char* sql) {
     return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
@@ -55,6 +75,37 @@ bool addMaxDiskColumn(sqlite3* db) {
     const bool has = sqlite3_prepare_v2(db, "SELECT max_disk FROM groups LIMIT 0", -1, &probe, nullptr) == SQLITE_OK;
     sqlite3_finalize(probe);
     return has || exec(db, "ALTER TABLE groups ADD COLUMN max_disk INTEGER");
+}
+
+// A file from before the groups' messages named their group by number gains
+// the column; its groups are numbered at open.
+bool addKeyColumn(sqlite3* db) {
+    sqlite3_stmt* probe = nullptr;
+    const bool has = sqlite3_prepare_v2(db, "SELECT gkey FROM groups LIMIT 0", -1, &probe, nullptr) == SQLITE_OK;
+    sqlite3_finalize(probe);
+    return has || exec(db, "ALTER TABLE groups ADD COLUMN gkey INTEGER");
+}
+
+bool hasTable(sqlite3* db, const char* name) {
+    sqlite3_stmt* probe = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", -1, &probe, nullptr) !=
+        SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(probe, 1, name, -1, SQLITE_STATIC);
+    const bool has = sqlite3_step(probe) == SQLITE_ROW;
+    sqlite3_finalize(probe);
+    return has;
+}
+
+int64_t single(sqlite3* db, const char* sql) {
+    sqlite3_stmt* statement = nullptr;
+    int64_t out = 0;
+    if (sqlite3_prepare_v2(db, sql, -1, &statement, nullptr) == SQLITE_OK && sqlite3_step(statement) == SQLITE_ROW) {
+        out = sqlite3_column_int64(statement, 0);
+    }
+    sqlite3_finalize(statement);
+    return out;
 }
 
 // --- A message as a blob: length-prefixed fields, in order ---
@@ -204,6 +255,199 @@ bool decodeMessage(const void* data, int size, AppMessage& m) {
     return r.ok;
 }
 
+// --- A message as a row: varint lengths and numbers, nothing repeated ---
+//
+// The fields of encodeMessage, each length and number a varint (one byte for
+// most), the alias table left out - written once in `names`, named by the
+// row. A Sparkplug DDATA of 282 bytes took 598 as encodeMessage has it: a
+// host's table of 300 bytes in every message, each number 8 bytes.
+
+void putVarint(std::string& out, uint64_t value) {
+    while (value >= 0x80) {
+        out.push_back((char)(uint8_t)(value | 0x80));
+        value >>= 7;
+    }
+    out.push_back((char)(uint8_t)value);
+}
+
+size_t varintSize(uint64_t value) {
+    size_t n = 1;
+    while (value >= 0x80) {
+        value >>= 7;
+        n++;
+    }
+    return n;
+}
+
+void putField(std::string& out, const std::string& field) {
+    putVarint(out, field.size());
+    out += field;
+}
+
+size_t fieldSize(const std::string& field) { return varintSize(field.size()) + field.size(); }
+
+uint64_t zigzag(int64_t v) { return ((uint64_t)v << 1) ^ (uint64_t)(v >> 63); }
+int64_t unzigzag(uint64_t v) { return (int64_t)(v >> 1) ^ -(int64_t)(v & 1); }
+
+struct VarintReader {
+    const uint8_t* at;
+    const uint8_t* end;
+    bool ok = true;
+    uint64_t number() {
+        uint64_t value = 0;
+        for (unsigned shift = 0; shift < 64; shift += 7) {
+            if (at >= end) break;
+            const uint8_t b = *at++;
+            value |= (uint64_t)(b & 0x7F) << shift;
+            if ((b & 0x80) == 0) return value;
+        }
+        ok = false;
+        return 0;
+    }
+    std::string text() {
+        const uint64_t size = number();
+        if (!ok || (uint64_t)(end - at) < size) {
+            ok = false;
+            return std::string();
+        }
+        std::string out((const char*)at, (size_t)size);
+        at += size;
+        return out;
+    }
+};
+
+const uint64_t kRecordRetain = 1u << 2, kRecordEvent = 1u << 3, kRecordProperties = 1u << 4;
+
+std::string encodeRecord(const AppMessage& m) {
+    std::string out;
+    const std::string properties = m.properties.empty() ? std::string() : encodeProperties(m.properties);
+    out.reserve(m.topic.size() + m.payload.size() + properties.size() + m.clientId.size() + 32);
+    putVarint(out, (uint64_t)(m.qos & 3) | (m.retain ? kRecordRetain : 0) | (m.isEvent ? kRecordEvent : 0) |
+                       (properties.empty() ? 0 : kRecordProperties) | ((uint64_t)m.sparkplugFlags << 8));
+    putField(out, m.topic);
+    putField(out, m.payload);
+    if (!properties.empty()) putField(out, properties);
+    putField(out, m.clientId);
+    putField(out, m.login);
+    putField(out, m.tag);
+    putField(out, m.origin);
+    putVarint(out, zigzag(m.brokerTimeMs));
+    putField(out, m.connection);
+    if (m.isEvent) {
+        const AppClientEvent& e = m.event;
+        putVarint(out, (uint64_t)e.kind | (uint64_t)(e.resumed ? 0x100 : 0));
+        putField(out, e.clientId);
+        putField(out, e.login);
+        putField(out, e.filter);
+        putField(out, e.address);
+        putVarint(out, zigzag(e.timeMs));
+        putVarint(out, e.reasonCode);
+        putVarint(out, e.qos);
+        putField(out, e.detail);
+    }
+    return out;
+}
+
+bool decodeRecord(const void* data, int size, const std::shared_ptr<const AppSparkplugNames>& names, AppMessage& m) {
+    VarintReader r{(const uint8_t*)data, (const uint8_t*)data + (size > 0 ? size : 0)};
+    const uint64_t flags = r.number();
+    m.qos = (uint8_t)(flags & 3);
+    m.retain = (flags & kRecordRetain) != 0;
+    m.isEvent = (flags & kRecordEvent) != 0;
+    m.sparkplugFlags = (uint8_t)(flags >> 8);
+    m.topic = r.text();
+    m.payload = r.text();
+    if ((flags & kRecordProperties) != 0) {
+        if (!decodeProperties(r.text(), m.properties)) return false;
+    } else {
+        m.properties.clear();
+    }
+    m.clientId = r.text();
+    m.login = r.text();
+    m.tag = r.text();
+    m.origin = r.text();
+    m.brokerTimeMs = unzigzag(r.number());
+    m.connection = r.text();
+    if (m.isEvent) {
+        AppClientEvent& e = m.event;
+        const uint64_t kind = r.number();
+        e.kind = (AppClientEvent::Kind)(kind & 0xFF);
+        e.resumed = (kind & 0x100) != 0;
+        e.clientId = r.text();
+        e.login = r.text();
+        e.filter = r.text();
+        e.address = r.text();
+        e.timeMs = unzigzag(r.number());
+        e.reasonCode = (uint32_t)r.number();
+        e.qos = (uint32_t)r.number();
+        e.detail = r.text();
+    }
+    m.sparkplugNames = names;
+    return r.ok;
+}
+
+// An alias table: how many, then each alias, name and datatype (its low bit
+// byName).
+std::string encodeNames(const AppSparkplugNames& names) {
+    std::string out;
+    putVarint(out, names.size());
+    for (const AppSparkplugName& n : names) {
+        putVarint(out, n.alias);
+        putField(out, n.name);
+        putVarint(out, ((uint64_t)n.datatype << 1) | (n.byName ? 1 : 0));
+    }
+    return out;
+}
+
+std::shared_ptr<const AppSparkplugNames> decodeNames(const void* data, int size) {
+    if (data == nullptr || size <= 0) return nullptr;
+    VarintReader r{(const uint8_t*)data, (const uint8_t*)data + size};
+    const uint64_t count = r.number();
+    std::shared_ptr<AppSparkplugNames> out(new AppSparkplugNames());
+    out->reserve((size_t)std::min<uint64_t>(count, (uint64_t)size));
+    for (uint64_t i = 0; i < count && r.ok; i++) {
+        AppSparkplugName n;
+        n.alias = r.number();
+        n.name = r.text();
+        const uint64_t type = r.number();
+        n.datatype = (uint32_t)(type >> 1);
+        n.byName = (type & 1) != 0;
+        out->push_back(n);
+    }
+    return r.ok ? out : nullptr;
+}
+
+// The alias tables a read names, each read from the file once and shared by
+// every message that names it.
+struct NamesReader {
+    sqlite3_stmt* statement = nullptr;
+    std::unordered_map<int64_t, std::shared_ptr<const AppSparkplugNames>> read;
+    explicit NamesReader(sqlite3* db) {
+        if (sqlite3_prepare_v2(db, "SELECT data FROM names WHERE id=?", -1, &statement, nullptr) != SQLITE_OK) {
+            statement = nullptr;
+        }
+    }
+    ~NamesReader() { sqlite3_finalize(statement); }
+    std::shared_ptr<const AppSparkplugNames> get(sqlite3_stmt* row, int column) {
+        if (sqlite3_column_type(row, column) == SQLITE_NULL || statement == nullptr) return nullptr;
+        const int64_t id = sqlite3_column_int64(row, column);
+        auto found = read.find(id);
+        if (found != read.end()) return found->second;
+        std::shared_ptr<const AppSparkplugNames> names;
+        sqlite3_bind_int64(statement, 1, id);
+        if (sqlite3_step(statement) == SQLITE_ROW) {
+            names = decodeNames(sqlite3_column_blob(statement, 0), sqlite3_column_bytes(statement, 0));
+        }
+        sqlite3_reset(statement);
+        read[id] = names;
+        return names;
+    }
+};
+
+// A row and its index entry beside the record: the row's header, id, group,
+// bytes and names; the index entry's group, id and bytes.
+const uint64_t kRowCost = 40;
+
 // A list of filters or origins: each '\0'-terminated.
 std::string joined(const std::vector<std::string>& list) {
     std::string out;
@@ -278,7 +522,8 @@ bool GroupStore::open(std::vector<StoredGroup>& groups, uint64_t& nextId, std::f
     // and commits come at most every batchMs.
     if (!exec(_db, "PRAGMA journal_mode=PERSIST") || !exec(_db, "PRAGMA journal_size_limit=4194304") ||
         !exec(_db, "PRAGMA synchronous=FULL") ||
-        !exec(_db, kTables) || !addSubscribeColumn(_db) || !addExcludeFiltersColumn(_db) || !addMaxDiskColumn(_db)) {
+        !exec(_db, kTables) || !addSubscribeColumn(_db) || !addExcludeFiltersColumn(_db) || !addMaxDiskColumn(_db) ||
+        !addKeyColumn(_db)) {
         error = file + ": " + sqlite3_errmsg(_db);
         sqlite3_close(_db);
         _db = nullptr;
@@ -308,10 +553,11 @@ bool GroupStore::open(std::vector<StoredGroup>& groups, uint64_t& nextId, std::f
 
 bool GroupStore::load(std::vector<StoredGroup>& groups, uint64_t& nextId, std::string& error, uint64_t memoryBytes,
                       size_t maxMessages) {
-    std::map<std::pair<std::string, std::string>, size_t> index;
+    std::vector<int64_t> keys;
+    std::vector<size_t> unnumbered;
     sqlite3_stmt* statement = nullptr;
     if (sqlite3_prepare_v2(_db, "SELECT connection, name, filters, events, pick, expiry, on_full, exclude, "
-                                "empty_since, subscribe, exclude_filters, max_disk FROM groups", -1, &statement,
+                                "empty_since, subscribe, exclude_filters, max_disk, gkey FROM groups", -1, &statement,
                            nullptr) != SQLITE_OK) {
         error = path() + ": " + sqlite3_errmsg(_db);
         return false;
@@ -333,46 +579,196 @@ bool GroupStore::load(std::vector<StoredGroup>& groups, uint64_t& nextId, std::s
         group.options.subscribeOptions.assign(subscribe.begin(), subscribe.end());
         group.options.excludeFilters = split(sqlite3_column_blob(statement, 10), sqlite3_column_bytes(statement, 10));
         group.options.maxDiskBytes = (uint64_t)sqlite3_column_int64(statement, 11);
-        index[std::make_pair(group.connection, group.name)] = groups.size();
+        const int64_t key = sqlite3_column_int64(statement, 12);
+        if (key <= 0) unnumbered.push_back(groups.size());
+        _nextKey = std::max(_nextKey, key + 1);
+        keys.push_back(key);
         groups.push_back(std::move(group));
     }
     sqlite3_finalize(statement);
+    // Groups from a file from before: numbered now.
+    if (!unnumbered.empty()) {
+        exec(_db, "BEGIN");
+        sqlite3_stmt* number = nullptr;
+        sqlite3_prepare_v2(_db, "UPDATE groups SET gkey=? WHERE connection=? AND name=?", -1, &number, nullptr);
+        for (size_t i : unnumbered) {
+            keys[i] = _nextKey++;
+            sqlite3_bind_int64(number, 1, keys[i]);
+            bindBlob(number, 2, groups[i].connection);
+            bindBlob(number, 3, groups[i].name);
+            sqlite3_step(number);
+            sqlite3_reset(number);
+        }
+        sqlite3_finalize(number);
+        if (!exec(_db, "COMMIT")) {
+            error = path() + ": " + sqlite3_errmsg(_db);
+            exec(_db, "ROLLBACK");
+            return false;
+        }
+    }
+    std::map<std::pair<std::string, std::string>, int64_t> byName;
+    std::set<int64_t> known;
+    for (size_t i = 0; i < groups.size(); i++) {
+        byName[std::make_pair(groups[i].connection, groups[i].name)] = keys[i];
+        known.insert(keys[i]);
+    }
+    if (hasTable(_db, "messages") && !migrate(byName, error)) return false;
+    {
+        std::lock_guard<std::mutex> guard(_lock);
+        _keys = byName;
+    }
 
-    nextId = 1;
-    if (sqlite3_prepare_v2(_db, "SELECT id, connection, name, message FROM messages ORDER BY id", -1, &statement,
+    // Rows of groups that are no longer kept: each group in the file looked
+    // at once, through the index.
+    {
+        sqlite3_stmt* next = nullptr;
+        sqlite3_stmt* drop = nullptr;
+        if (sqlite3_prepare_v2(_db, "SELECT grp FROM kept WHERE grp>? ORDER BY grp LIMIT 1", -1, &next, nullptr) ==
+                SQLITE_OK &&
+            sqlite3_prepare_v2(_db, "DELETE FROM kept WHERE grp=?", -1, &drop, nullptr) == SQLITE_OK) {
+            int64_t after = INT64_MIN;
+            while (true) {
+                sqlite3_bind_int64(next, 1, after);
+                if (sqlite3_step(next) != SQLITE_ROW) break;
+                after = sqlite3_column_int64(next, 0);
+                sqlite3_reset(next);
+                if (known.count(after) != 0) continue;
+                sqlite3_bind_int64(drop, 1, after);
+                sqlite3_step(drop);
+                sqlite3_reset(drop);
+            }
+        }
+        sqlite3_finalize(next);
+        sqlite3_finalize(drop);
+    }
+    exec(_db, "DELETE FROM names WHERE grp NOT IN (SELECT gkey FROM groups)");
+    nextId = (uint64_t)std::max<int64_t>(single(_db, "SELECT max(id) FROM kept"),
+                                         single(_db, "SELECT max(id) FROM names")) + 1;
+
+    // INTO MEMORY UP TO EACH GROUP'S SHARE, in order; the rest stays here,
+    // counted, read back as its group has room - a group that kept gigabytes
+    // on disk does not come back as gigabytes of memory, nor as a list of
+    // every message it kept.
+    const uint64_t share = memoryBytes ? memoryBytes / std::max<size_t>(1, groups.size()) : 0;
+    sqlite3_stmt* rest = nullptr;
+    if (sqlite3_prepare_v2(_db, "SELECT id, names, message FROM kept WHERE grp=? ORDER BY id", -1, &statement,
+                           nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(_db, "SELECT count(*), total(bytes) FROM kept WHERE grp=? AND id>=?", -1, &rest,
                            nullptr) != SQLITE_OK) {
         error = path() + ": " + sqlite3_errmsg(_db);
+        sqlite3_finalize(statement);
+        sqlite3_finalize(rest);
         return false;
     }
-    // INTO MEMORY UP TO EACH GROUP'S SHARE, in order; the rest stays here,
-    // named, read back as its group has room - a group that kept gigabytes
-    // on disk does not come back as gigabytes of memory.
-    const uint64_t share = memoryBytes ? memoryBytes / std::max<size_t>(1, groups.size()) : 0;
-    std::vector<uint64_t> held(groups.size(), 0);
-    while (sqlite3_step(statement) == SQLITE_ROW) {
-        const uint64_t id = (uint64_t)sqlite3_column_int64(statement, 0);
-        nextId = std::max(nextId, id + 1);
-        auto found = index.find(std::make_pair(column(statement, 1), column(statement, 2)));
-        if (found == index.end()) continue;   // its group went; the row goes at the next drop
-        StoredGroup& group = groups[found->second];
-        const int size = sqlite3_column_bytes(statement, 3);
-        // About what it costs held (AppHub's costOf): the message, its
-        // entry and their blocks, beside its bytes.
-        const uint64_t cost = (uint64_t)size + sizeof(AppMessage) + 256;
-        if (!group.onDisk.empty() || group.messages.size() >= maxMessages ||
-            (share != 0 && held[found->second] + cost > share)) {
-            group.onDisk.emplace_back(id, (uint64_t)size + group.name.size() + group.connection.size());
-            continue;
+    for (size_t i = 0; i < groups.size(); i++) {
+        StoredGroup& group = groups[i];
+        NamesReader names(_db);
+        uint64_t held = 0;
+        sqlite3_bind_int64(statement, 1, keys[i]);
+        while (sqlite3_step(statement) == SQLITE_ROW) {
+            const uint64_t id = (uint64_t)sqlite3_column_int64(statement, 0);
+            const int size = sqlite3_column_bytes(statement, 2);
+            // About what it costs held (AppHub's costOf): the message, its
+            // entry and their blocks, beside its bytes.
+            const uint64_t cost = (uint64_t)size + sizeof(AppMessage) + 256;
+            if (group.messages.size() >= maxMessages || (share != 0 && held + cost > share)) {
+                group.onDiskFrom = id;
+                break;
+            }
+            std::shared_ptr<AppMessage> message(new AppMessage());
+            if (!decodeRecord(sqlite3_column_blob(statement, 2), size, names.get(statement, 1), *message)) continue;
+            held += cost;
+            group.messages.emplace_back(id, std::move(message));
         }
-        std::shared_ptr<AppMessage> message(new AppMessage());
-        if (!decodeMessage(sqlite3_column_blob(statement, 3), size, *message)) continue;
-        held[found->second] += cost;
-        group.messages.emplace_back(id, std::move(message));
+        sqlite3_reset(statement);
+        if (group.onDiskFrom != 0) {
+            sqlite3_bind_int64(rest, 1, keys[i]);
+            sqlite3_bind_int64(rest, 2, (sqlite3_int64)group.onDiskFrom);
+            if (sqlite3_step(rest) == SQLITE_ROW) {
+                group.onDisk = (uint64_t)sqlite3_column_int64(rest, 0);
+                group.diskBytes = (uint64_t)sqlite3_column_double(rest, 1);
+            }
+            sqlite3_reset(rest);
+        }
     }
     sqlite3_finalize(statement);
-    // Rows of groups that are no longer kept.
-    exec(_db, "DELETE FROM messages WHERE NOT EXISTS (SELECT 1 FROM groups g "
-              "WHERE g.connection = messages.connection AND g.name = messages.name)");
+    sqlite3_finalize(rest);
+    for (int64_t key : keys) forgetNames(key);
+    return true;
+}
+
+// A FILE FROM BEFORE: its messages, each with its group's name and a copy of
+// its alias table, moved into `kept` and `names` a few thousand at a time,
+// then the old table dropped. Stopped part way (killed), it starts again
+// where the old table still is: a row moved twice is the same row.
+bool GroupStore::migrate(const std::map<std::pair<std::string, std::string>, int64_t>& keys, std::string& error) {
+    sqlite3_stmt* select = nullptr;
+    sqlite3_stmt* put = nullptr;
+    sqlite3_stmt* putNames = nullptr;
+    bool ok = sqlite3_prepare_v2(_db, "SELECT id, connection, name, message FROM messages WHERE id>? ORDER BY id "
+                                      "LIMIT 4096", -1, &select, nullptr) == SQLITE_OK &&
+              sqlite3_prepare_v2(_db, "INSERT OR REPLACE INTO kept(id, grp, bytes, names, message) "
+                                      "VALUES(?,?,?,?,?)", -1, &put, nullptr) == SQLITE_OK &&
+              sqlite3_prepare_v2(_db, "INSERT OR REPLACE INTO names(id, grp, data) VALUES(?,?,?)", -1, &putNames,
+                                 nullptr) == SQLITE_OK;
+    // An alias table, encoded, with its group: the row it went to.
+    std::map<std::pair<int64_t, std::string>, uint64_t> written;
+    int64_t after = 0;
+    while (ok) {
+        ok = exec(_db, "BEGIN");
+        size_t rows = 0;
+        sqlite3_bind_int64(select, 1, after);
+        while (ok && sqlite3_step(select) == SQLITE_ROW) {
+            rows++;
+            after = sqlite3_column_int64(select, 0);
+            const uint64_t id = (uint64_t)after;
+            auto key = keys.find(std::make_pair(column(select, 1), column(select, 2)));
+            if (key == keys.end()) continue;    // its group went
+            AppMessage m;
+            if (!decodeMessage(sqlite3_column_blob(select, 3), sqlite3_column_bytes(select, 3), m)) continue;
+            sqlite3_bind_null(put, 4);
+            if (!m.names().empty()) {
+                const std::pair<int64_t, std::string> names(key->second, encodeNames(m.names()));
+                auto row = written.find(names);
+                if (row == written.end() || id >= row->second + kNamesSpan) {
+                    sqlite3_bind_int64(putNames, 1, (sqlite3_int64)id);
+                    sqlite3_bind_int64(putNames, 2, key->second);
+                    bindBlob(putNames, 3, names.second);
+                    ok = sqlite3_step(putNames) == SQLITE_DONE;
+                    sqlite3_reset(putNames);
+                    written[names] = id;
+                    sqlite3_bind_int64(put, 4, (sqlite3_int64)id);
+                } else {
+                    sqlite3_bind_int64(put, 4, (sqlite3_int64)row->second);
+                }
+            }
+            sqlite3_bind_int64(put, 1, (sqlite3_int64)id);
+            sqlite3_bind_int64(put, 2, key->second);
+            sqlite3_bind_int64(put, 3, (sqlite3_int64)diskCostOf(m));
+            bindBlob(put, 5, encodeRecord(m));
+            ok = ok && sqlite3_step(put) == SQLITE_DONE;
+            sqlite3_reset(put);
+        }
+        sqlite3_reset(select);
+        // Tables written long enough ago are written again, not named.
+        for (auto at = written.begin(); at != written.end();) {
+            if ((uint64_t)after >= at->second + kNamesSpan) at = written.erase(at);
+            else ++at;
+        }
+        if (!ok) {
+            exec(_db, "ROLLBACK");
+            break;
+        }
+        ok = exec(_db, "COMMIT");
+        if (rows == 0) break;
+    }
+    sqlite3_finalize(select);
+    sqlite3_finalize(put);
+    sqlite3_finalize(putNames);
+    if (!ok || !exec(_db, "DROP TABLE messages")) {
+        error = path() + ": moving the messages kept by an older version: " + sqlite3_errmsg(_db);
+        return false;
+    }
     return true;
 }
 
@@ -425,6 +821,12 @@ uint64_t GroupStore::queue(Change change) {
     return number;
 }
 
+int64_t GroupStore::keyOf(const std::string& name, const std::string& connection) {
+    int64_t& key = _keys[std::make_pair(connection, name)];
+    if (key == 0) key = _nextKey++;
+    return key;
+}
+
 uint64_t GroupStore::putGroup(const std::string& name, const std::string& connection,
                               const AppConsumeOptions& options, int64_t emptySinceMs) {
     Change change;
@@ -433,6 +835,10 @@ uint64_t GroupStore::putGroup(const std::string& name, const std::string& connec
     change.connection = connection;
     change.options = options;
     change.emptySinceMs = emptySinceMs;
+    {
+        std::lock_guard<std::mutex> guard(_lock);
+        change.key = keyOf(name, connection);
+    }
     return queue(std::move(change));
 }
 
@@ -441,27 +847,59 @@ uint64_t GroupStore::dropGroup(const std::string& name, const std::string& conne
     change.kind = Change::DropGroup;
     change.name = name;
     change.connection = connection;
+    {
+        // A group made again under the name is another: a number of its own.
+        std::lock_guard<std::mutex> guard(_lock);
+        auto found = _keys.find(std::make_pair(connection, name));
+        if (found != _keys.end()) {
+            change.key = found->second;
+            _keys.erase(found);
+        }
+    }
     return queue(std::move(change));
 }
 
 uint64_t GroupStore::putMessage(uint64_t id, const std::string& name, const std::string& connection,
-                                const std::shared_ptr<const AppMessage>& message, bool now) {
+                                const std::shared_ptr<const AppMessage>& message, bool now, uint64_t diskBytes) {
     Change change;
     change.kind = Change::PutMessage;
     change.id = id;
     change.now = now;
-    change.name = name;
-    change.connection = connection;
     change.pending = message;
     change.bytes = message ? message->payload.size() + message->topic.size() : 0;
-    if (_config.writeAfterMs == 0 && message) change.message = encodeMessage(*message);
+    if (message) {
+        change.names = message->sparkplugNames;
+        change.diskBytes = diskBytes ? diskBytes : diskCostOf(*message);
+    }
+    if (_config.writeAfterMs == 0 && message) change.message = encodeRecord(*message);
+    {
+        std::lock_guard<std::mutex> guard(_lock);
+        change.key = keyOf(name, connection);
+    }
     return queue(std::move(change));
 }
 
-uint64_t GroupStore::dropMessage(uint64_t id) {
+uint64_t GroupStore::diskCostOf(const AppMessage& m) {
+    uint64_t n = kRowCost + 2 + fieldSize(m.topic) + fieldSize(m.payload) + fieldSize(m.clientId) +
+                 fieldSize(m.login) + fieldSize(m.tag) + fieldSize(m.origin) + 6 + fieldSize(m.connection);
+    if (!m.properties.empty()) n += 16 + (uint64_t)m.properties.user.size() * 48;
+    if (m.isEvent) {
+        const AppClientEvent& e = m.event;
+        n += 16 + fieldSize(e.clientId) + fieldSize(e.login) + fieldSize(e.filter) + fieldSize(e.address) +
+             fieldSize(e.detail);
+    }
+    return n;
+}
+
+uint64_t GroupStore::dropMessage(uint64_t id, const std::string& name, const std::string& connection) {
     Change change;
     change.kind = Change::DropMessage;
     change.id = id;
+    {
+        std::lock_guard<std::mutex> guard(_lock);
+        auto found = _keys.find(std::make_pair(connection, name));
+        if (found != _keys.end()) change.key = found->second;
+    }
     return queue(std::move(change));
 }
 
@@ -566,7 +1004,7 @@ void GroupStore::write() {
         }
         guard.unlock();
         for (Change& c : batch) {
-            if (c.kind == Change::PutMessage && c.message.empty() && c.pending) c.message = encodeMessage(*c.pending);
+            if (c.kind == Change::PutMessage && c.message.empty() && c.pending) c.message = encodeRecord(*c.pending);
             c.pending.reset();
         }
         if (!apply(batch)) _failures++;
@@ -584,25 +1022,105 @@ void GroupStore::write() {
     }
 }
 
-bool GroupStore::apply(const std::vector<Change>& batch) {
+// The row a message's alias table is in: one its group wrote fewer than
+// kNamesSpan ids before it, else written now, under the message's own id.
+uint64_t GroupStore::namesRowFor(const Change& c, sqlite3_stmt* putNames, bool& ok) {
+    const std::pair<int64_t, const AppSparkplugNames*> key(c.key, c.names.get());
+    auto found = _namesRows.find(key);
+    if (found != _namesRows.end() && found->second.names.lock().get() == key.second &&
+        c.id < found->second.row + kNamesSpan && found->second.row >= _namesFloor[c.key]) {
+        return found->second.row;
+    }
+    sqlite3_bind_int64(putNames, 1, (sqlite3_int64)c.id);
+    sqlite3_bind_int64(putNames, 2, c.key);
+    bindBlob(putNames, 3, encodeNames(*c.names));
+    ok = ok && sqlite3_step(putNames) == SQLITE_DONE;
+    sqlite3_reset(putNames);
+    NamesRow& row = _namesRows[key];
+    row.names = c.names;
+    row.row = c.id;
+    return c.id;
+}
+
+// A GROUP'S ALIAS TABLES NO MESSAGE NAMES: older by kNamesSpan than the
+// oldest message it keeps - a range off the front of its own, nothing read.
+// None kept: all of them.
+bool GroupStore::forgetNames(int64_t key) {
+    sqlite3_stmt* statement = nullptr;
+    if (sqlite3_prepare_v2(_db, "SELECT min(id) FROM kept WHERE grp=?", -1, &statement, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_int64(statement, 1, key);
+    bool any = false;
+    uint64_t oldest = 0;
+    if (sqlite3_step(statement) == SQLITE_ROW && sqlite3_column_type(statement, 0) != SQLITE_NULL) {
+        any = true;
+        oldest = (uint64_t)sqlite3_column_int64(statement, 0);
+    }
+    sqlite3_finalize(statement);
+    const uint64_t floor = !any ? (uint64_t)INT64_MAX : oldest > kNamesSpan ? oldest - kNamesSpan : 0;
+    uint64_t& was = _namesFloor[key];
+    if (any && floor <= was) return true;
+    if (sqlite3_prepare_v2(_db, "DELETE FROM names WHERE grp=? AND id<?", -1, &statement, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_int64(statement, 1, key);
+    sqlite3_bind_int64(statement, 2, (sqlite3_int64)floor);
+    const bool ok = sqlite3_step(statement) == SQLITE_DONE;
+    sqlite3_finalize(statement);
+    if (!ok) return false;
+    for (auto at = _namesRows.lower_bound(std::make_pair(key, (const AppSparkplugNames*)nullptr));
+         at != _namesRows.end() && at->first.first == key;) {
+        if (at->second.row < floor) at = _namesRows.erase(at);
+        else ++at;
+    }
+    if (any) was = floor;
+    else _namesFloor.erase(key);
+    return true;
+}
+
+bool GroupStore::apply(std::vector<Change>& batch) {
     if (!exec(_db, "BEGIN")) return false;
     sqlite3_stmt* putGroup = nullptr;
     sqlite3_stmt* dropGroup = nullptr;
     sqlite3_stmt* dropGroupMessages = nullptr;
     sqlite3_stmt* putMessage = nullptr;
     sqlite3_stmt* dropMessage = nullptr;
+    sqlite3_stmt* putNames = nullptr;
     bool ok =
         sqlite3_prepare_v2(_db,
                            "INSERT OR REPLACE INTO groups(connection, name, filters, events, pick, expiry, on_full, "
-                           "exclude, empty_since, subscribe, exclude_filters, max_disk) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                           "exclude, empty_since, subscribe, exclude_filters, max_disk, gkey) "
+                           "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                            -1, &putGroup, nullptr) == SQLITE_OK &&
         sqlite3_prepare_v2(_db, "DELETE FROM groups WHERE connection=? AND name=?", -1, &dropGroup, nullptr) ==
             SQLITE_OK &&
-        sqlite3_prepare_v2(_db, "DELETE FROM messages WHERE connection=? AND name=?", -1, &dropGroupMessages,
-                           nullptr) == SQLITE_OK &&
-        sqlite3_prepare_v2(_db, "INSERT OR REPLACE INTO messages VALUES(?,?,?,?)", -1, &putMessage, nullptr) ==
-            SQLITE_OK &&
-        sqlite3_prepare_v2(_db, "DELETE FROM messages WHERE id=?", -1, &dropMessage, nullptr) == SQLITE_OK;
+        sqlite3_prepare_v2(_db, "DELETE FROM kept WHERE grp=?", -1, &dropGroupMessages, nullptr) == SQLITE_OK &&
+        sqlite3_prepare_v2(_db, "INSERT OR REPLACE INTO kept(id, grp, bytes, names, message) VALUES(?,?,?,?,?)", -1,
+                           &putMessage, nullptr) == SQLITE_OK &&
+        sqlite3_prepare_v2(_db, "DELETE FROM kept WHERE id=?", -1, &dropMessage, nullptr) == SQLITE_OK &&
+        sqlite3_prepare_v2(_db, "INSERT OR REPLACE INTO names(id, grp, data) VALUES(?,?,?)", -1, &putNames,
+                           nullptr) == SQLITE_OK;
+    // DELETED FIRST, oldest first: the pages they free are then on the free
+    // list when the new rows want pages, and each is journaled once in the
+    // commit - as it is emptied - not again when a later commit fills it.
+    // A full group dropping its oldest for its newest used to write each
+    // page three times (journaled emptied, journaled again refilled, then
+    // written); now twice. A message put and dropped in the same batch is
+    // neither.
+    std::vector<uint64_t> drops;
+    std::set<int64_t> dropsFrom;      // the groups whose alias tables may have gone out of use
+    for (const Change& c : batch) {
+        if (c.kind != Change::DropMessage) continue;
+        drops.push_back(c.id);
+        if (c.key != 0) dropsFrom.insert(c.key);
+    }
+    std::sort(drops.begin(), drops.end());
+    for (size_t i = 0; ok && i < drops.size(); i++) {
+        sqlite3_bind_int64(dropMessage, 1, (sqlite3_int64)drops[i]);
+        ok = sqlite3_step(dropMessage) == SQLITE_DONE;
+        sqlite3_reset(dropMessage);
+    }
     for (size_t i = 0; ok && i < batch.size(); i++) {
         const Change& c = batch[i];
         sqlite3_stmt* s = nullptr;
@@ -621,43 +1139,63 @@ bool GroupStore::apply(const std::vector<Change>& batch) {
             bindBlob(s, 10, std::string(c.options.subscribeOptions.begin(), c.options.subscribeOptions.end()));
             bindBlob(s, 11, joined(c.options.excludeFilters));
             sqlite3_bind_int64(s, 12, (sqlite3_int64)c.options.maxDiskBytes);
+            sqlite3_bind_int64(s, 13, c.key);
             break;
         case Change::DropGroup:
-            bindBlob(dropGroupMessages, 1, c.connection);
-            bindBlob(dropGroupMessages, 2, c.name);
-            ok = sqlite3_step(dropGroupMessages) == SQLITE_DONE;
-            sqlite3_reset(dropGroupMessages);
+            if (c.key != 0) {
+                sqlite3_bind_int64(dropGroupMessages, 1, c.key);
+                ok = sqlite3_step(dropGroupMessages) == SQLITE_DONE;
+                sqlite3_reset(dropGroupMessages);
+                dropsFrom.insert(c.key);
+            }
             s = dropGroup;
             bindBlob(s, 1, c.connection);
             bindBlob(s, 2, c.name);
             break;
         case Change::PutMessage:
+            if (std::binary_search(drops.begin(), drops.end(), c.id)) continue;
             s = putMessage;
             sqlite3_bind_int64(s, 1, (sqlite3_int64)c.id);
-            bindBlob(s, 2, c.connection);
-            bindBlob(s, 3, c.name);
-            bindBlob(s, 4, c.message);
+            sqlite3_bind_int64(s, 2, c.key);
+            sqlite3_bind_int64(s, 3, (sqlite3_int64)c.diskBytes);
+            if (c.names && !c.names->empty()) {
+                sqlite3_bind_int64(s, 4, (sqlite3_int64)namesRowFor(c, putNames, ok));
+            } else {
+                sqlite3_bind_null(s, 4);
+            }
+            bindBlob(s, 5, c.message);
             break;
         case Change::DropMessage:
-            s = dropMessage;
-            sqlite3_bind_int64(s, 1, (sqlite3_int64)c.id);
-            break;
         case Change::Nothing:
             continue;
         }
         ok = ok && sqlite3_step(s) == SQLITE_DONE;
         sqlite3_reset(s);
     }
+    for (auto key = dropsFrom.begin(); ok && key != dropsFrom.end(); ++key) ok = forgetNames(*key);
     sqlite3_finalize(putGroup);
     sqlite3_finalize(dropGroup);
     sqlite3_finalize(dropGroupMessages);
     sqlite3_finalize(putMessage);
     sqlite3_finalize(dropMessage);
+    sqlite3_finalize(putNames);
+    if (ok) ok = exec(_db, "COMMIT");
     if (!ok) {
         exec(_db, "ROLLBACK");
+        // The tables this commit wrote are not in the file: none is named again.
+        _namesRows.clear();
         return false;
     }
-    return exec(_db, "COMMIT");
+    // A table not named for kNamesSpan ids is written again next time: let go.
+    if (!_namesRows.empty() && !batch.empty()) {
+        uint64_t newest = 0;
+        for (const Change& c : batch) newest = std::max(newest, c.id);
+        for (auto at = _namesRows.begin(); at != _namesRows.end();) {
+            if (at->second.names.expired() || newest >= at->second.row + kNamesSpan) at = _namesRows.erase(at);
+            else ++at;
+        }
+    }
+    return true;
 }
 
 void GroupStore::readMessages(const std::vector<uint64_t>& ids,
@@ -676,7 +1214,7 @@ void GroupStore::readMessages(const std::vector<uint64_t>& ids,
                     continue;
                 }
                 std::shared_ptr<AppMessage> m(new AppMessage());
-                if (decodeMessage(c.message.data(), (int)c.message.size(), *m)) out[id] = std::move(m);
+                if (decodeRecord(c.message.data(), (int)c.message.size(), c.names, *m)) out[id] = std::move(m);
                 continue;
             }
             auto writing = _writing.find(id);
@@ -691,22 +1229,53 @@ void GroupStore::readMessages(const std::vector<uint64_t>& ids,
     std::lock_guard<std::mutex> guard(_readLock);
     if (_reader == nullptr) return;
     sqlite3_stmt* statement = nullptr;
-    if (sqlite3_prepare_v2(_reader, "SELECT message FROM messages WHERE id=?", -1, &statement, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(_reader, "SELECT names, message FROM kept WHERE id=?", -1, &statement, nullptr) !=
+        SQLITE_OK) {
         return;
     }
-    // One read transaction for them all.
+    // One read transaction for them all; a table they share read once.
     exec(_reader, "BEGIN");
-    for (uint64_t id : fromFile) {
-        sqlite3_bind_int64(statement, 1, (sqlite3_int64)id);
-        if (sqlite3_step(statement) == SQLITE_ROW) {
-            std::shared_ptr<AppMessage> m(new AppMessage());
-            if (decodeMessage(sqlite3_column_blob(statement, 0), sqlite3_column_bytes(statement, 0), *m)) {
-                out[id] = std::move(m);
+    {
+        NamesReader names(_reader);
+        for (uint64_t id : fromFile) {
+            sqlite3_bind_int64(statement, 1, (sqlite3_int64)id);
+            if (sqlite3_step(statement) == SQLITE_ROW) {
+                std::shared_ptr<AppMessage> m(new AppMessage());
+                if (decodeRecord(sqlite3_column_blob(statement, 1), sqlite3_column_bytes(statement, 1),
+                                 names.get(statement, 0), *m)) {
+                    out[id] = std::move(m);
+                }
             }
+            sqlite3_reset(statement);
         }
-        sqlite3_reset(statement);
     }
     exec(_reader, "COMMIT");
+    sqlite3_finalize(statement);
+}
+
+void GroupStore::readSpilled(const std::string& name, const std::string& connection, uint64_t after, size_t most,
+                             std::vector<std::pair<uint64_t, uint64_t>>& out) {
+    int64_t key = 0;
+    {
+        std::lock_guard<std::mutex> guard(_lock);
+        auto found = _keys.find(std::make_pair(connection, name));
+        if (found == _keys.end()) return;
+        key = found->second;
+    }
+    std::lock_guard<std::mutex> guard(_readLock);
+    if (_reader == nullptr || most == 0) return;
+    sqlite3_stmt* statement = nullptr;
+    // The index alone: the ids and bytes, not the messages.
+    if (sqlite3_prepare_v2(_reader, "SELECT id, bytes FROM kept WHERE grp=? AND id>? ORDER BY id LIMIT ?", -1,
+                           &statement, nullptr) != SQLITE_OK) {
+        return;
+    }
+    sqlite3_bind_int64(statement, 1, key);
+    sqlite3_bind_int64(statement, 2, (sqlite3_int64)after);
+    sqlite3_bind_int64(statement, 3, (sqlite3_int64)std::min<uint64_t>(most, (uint64_t)INT64_MAX));
+    while (sqlite3_step(statement) == SQLITE_ROW) {
+        out.emplace_back((uint64_t)sqlite3_column_int64(statement, 0), (uint64_t)sqlite3_column_int64(statement, 1));
+    }
     sqlite3_finalize(statement);
 }
 

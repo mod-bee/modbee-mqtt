@@ -71,7 +71,7 @@ const TESTS: HostTest[] = [
   { name: 'SendCommandTest', params: [HOST_ID, GROUP_ID, EDGE_NODE_ID, DEVICE_ID], host: 'online' },
   {
     name: 'MultipleBrokerTest', params: [HOST_ID], host: 'online',
-    skip: 'needs a second broker for the host to fail over to (item 6: client broker failover)',
+    skip: 'needs a second broker for the host to fail over to',
   },
 ];
 

@@ -225,7 +225,7 @@ struct AppHubConfig {
     // The file written at most once in this many ms, what changed meanwhile
     // written together (GroupStore::batchMs): a commit rewrites every page it
     // touches, so one a message wrote ten times its bytes. 0: each change
-    // as soon as it is due. -1: 200, or 0 with syncFull - where a QoS 1/2
+    // as soon as it is due. -1: 1000, or 0 with syncFull - where a QoS 1/2
     // publisher's PUBACK waits for the write.
     int64_t writeBatchMs = -1;
 };
@@ -307,6 +307,9 @@ public:
                      std::string* why);
 
     AppHubStatus status() const;
+    // Waits, at most `ms`, until everything the groups kept so far is in
+    // their file; false if it is not by then. True without one.
+    bool flushStore(uint32_t ms);
 
     struct Group;
     struct Entry;
@@ -382,8 +385,12 @@ private:
     bool memoryFull(const Group& group, uint64_t cost) const;
     bool keep(Group& group, const std::shared_ptr<const AppMessage>& message, uint64_t cost, uint64_t* change);
     bool dropOldestInMemory(Group& group);       // the oldest not yet sent; false: none
-    void dropOldestOnDisk(Group& group);
+    bool dropOldestOnDisk(Group& group);         // false: none read ahead
     void promote(Group& group);                  // the disk's oldest counted in memory, to be read back
+    size_t aheadCap() const;                     // what a group reads ahead of its disk, at most
+    void pushAhead(Group& group, uint64_t id, uint64_t disk);
+    std::pair<uint64_t, uint64_t> popAhead(Group& group);   // its oldest read ahead: id, disk
+    void wantReadAhead(Group& group);            // the timer to read ahead, when it is worth it
     void droppedOldest(Group& group, uint64_t n);
     void refill(std::unique_lock<std::mutex>& guard);   // the timer: what was promoted, read back
     bool _refillWanted = false;                  // under _lock

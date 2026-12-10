@@ -169,7 +169,7 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"group-queue", 0, true, "messages a consumer group holds (default auto: an eighth of the memory, 3 kB each)"},
         {"api-batch-us", 0, true, "a Consume stream waits this long (us) for more deliveries before it writes (default 1000; 0: at once)"},
         {"write-after-ms", 0, true, "a group's message or an edge node's value is written once unconfirmed this long (default 5000; sync full: at once)"},
-        {"write-batch-ms", 0, true, "the consumer groups' file written at most once in this many ms, the changes meanwhile together (default 200; sync full: 0, each at once)"},
+        {"write-batch-ms", 0, true, "the consumer groups' file written at most once in this many ms, the changes meanwhile together (default 1000; sync full: 0, each at once)"},
         {"write-behind-mb", 0, true, "group messages waiting for the disk past which groups take no more, MB (default auto: an eighth of the memory)"},
         {"outbox-memory-mb", 0, true, "what store and forward and edge nodes' history hold in memory before the disk, MB (default auto: a sixteenth of the memory)"},
         {"retained-save-after-ms", 0, true, "--retained-store file: the topics changed, written this long after a change and at a clean stop (default 60000; 600000 is 10 minutes, 1800000 is 30)"},
@@ -800,7 +800,7 @@ int cmdServe(int argc, char** argv) {
         !flag("consume-opens-per-client", 0, 0, 100000000, file.api.consumeOpensPerClient) ||
         !flag("api-batch-us", 1000, 0, 100000, file.api.batchUs) ||
         !flag("write-after-ms", 5000, 0, 3600000, file.sessions.writeAfterMs) ||
-        !flag("write-batch-ms", 200, 0, 60000, file.sessions.writeBatchMs) ||
+        !flag("write-batch-ms", 1000, 0, 60000, file.sessions.writeBatchMs) ||
         !flag("replay-window-max", 0, 0, 1LL << 32, file.sparkplug.replayWindowMax) ||
         !flag("offline-nodes-max", 0, 0, 1LL << 24, file.sparkplug.offlineNodesMax) ||
         !flag("write-behind-mb", 0, 1, 1LL << 20, file.sessions.writeBehindMb) ||
@@ -1248,7 +1248,7 @@ int cmdServe(int argc, char** argv) {
             h.directory = file.sessions.directory;
             h.syncFull = file.sessions.syncFull;
             h.writeAfterMs = (uint32_t)file.sessions.writeAfterMs;
-            h.writeBatchMs = file.sessions.writeBatchMs;     // -1: AppHub's choice (200; 0 with sync full)
+            h.writeBatchMs = file.sessions.writeBatchMs;     // -1: AppHub's choice (1000; 0 with sync full)
             h.maxPendingBytes = (size_t)file.sessions.writeBehindMb << 20;
         }
         hub.reset(new AppHub(h));

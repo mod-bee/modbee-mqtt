@@ -146,7 +146,11 @@ published, not when it was finally sent).
   them under `properties:` for longer outages at a higher rate.
 - **`message.timeout.ms`** (30 s) is now how long one attempt waits, not
   how long a record lives: a record that times out while Kafka is down is
-  kept and tried again.
+  kept and tried again. The server keeps this timeout itself, not
+  librdkafka: when a record has waited that long, every record the producer
+  has not yet sent is kept with it, so a newer record of a key never reaches
+  Kafka ahead of an older one sent again - not even when Kafka comes back
+  between their timeouts.
 - **QoS 1 and 2**: the acknowledgement waits until Kafka has the record. A
   publisher that keeps publishing fills its in-flight window and waits, as
   for a slow Kafka.
@@ -168,7 +172,8 @@ Kafka afterwards, each key's in order, none refused, `failed_total` 0.
 Idempotence (`enable.idempotence`) is on for a cluster whenever every one of
 its mappings uses `kafka-acks: all`, the default. A retried send is then never
 written twice, and retries never reorder a partition. Setting a mapping to
-`one` or `zero` turns it off for that cluster.
+`one` or `zero` turns it off for that cluster, and with it that promise: a
+send librdkafka retries by itself may then be written twice or out of order.
 
 ---
 
@@ -772,7 +777,7 @@ modbee-mqtt kafka status
 | `authentication: authority:` | Logins decided by your application over the Application API: `timeout-ms` (2000), `stale-for` (86400 s), `cache-size`, `max-pending` ([app-api.md](app-api.md#logins-decided-by-your-application)) |
 | `api:` | The Application API: `grpc` (`unix:<path>`, `tcp://<host>:<port>`), `tls: {cert, key, client-ca}`, `token` or `token-file`, `plain` (TCP without TLS where only this machine or a private network reaches it, the token still required), `max-queued` (100000 per consumer group), `max-message-mb` (64: the largest call either way, gRPC and REST), `group-memory-mb` (an eighth of `memory`: every consumer group together), `group-disk-mb` (a tenth of the free space where sessions are kept, at most 4096: what groups past their memory share keep on disk together; 0 nothing on disk), `consume-opens` and `consume-opens-per-client` (Consume streams opened a second), `memory-mb` (a quarter of `memory`, at least 32; `--api-memory-mb`: what calls in progress may hold - past it gRPC reads no more until calls end, so callers wait rather than the server holding what they send without limit; 0 no cap), `batch-us` (1000: a Consume stream waits this long for more deliveries and writes them together; 0 writes each at once), `state-directory` (`/var/lib/modbee`, where managed connections, and Kafka changes made live, are kept), `rest` (the Admin calls as JSON on the metrics listener; off loopback only with a token) ([app-api.md](app-api.md)) |
 | `retained:` | `store` (`memory`, `file` or `kafka`), `file` (default `/var/lib/modbee/retained.db`), `save-after-ms` (60000: `file` writes the topics changed since the last save, each once, this long after the first change, and everything at a clean stop), `topic` (default `modbee-retained`), `cluster`, `kafka-load-seconds` (300: how long the start waits to read the topic back) |
-| `sessions:` | `store` (`memory` or `file`), `directory` (default `/var/lib/modbee/sessions`), `sync` (`normal` or `full`) ([docker.md](docker.md#sessions)), `write-after-ms` (5000), `write-batch-ms` (200; 0 with `sync: full`), `write-behind-mb` (256), `outbox-memory-mb` (a sixteenth of `memory`) - see [what is written to the disk](#what-is-written-to-the-disk) |
+| `sessions:` | `store` (`memory` or `file`), `directory` (default `/var/lib/modbee/sessions`), `sync` (`normal` or `full`) ([docker.md](docker.md#sessions)), `write-after-ms` (5000), `write-batch-ms` (1000; 0 with `sync: full`), `write-behind-mb` (256), `outbox-memory-mb` (a sixteenth of `memory`) - see [what is written to the disk](#what-is-written-to-the-disk) |
 | `metrics:` | `enabled`, `address`, `port` (default 9464) |
 | `events:` | `enabled`: publish what clients do on `$modbee/events/...` ([events.md](events.md)) |
 | `diagnostics:` | The diagnostics log: `enabled` (`true`), `keep-days` (`7`), `max-size-mb` (`100`), `max-rows` (`1000000`), `file` (`""`: in the data folder) ([diagnostics.md](diagnostics.md)) |
@@ -1000,15 +1005,22 @@ before it is acknowledged, power loss included. An edge node's own live values
 follow `write-after-ms` under either setting: written at once, every one, they
 cost a gateway most of a core and its flash at 10,000 a second, for a loss
 that needs a power cut at the moment its link also died unseen. The consumer
-groups' file is written at most every `write-batch-ms` (200 ms), what changed
+groups' file is written at most every `write-batch-ms` (1000 ms), what changed
 meanwhile together: each write rewrites every page it touches, and a group
 nobody reads, keeping its newest messages on disk, wrote ten times their bytes
 one message a write. It keeps a rollback journal, synced at every write, so a
-page it adds is written once and a power cut leaves the file whole: a group
-filling its disk allowance writes about 1.3 times what the file holds; one
-past it, dropping its oldest as each new one comes, about 3 times the bytes it
-is given. With `sync: full` it is 0 - a publisher's acknowledgement waits for
-the write - unless set. Retained messages are always held in memory; `retained: store: file`
+page it adds is written once and a power cut leaves the file whole. A message
+is kept with its lengths and numbers as small as they go, and a Sparkplug
+host's alias table once for all the messages that share it, not in each; a
+write frees the pages of what it drops before it fills them again, so each is
+journaled once. A group filling its disk allowance writes about 1.1 times what
+the file holds (1.3 times the bytes it is given); one past it, dropping its
+oldest as each new one comes, under 3 times the bytes it is given (2.8 for
+Sparkplug data at 4,000 messages a second). What a group keeps on disk costs
+it no memory a message: it reads the next few ids ahead from the file and
+only counts the rest, so millions on disk - and a restart with them - take no
+more memory than a few. With `sync: full` it is 0 - a publisher's
+acknowledgement waits for the write - unless set. Retained messages are always held in memory; `retained: store: file`
 writes the topics that changed, each once, `save-after-ms` (60 s) after the
 first change and at a clean stop - never the whole set. A crash loses at most
 that much of the retained changes. Store and forward (a connection's `store_and_forward`) writes every

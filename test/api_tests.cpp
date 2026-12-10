@@ -25,6 +25,21 @@
 #include "modbee/sparkplug/v1/wire.pb.h"
 
 #include <zlib.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+#define MODBEE_TEST_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define MODBEE_TEST_ASAN 1
+#endif
+#endif
+#if defined(MODBEE_TEST_ASAN)
+// The sanitizer's own count of what is allocated (its runtime has it; not
+// every compiler installs its header).
+extern "C" size_t __sanitizer_get_current_allocated_bytes(void);
+#endif
 
 #include <grpcpp/grpcpp.h>
 
@@ -2478,10 +2493,16 @@ long long storageWritten() {
 // it touched, and the file wrote each page twice (write-ahead log, then the
 // file): a dead group at a few thousand messages a second wrote five to ten
 // times what it kept, on storage (an SD card, eMMC) that wears with every
-// write.
+// write. Then, batched, each message still carried its Sparkplug host's alias
+// table (300 bytes for a 280-byte DDATA) with every number 8 bytes wide, and
+// a full group dropping its oldest journaled each page twice: 8 times the
+// bytes it was given.
 struct SpillWrites {
-    uint64_t spilled = 0, dropped = 0, kept = 0;
+    uint64_t given = 0, dropped = 0, kept = 0;
     long long written = -1;      // -1: not measured here
+    // From the moment it was full (its oldest first dropped) to the end.
+    uint64_t fullGiven = 0;
+    long long fullWritten = -1;
 };
 
 SpillWrites spillFor(bool pastAllowance) {
@@ -2491,7 +2512,7 @@ SpillWrites spillFor(bool pastAllowance) {
                           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(dir);
     SpillWrites out;
-    long long before = -1;
+    long long before = -1, full = -1;
     {
         AppHubConfig config;
         config.directory = dir.string();
@@ -2509,20 +2530,44 @@ SpillWrites spillFor(bool pastAllowance) {
         dead.filters = {"spBv1.0/plant/DDATA/#"};
         dead.connection = "link";
         hub.close(hub.open(dead, &nobody, error, nullptr, nullptr));
+        // What a Sparkplug host knew of each device's aliases: one table a
+        // device, shared by every DDATA of it until its next birth - twelve
+        // metrics, about 300 bytes as it was written in every message.
+        const int kDevices = 50;
+        std::vector<std::shared_ptr<const AppSparkplugNames>> tables;
+        for (int d = 0; d < kDevices; d++) {
+            std::shared_ptr<AppSparkplugNames> names(new AppSparkplugNames());
+            for (int k = 0; k < 12; k++) {
+                AppSparkplugName n;
+                n.alias = (uint64_t)(d * 100 + k);
+                n.name = "Motor " + std::to_string(k) + "/Speed";
+                n.datatype = 9;
+                names->push_back(n);
+            }
+            tables.push_back(names);
+        }
         before = storageWritten();
-        // 4,000 a second for 4 s - a steady flow, not one burst the writer
-        // takes in a few commits - of 230 bytes each, a Sparkplug DDATA's size.
-        const int kRate = 4000, kSeconds = 4;
+        // 4,000 a second - a steady flow, not one burst the writer takes in
+        // a few commits - of 235 bytes each, a Sparkplug DDATA's size.
+        const int kRate = 4000, kSeconds = pastAllowance ? 8 : 4;
         const auto start = std::chrono::steady_clock::now();
         for (int n = 0; n < kRate * kSeconds; n++) {
             std::shared_ptr<AppMessage> m(new AppMessage());
-            m->topic = "spBv1.0/plant/DDATA/node-" + std::to_string(n % 50) + "/dev";
+            m->topic = "spBv1.0/plant/DDATA/node-" + std::to_string(n % kDevices) + "/dev";
             m->payload = std::to_string(n) + std::string(200, 'x');
             m->qos = 1;
-            out.spilled += m->topic.size() + m->payload.size();
+            m->clientId = "node-" + std::to_string(n % kDevices);
+            m->sparkplugNames = tables[(size_t)(n % kDevices)];
+            out.given += m->topic.size() + m->payload.size();
+            if (full >= 0) out.fullGiven += m->topic.size() + m->payload.size();
             hub.connectionMessage("link", m);
             if (n % 40 == 39) {
                 std::this_thread::sleep_until(start + std::chrono::microseconds((long long)(n + 1) * 1000000 / kRate));
+            }
+            if (pastAllowance && full < 0 && n % 400 == 399) {
+                for (const AppGroupInfo& g : hub.groups()) {
+                    if (g.group == "dead" && g.droppedOldest > 0) full = storageWritten();
+                }
             }
         }
         for (const AppGroupInfo& g : hub.groups()) {
@@ -2533,6 +2578,7 @@ SpillWrites spillFor(bool pastAllowance) {
     std::error_code ignored;
     out.kept = (uint64_t)fs::file_size(dir / "groups.db", ignored);
     if (before >= 0 && after >= 0) out.written = after - before;
+    if (full >= 0 && after >= 0) out.fullWritten = after - full;
     fs::remove_all(dir, ignored);
     return out;
 }
@@ -2548,21 +2594,139 @@ void spillWritesWhatItKeeps() {
         std::printf("  (not measured: the temporary directory is in memory)\n");
         return;
     }
-    std::printf("  %llu bytes spilled, a file of %llu: %lld written (%.2f times the file, %.2f the bytes spilled)\n",
-                (unsigned long long)growing.spilled, (unsigned long long)growing.kept, growing.written,
-                (double)growing.written / (double)growing.kept, (double)growing.written / (double)growing.spilled);
+    std::printf("  filling: %llu bytes given, a file of %llu: %lld written (%.2f times the file, %.2f the bytes "
+                "given)\n",
+                (unsigned long long)growing.given, (unsigned long long)growing.kept, growing.written,
+                (double)growing.written / (double)growing.kept, (double)growing.written / (double)growing.given);
     ok((double)growing.written <= 1.6 * (double)growing.kept,
        "  everything kept: written to storage within 1.6 times the file it keeps them in (5 times before)");
+    ok((double)growing.written <= 2.0 * (double)growing.given,
+       "  and within 2 times the bytes it was given, each with its host's alias table (4 times before)");
     const SpillWrites cycling = spillFor(true);
-    std::printf("  past its allowance: %llu bytes spilled, %llu oldest dropped: %lld written (%.2f times)\n",
-                (unsigned long long)cycling.spilled, (unsigned long long)cycling.dropped, cycling.written,
-                (double)cycling.written / (double)cycling.spilled);
-    ok(cycling.dropped > 0 && (double)cycling.written <= 3.5 * (double)cycling.spilled,
-       "  past its allowance, its oldest dropped: within 3.5 times the bytes spilled (11 times before)");
+    std::printf("  full: %llu oldest dropped; from then, %llu bytes given: %lld written (%.2f times)\n",
+                (unsigned long long)cycling.dropped, (unsigned long long)cycling.fullGiven, cycling.fullWritten,
+                cycling.fullGiven ? (double)cycling.fullWritten / (double)cycling.fullGiven : 0.0);
+    ok(cycling.dropped > 0 && cycling.fullGiven > 0 &&
+           (double)cycling.fullWritten <= 3.0 * (double)cycling.fullGiven,
+       "  full, its oldest dropped for its newest: within 3 times the bytes given (8 times before)");
+}
+
+// What this process holds on its heap now, in bytes: what the allocator has
+// handed out and not had back (freed memory it keeps for later not counted,
+// nor a sanitizer's quarantine). 0: not known here.
+uint64_t heapInUse() {
+#if defined(MODBEE_TEST_ASAN)
+    return (uint64_t)__sanitizer_get_current_allocated_bytes();
+#elif defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+    const struct mallinfo2 info = mallinfo2();
+    return (uint64_t)info.uordblks + (uint64_t)info.hblkhd;
+#else
+    return 0;
+#endif
+}
+
+// A GROUP NOBODY READS, MILLIONS OF MESSAGES ON DISK: ITS MEMORY DOES NOT
+// GROW WITH THEM. It kept a list entry of 24 bytes for every message on
+// disk until it was read back - bounded only by its disk allowance: 4 GB was
+// some 19 million messages, 450 MB of memory on a gateway given 256. And a
+// restart listed every one again. Now it knows the next few and counts the
+// rest, read ahead from the file as they are wanted.
+void spillMemoryFlat() {
+    section("a group nobody reads, millions of messages on disk: its memory does not grow with them, nor at a restart");
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() /
+                         ("modbee-api-tests-flat-" +
+                          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    AppHubConfig config;
+    config.directory = dir.string();
+    config.maxQueued = 1000;
+    config.maxHeldBytes = 4ull << 20;
+    config.maxDiskBytes = 4ull << 30;
+#if defined(MODBEE_TEST_ASAN)
+    // A sanitizer counts every allocation exactly, and is slow: half a
+    // million, and a closer bound.
+    const uint64_t kFew = 50000, kMany = 500000;
+    const uint64_t kFlat = 4u << 20;
+#else
+    const uint64_t kFew = 200000, kMany = 2000000;
+    const uint64_t kFlat = 8u << 20;
+#endif
+    uint64_t heapFew = 0, heapMany = 0, onDisk = 0, refused = 0, queued = 0;
+    {
+        AppHub hub(config);
+        std::string error;
+        if (!hub.begin(1, error)) {
+            ok(false, "a hub keeping its groups on disk starts: " + error);
+            return;
+        }
+        struct Nobody : AppConsumer {
+            void deliver(uint64_t, const AppMessage&, bool, bool) override {}
+        } nobody;
+        AppConsumeOptions dead;
+        dead.group = "dead";
+        dead.filters = {"t/#"};
+        dead.connection = "link";
+        hub.close(hub.open(dead, &nobody, error, nullptr, nullptr));
+        uint64_t sent = 0;
+        const auto send = [&](uint64_t upTo) {
+            while (sent < upTo) {
+                std::shared_ptr<AppMessage> m(new AppMessage());
+                m->topic = "t/node-" + std::to_string(sent % 100);
+                m->payload = std::to_string(sent);
+                hub.connectionMessage("link", m);
+                // Never far ahead of the writer: what waits for it is not what
+                // is measured.
+                if (++sent % 20000 == 0) hub.flushStore(30000);
+            }
+            hub.flushStore(30000);
+        };
+        send(kFew);
+        heapFew = heapInUse();
+        send(kMany);
+        heapMany = heapInUse();
+        for (const AppGroupInfo& g : hub.groups()) {
+            if (g.group == "dead") {
+                onDisk = g.onDisk;
+                refused = g.refused;
+                queued = g.queued;
+            }
+        }
+        std::printf("  %llu on disk (%llu refused): heap %.1f MB at %llu, %.1f MB at %llu\n",
+                    (unsigned long long)onDisk, (unsigned long long)refused, heapFew / 1048576.0,
+                    (unsigned long long)kFew, heapMany / 1048576.0, (unsigned long long)kMany);
+        ok(onDisk + 1000 >= kMany && refused == 0, "  all of them on disk, none refused");
+        ok(hub.status().heldBytes <= config.maxHeldBytes, "  what the groups hold stays within their memory cap");
+    }
+    uint64_t heapBefore = heapInUse(), heapAfter = 0, restored = 0, back = 0;
+    {
+        AppHub hub(config);
+        std::string error;
+        ok(hub.begin(1, error), "restarted on the same file");
+        heapAfter = heapInUse();
+        restored = hub.status().restoredMessages;
+        for (const AppGroupInfo& g : hub.groups()) {
+            if (g.group == "dead") back = g.queued;
+        }
+    }
+    std::printf("  restarted: %llu back, heap %.1f MB before, %.1f MB after\n", (unsigned long long)restored,
+                heapBefore / 1048576.0, heapAfter / 1048576.0);
+    ok(back == queued && restored == queued, "  every message back, counted");
+    if (heapFew != 0 && heapMany != 0) {
+        ok(heapMany < heapFew + kFlat,
+           "  from a tenth of them on disk to all: its memory within a few MB (before: about 24 bytes more a message)");
+        ok(heapAfter < heapBefore + kFlat,
+           "  and a restart with them all on disk takes no more (before: a list of them, 50 MB for two million)");
+    } else {
+        std::printf("  (memory not measured: this system's allocator does not say what it holds)\n");
+    }
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
 }
 
 int main() {
     spillWritesWhatItKeeps();
+    spillMemoryFlat();
     Server server;
     helloAndToken(server);
     if (server.started) consumeAndPublish(server);
