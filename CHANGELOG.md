@@ -11,6 +11,14 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.26]
+
+The server proven at its limits, at real scale and in a quick gate. A consumer group keeping its messages on disk
+holds its memory flat and stays within its disk allowance, writing about what it keeps and at a fraction of the CPU;
+a full server answers every connection at once; a Sparkplug host forgets the offline nodes offline longest; Kafka keeps
+each key's order across outages, drains a backlog once and never re-reads what it delivered; a server held by its
+memory guard can be recovered by deleting its retained messages, with no restart.
+
 ### Fixed
 
 - **A consumer group keeping its messages on disk stays within its disk allowance, and its writer costs a fraction
@@ -1707,7 +1715,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.25...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.26...HEAD
+[0.1.26]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.25...v0.1.26
 [0.1.25]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.24...v0.1.25
 [0.1.24]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.23...v0.1.24
 [0.1.23]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.22...v0.1.23
