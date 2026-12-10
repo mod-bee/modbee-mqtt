@@ -10,7 +10,7 @@
 // =============================================================================
 //
 // The Application API's authority (proto/modbee/app/v1/app.proto, service
-// Authority; internal/APP-API-SPEC.md section 2). A ShardExtension: on every
+// Authority). A ShardExtension: on every
 // shard it is the broker's permission hook.
 //
 //   CONNECT    a fixed login from the configuration is decided here, as with

@@ -16,7 +16,7 @@ project(ModBeeMqtt
 #
 # It was C++11 until 2026-10-04. SAMD was the only listed core still at
 # gnu++11, and it was dropped from library.properties rather than holding the
-# whole library at C++11 - a decision, recorded in internal/CLOUD-PLAN.md §12.
+# whole library at C++11 - a deliberate decision.
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

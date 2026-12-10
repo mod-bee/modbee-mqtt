@@ -7,7 +7,7 @@
 
 // THE KAFKA PIPE: standard MQTT to and from Apache Kafka, untouched.
 //
-// internal/CLOUD-PLAN.md section 6 is the design; docs/kafka.md is the manual.
+// docs/kafka.md is the manual.
 // In one paragraph: every message that originates on a shard is matched
 // against the mqtt-to-kafka mappings and produced by THAT shard's producer, so
 // each message is produced exactly once and its delivery report concludes the

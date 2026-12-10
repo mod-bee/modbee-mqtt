@@ -7,7 +7,7 @@
 
 // One MqttBroker per core, on one port, behaving as one broker.
 //
-// THE SHAPE (internal/CLOUD-PLAN.md, section 5). N shards, each a thread with
+// THE SHAPE. N shards, each a thread with
 // its own MqttBroker, its own listener on the shared port (SO_REUSEPORT, so
 // the kernel spreads arrivals) and its own epoll set. The brokers never share
 // memory; they talk through one bounded ring for each ordered pair of shards,

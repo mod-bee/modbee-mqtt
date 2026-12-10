@@ -89,7 +89,7 @@ public:
     };
     bool start(const ApiServerConfig& config, const Services& services, std::string& error);
 
-    // THE REST SURFACE (internal/APP-API-SPEC.md section 5): one HTTP request,
+    // THE REST SURFACE: one HTTP request,
     // answered with the same code as its gRPC call. `target` is the path with
     // its query; `authorization` the header. Returns the HTTP status; the body
     // is JSON. Callable from any thread; it waits for the answer.

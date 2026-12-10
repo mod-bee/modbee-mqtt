@@ -869,7 +869,7 @@ int cmdServe(int argc, char** argv) {
         if (!args.has("sessions-store")) file.sessions.store = SessionStore::File;
     }
     // THE APPLICATION API, AND WHAT IT DECIDES, from flags alone: an application
-    // that runs this server needs no file (internal/APP-API-SPEC.md).
+    // that runs this server needs no file.
     if (args.has("api")) file.api.grpc = args.all("api");
     if (args.has("api-token-file")) {
         std::string token;

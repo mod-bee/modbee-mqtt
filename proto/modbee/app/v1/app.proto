@@ -5,7 +5,7 @@
 //
 // Devices speak MQTT to the broker. An APPLICATION speaks this: gRPC over a
 // local socket (or TCP with TLS), served by `modbee serve`. It needs no MQTT
-// library. internal/APP-API-SPEC.md is the behaviour behind every call.
+// library. docs/app-api.md describes the behaviour behind every call.
 //
 // Compatibility: within v1 fields and calls are only ever ADDED. A field this
 // broker does not know is ignored; one it needs and did not get has its
@@ -209,7 +209,7 @@ message ForgetReply {
 service Messages {
   // Messages in. Open with a ConsumeOpen, then acknowledge what was handled.
   // Instances that open the same `group` share its messages (consumer-group
-  // semantics, internal/APP-API-SPEC.md section 3.2).
+  // semantics).
   rpc Consume(stream ConsumeUp) returns (stream ConsumeDown);
 
   // Messages out, one at a time or as a stream (an outbox draining).
@@ -1327,7 +1327,7 @@ message WatchConnectionsRequest {
 }
 
 // =============================================================================
-// ADMIN - the broker's own state. Also served as REST (internal/APP-API-SPEC.md section 5)
+// ADMIN - the broker's own state. Also served as REST
 // =============================================================================
 
 service Admin {

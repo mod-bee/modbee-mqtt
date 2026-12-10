@@ -36,7 +36,7 @@
 // Every change is live. A new login works at its first CONNECT; one that is
 // removed, disabled or reset has its live connections closed (0x87) within a
 // shard's loop pass; cached permissions are dropped when the store's
-// generation moves. internal/AUTH-PLAN.md is the design.
+// generation moves.
 
 #include "ShardedBroker.h"
 #include "AuthStore.h"
