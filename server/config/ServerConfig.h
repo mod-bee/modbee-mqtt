@@ -387,6 +387,11 @@ struct SessionsSection {
     // take no more until it catches up (MB). Auto (-1): an eighth of the
     // memory, at least 16.
     long long writeBehindMb = -1;
+    // What managed connections' store and forward and edge nodes' history
+    // hold in memory before the disk - each value at what holding it costs -
+    // past which the oldest are written at once (MB). Auto (-1): a sixteenth
+    // of the memory, at least 4.
+    long long outboxMemoryMb = -1;
 };
 
 // --- authentication: ---------------------------------------------------------

@@ -772,7 +772,7 @@ modbee-mqtt kafka status
 | `authentication: authority:` | Logins decided by your application over the Application API: `timeout-ms` (2000), `stale-for` (86400 s), `cache-size`, `max-pending` ([app-api.md](app-api.md#logins-decided-by-your-application)) |
 | `api:` | The Application API: `grpc` (`unix:<path>`, `tcp://<host>:<port>`), `tls: {cert, key, client-ca}`, `token` or `token-file`, `plain` (TCP without TLS where only this machine or a private network reaches it, the token still required), `max-queued` (100000 per consumer group), `max-message-mb` (64: the largest call either way, gRPC and REST), `group-memory-mb` (an eighth of `memory`: every consumer group together), `group-disk-mb` (a tenth of the free space where sessions are kept, at most 4096: what groups past their memory share keep on disk together; 0 nothing on disk), `consume-opens` and `consume-opens-per-client` (Consume streams opened a second), `memory-mb` (a quarter of `memory`, at least 32; `--api-memory-mb`: what calls in progress may hold - past it gRPC reads no more until calls end, so callers wait rather than the server holding what they send without limit; 0 no cap), `batch-us` (1000: a Consume stream waits this long for more deliveries and writes them together; 0 writes each at once), `state-directory` (`/var/lib/modbee`, where managed connections, and Kafka changes made live, are kept), `rest` (the Admin calls as JSON on the metrics listener; off loopback only with a token) ([app-api.md](app-api.md)) |
 | `retained:` | `store` (`memory`, `file` or `kafka`), `file` (default `/var/lib/modbee/retained.db`), `save-after-ms` (60000: `file` writes the topics changed since the last save, each once, this long after the first change, and everything at a clean stop), `topic` (default `modbee-retained`), `cluster`, `kafka-load-seconds` (300: how long the start waits to read the topic back) |
-| `sessions:` | `store` (`memory` or `file`), `directory` (default `/var/lib/modbee/sessions`), `sync` (`normal` or `full`) ([docker.md](docker.md#sessions)), `write-after-ms` (5000), `write-behind-mb` (256) - see [what is written to the disk](#what-is-written-to-the-disk) |
+| `sessions:` | `store` (`memory` or `file`), `directory` (default `/var/lib/modbee/sessions`), `sync` (`normal` or `full`) ([docker.md](docker.md#sessions)), `write-after-ms` (5000), `write-behind-mb` (256), `outbox-memory-mb` (a sixteenth of `memory`) - see [what is written to the disk](#what-is-written-to-the-disk) |
 | `metrics:` | `enabled`, `address`, `port` (default 9464) |
 | `events:` | `enabled`: publish what clients do on `$modbee/events/...` ([events.md](events.md)) |
 | `diagnostics:` | The diagnostics log: `enabled` (`true`), `keep-days` (`7`), `max-size-mb` (`100`), `max-rows` (`1000000`), `file` (`""`: in the data folder) ([diagnostics.md](diagnostics.md)) |
@@ -919,6 +919,7 @@ held to. A setting always wins.
 | `group-disk-mb` (`api: group-disk-mb`) | a tenth of the space free where sessions are kept (`sessions: store: file`), at most 4096 MB; none without | What consumer groups that keep when full (the default) hold on disk together past their memory share - each its share (this divided among the named groups) or its own `max_disk_bytes` - past which a group drops its oldest. `0` keeps nothing on disk, for an SD card or eMMC |
 | `consume-opens`, `consume-opens-per-client` (`api:`) | 100 a second a CPU; a fifth of that a client address, at least 10 | Consume streams opened a second, the whole server's and one client's: past either an open is answered `RESOURCE_EXHAUSTED` with `retry-after-ms` |
 | `write-behind-mb` (`sessions:`) | an eighth of `memory` | Kept groups' messages waiting for the disk |
+| `outbox-memory-mb` (`sessions:`) | a sixteenth of `memory`, at least 4 MB | What managed connections' store and forward and edge nodes' history hold in memory before the disk, each message counted at what holding it costs: past it the oldest are written at once |
 | `authentication: authority: cache-size`, `max-pending` | a sixteenth of `memory` (256 B an answer); `max-connecting` | An authority's answers kept; logins waiting for one |
 | `replay-window-max` (`sparkplug:`) | a 64th of `memory`, 40 B a value | An edge node's replay window, at most |
 | `max-sessions-per-login`, `max-session-expiry`, `connect-timeout`, `api-batch-us`, `write-after-ms`, `retained-save-after-ms` | | As their keys in `authentication:`, `broker:`, `api: batch-us`, `sessions:` and `retained:` |
@@ -963,9 +964,11 @@ points past it, the kernel's limit near, it acts at once.
 sessions do not drain, and a guard that waited for them held for ever - every
 publish refused, the server locked out until it was restarted. Once it has
 held for `memory-guard-steady-ms` (a minute) with the memory no higher, it
-lets go and takes hold again only `memory-guard-regrow-percent` (5) points
-past where it let go - or with its container ten points past the guard, the
-kernel's limit near, when it never lets go. Every refusal is counted -
+lets go and takes hold again `memory-guard-regrow-percent` (5) points past
+where it let go - past 100 % of `memory` at the latest - or with its
+container at the guard. It never lets go while the server is past what it may
+use (100 % of `memory`), nor while its container is at the guard: a gateway's
+broker let go at 161 % and grew on until its container was at its limit. Every refusal is counted -
 connections, publishes and SetValues' values (`Admin.Stats` `overloaded`,
 `overload_refused`; `modbee_overloaded`, `modbee_overload_refused_total`,
 `modbee_overload_episodes_total`, `modbee_overload_steady_releases_total`) -
@@ -991,7 +994,11 @@ that needs a power cut at the moment its link also died unseen. Retained message
 writes the topics that changed, each once, `save-after-ms` (60 s) after the
 first change and at a clean stop - never the whole set. A crash loses at most
 that much of the retained changes. Store and forward (a connection's `store_and_forward`) writes every
-message it holds - that is what it is for. An edge node's state is written
+message it holds - that is what it is for. What an edge node keeps while it
+is not born goes to `outbox.db` in batches - one commit a `SetValues`, not
+one a value - and is read back a page at a time as the server starts, so a
+gateway that kept a million values through an outage answers its API at once
+and is born when they are read. An edge node's state is written
 when it must be: its bdSeq as it moves (a few bytes, once a session), its own
 declaration when `PutEdgeNode` changes it (the same again is not written),
 and its devices and current values at a clean stop - never on every change.

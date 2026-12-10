@@ -32,6 +32,7 @@
 #include <vector>
 
 struct sqlite3;
+struct sqlite3_stmt;
 
 class ConnectionOutbox {
 public:
@@ -44,6 +45,23 @@ public:
     // every write on the disk before it is answered (power loss loses none).
     bool open(const std::string& directory, bool syncFull, std::string& error);
     void close();
+
+    // WRITES IN ONE TRANSACTION while one lives: a SetValues keeping 500
+    // values, the history proven delivered - one commit for them all, where
+    // each was its own (its pages in the WAL each time, and the disk's sync).
+    class Batch {
+    public:
+        explicit Batch(ConnectionOutbox& outbox) : _outbox(outbox), _open(outbox.beginBatch()) {}
+        ~Batch() {
+            if (_open) _outbox.endBatch();
+        }
+        Batch(const Batch&) = delete;
+        Batch& operator=(const Batch&) = delete;
+
+    private:
+        ConnectionOutbox& _outbox;
+        bool _open;
+    };
 
     struct Kept {
         uint64_t id = 0;
@@ -70,6 +88,8 @@ public:
     bool dropOldest(const std::string& connection, Kept* dropped, std::vector<Kept>* lost = nullptr);
     uint64_t dropAll(const std::string& connection);
     Totals totals(const std::string& connection);
+    // When the oldest kept was taken (0: none) - by the index, not a scan of them all.
+    int64_t oldestMs(const std::string& connection);
 
     // WRITTEN ONLY WHEN NEEDED: a kept message is held in memory and written to the file
     // only once it has waited `writeAfterMs` unacknowledged, its connection
@@ -90,6 +110,8 @@ public:
     void writeDue();
     void writeAll();
     size_t memoryBytes() const { return _memoryBytes; }
+    // The newest id given: what is kept from now on is above it.
+    uint64_t lastId() const { return _nextId - 1; }
 
     // A SPARKPLUG EDGE NODE'S REPLAY WINDOW (MqttSparkplugNode::replayJournal):
     // what it published live and has not proven delivered, kept here so a
@@ -116,12 +138,18 @@ public:
 
 private:
     sqlite3* _db = nullptr;
+    sqlite3_stmt* _insert = nullptr;          // prepared once
+    unsigned _batches = 0;                    // Batch depth
+    bool beginBatch();
+    void endBatch();
     struct Held {
         uint64_t id = 0;
         AppMessage message;
         size_t bytes = 0;
+        size_t cost = 0;                     // what holding it takes (costOf)
         std::chrono::steady_clock::time_point at;
     };
+    static size_t costOf(const AppMessage& message);
     std::map<std::string, std::deque<Held>> _held;        // by connection, oldest first
     std::unordered_map<uint64_t, std::string> _heldBy;    // id: its connection
     std::set<std::string> _down;

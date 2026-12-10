@@ -168,6 +168,7 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"api-batch-us", 0, true, "a Consume stream waits this long (us) for more deliveries before it writes (default 1000; 0: at once)"},
         {"write-after-ms", 0, true, "a group's message or an edge node's value is written once unconfirmed this long (default 5000; sync full: at once)"},
         {"write-behind-mb", 0, true, "group messages waiting for the disk past which groups take no more, MB (default auto: an eighth of the memory)"},
+        {"outbox-memory-mb", 0, true, "what store and forward and edge nodes' history hold in memory before the disk, MB (default auto: a sixteenth of the memory)"},
         {"retained-save-after-ms", 0, true, "--retained-store file: the topics changed, written this long after a change and at a clean stop (default 60000; 600000 is 10 minutes, 1800000 is 30)"},
         {"username", 0, true, "require this MQTT user name of every client (with --password)"},
         {"password", 0, true, "the password for --username"},
@@ -564,6 +565,12 @@ static bool sizeFromMachine(ServerConfig& file, Sized& z, std::string& error) {
     const bool autoBehind = file.sessions.writeBehindMb < 0;
     if (autoBehind) file.sessions.writeBehindMb = std::max<long long>(16, (long long)((B / 8) >> 20));
     note("write-behind", std::to_string(file.sessions.writeBehindMb) + " MB", autoBehind);
+    // WHAT STORE AND FORWARD AND AN EDGE NODE'S HISTORY HOLD before the disk:
+    // a fixed 64 MB, counted at a value's topic and payload alone, was some
+    // 700 MB of a gateway's 256 MB share.
+    const bool autoOutbox = file.sessions.outboxMemoryMb < 0;
+    if (autoOutbox) file.sessions.outboxMemoryMb = std::max<long long>(4, (long long)((B / 16) >> 20));
+    note("store and forward in memory", std::to_string(file.sessions.outboxMemoryMb) + " MB", autoOutbox);
     AuthoritySection& authority = file.authentication.authority;
     const bool autoCache = authority.cacheSize < 0, autoPending = authority.maxPending < 0;
     if (autoCache) authority.cacheSize = clamp(B / 16 / 256, 1000, 100000000);
@@ -593,6 +600,7 @@ static bool sizeFromMachine(ServerConfig& file, Sized& z, std::string& error) {
     past("internal-queue-bytes", b.internalQueueBytes, 1, autoInternal);
     past("group-queue", file.api.maxQueued, kGroupMessageBytes, autoGroups);
     past("write-behind-mb", file.sessions.writeBehindMb, 1ull << 20, autoBehind);
+    past("outbox-memory-mb", file.sessions.outboxMemoryMb, 1ull << 20, autoOutbox);
     return true;
 }
 
@@ -775,6 +783,7 @@ int cmdServe(int argc, char** argv) {
         !flag("write-after-ms", 5000, 0, 3600000, file.sessions.writeAfterMs) ||
         !flag("replay-window-max", 0, 0, 1LL << 32, file.sparkplug.replayWindowMax) ||
         !flag("write-behind-mb", 0, 1, 1LL << 20, file.sessions.writeBehindMb) ||
+        !flag("outbox-memory-mb", 0, 1, 1LL << 20, file.sessions.outboxMemoryMb) ||
         !flag("retained-save-after-ms", 60000, 0, 3600000, file.retained.saveAfterMs) ||
         !flag("status-every", 5, 0, 86400, b.statusEvery) ||
         !flag("queue-bytes", 16777216, 0, 1LL << 40, b.queueBytes) ||
@@ -1292,6 +1301,7 @@ int cmdServe(int argc, char** argv) {
         std::string why;
         if (!read) why = "api: a tls file could not be read";
         connections.reset(new AppConnections(*hub, file.api.stateDirectory, file.sessions.syncFull));
+        connections->outboxMemory((size_t)file.sessions.outboxMemoryMb << 20);
         connections->journalAfterMs(file.sessions.writeAfterMs);
         connections->overloadedBy([&server] { return server.overloaded(); },
                                   [&server](uint64_t n) { server.noteOverloadRefused(n); });
@@ -1536,6 +1546,9 @@ int cmdServe(int argc, char** argv) {
         file.broker.memoryGuardSteadyMs > 0 ? std::max<long long>(1, (file.broker.memoryGuardSteadyMs + 199) / 200) : 0;
     guardSettings.regrow = (unsigned long long)std::max<long long>(1, file.broker.memoryGuardRegrowPercent);
     MemoryGuard guard(guardSettings);
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+    mq_time_t lastGuardTrim = started - 5000;
+#endif
     uint64_t refusedBefore = 0;
     while (!cliStopRequested()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -1546,7 +1559,12 @@ int cmdServe(int argc, char** argv) {
             if (server_os::containerMemory(boxUsed, boxLimit) && boxLimit != 0) boxPercent = boxUsed * 100 / boxLimit;
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
             // What the allocator holds free goes back first: it may be all of it.
-            if (guard.firstPast(percent, boxPercent) && percent >= guard.armedAt()) {
+            // At most every 5 s: memory hovering at the guard was trimmed every
+            // 200 ms - every arena walked, every allocating thread waiting - and
+            // measured under each time, so the guard never took hold.
+            if (guard.firstPast(percent, boxPercent) && percent >= guard.armedAt() &&
+                mq_millis() - lastGuardTrim >= 5000) {
+                lastGuardTrim = mq_millis();
                 malloc_trim(0);
                 held = server_os::residentBytes();
                 percent = held * 100 / memoryBudget;

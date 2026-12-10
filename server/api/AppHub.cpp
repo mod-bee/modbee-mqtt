@@ -485,7 +485,14 @@ bool AppHub::take(Group& group, const std::shared_ptr<const AppMessage>& message
                             group.queuedBytes + cost > shareOfHeld();
     // Still reading back what it kept on disk (a group that kept, opened
     // again to refuse or drop): full until that is in memory, in order.
-    if (group.queued >= _config.maxQueued || writerBehind || outOfBytes || !group.spill.empty()) {
+    // A MANAGED CONNECTION'S REFUSE GROUP TAKES WHAT ITS CONNECTION READ.
+    // roomFor() is its limit: past it the connection reads nothing more, and
+    // the overshoot is the one poll read before - bounded. Refused here, a
+    // message it had already read was gone, and a Kafka link, told nothing,
+    // committed past it (a crash then had nothing to replay).
+    const bool connectionsRefuse = !group.connection.empty() && group.options.onFull == AppOnFull::Refuse;
+    if (!connectionsRefuse &&
+        (group.queued >= _config.maxQueued || writerBehind || outOfBytes || !group.spill.empty())) {
         group.refused++;
         (group.options.onFull == AppOnFull::Refuse ? _refused : _dropped)++;
         if (outOfBytes) _fullByBytes++;

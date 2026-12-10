@@ -498,7 +498,12 @@ public:
     // this long unproven (sessions.write-after-ms); 0: at once.
     void journalAfterMs(long long ms) {
         _journalAfterMs = ms < 0 ? 0 : ms;
-        _outbox.writeBehind(_syncFull ? 0 : _journalAfterMs);
+        _outbox.writeBehind(_syncFull ? 0 : _journalAfterMs, _outboxMemory);
+    }
+    // What the outbox holds in memory before the disk (sessions.outbox-memory-mb).
+    void outboxMemory(size_t bytes) {
+        _outboxMemory = bytes ? bytes : (size_t)64 << 20;
+        _outbox.writeBehind(_syncFull ? 0 : _journalAfterMs, _outboxMemory);
     }
     bool kafkaLinks() const { return _links != nullptr; }
     // The most an edge node's replay window grows to, as values flow, when its
@@ -557,6 +562,21 @@ public:
     bool setValues(const std::string& id, const std::string& device, std::vector<AppSparkplugSet>& values,
                    uint32_t& sent, uint32_t& kept, std::vector<std::string>& unknown,
                    std::vector<std::string>& refused, std::string& error, bool* busy = nullptr);
+    // The declared datatype of each of `names` on one of its devices ("": the
+    // node's own), 0 where it is not declared - what a SetValues needs to read
+    // its values, looked up by name. It used to ask getEdgeNode, a copy of
+    // every declaration (12,000 on a gateway) and a count of all it kept, for
+    // every call. False: no such edge node.
+    bool datatypesOf(const std::string& id, const std::string& device, const std::vector<std::string>& names,
+                     std::vector<uint32_t>& datatypes) const;
+    // Over the memory guard: `values` refused for it, counted, before any work
+    // is done for them. False: not overloaded.
+    bool refuseOverloaded(size_t values, std::string& error) const {
+        if (!_overloaded || !_overloaded()) return false;
+        if (_overloadRefused) _overloadRefused(values);
+        error = "the server is over its memory guard (memory-limit-percent): send again later";
+        return true;
+    }
     // The server's memory guard, asked before values are taken (setValues).
     // `refused`: told how many values a SetValues refused for it (counted with the guard's refusals).
     void overloadedBy(std::function<bool()> overloaded, std::function<void(uint64_t)> refused = nullptr) {
@@ -607,6 +627,7 @@ private:
     std::string _directory;
     bool _syncFull = false;
     long long _journalAfterMs = 5000;
+    size_t _outboxMemory = (size_t)64 << 20;
     size_t _replayWindowMax = (size_t)1 << 20;
     std::function<bool()> _overloaded;
     std::function<void(uint64_t)> _overloadRefused;
@@ -670,6 +691,7 @@ private:
     size_t _nodesSaved = 0, _hostsSaved = 0;   // hashes of what is on the disk
     bool loadHosts(std::string& error);
     void startEdgeNode(Connection& connection);
+    void restoreSome(Connection& connection);   // what it kept, a page at a time, then it connects
     void serviceEdgeNode(Connection& connection);
     // What an edge node keeps across a restart (EdgeNode::savedBdSeq):
     // written when its bdSeq moves, its values with it and at a clean stop.

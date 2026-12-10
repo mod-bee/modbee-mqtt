@@ -555,6 +555,42 @@ static void memoryGuardLetsGoOfHeldMemory() {
     bool waitsLetGo = false;
     for (int i = 0; i < 200; i++) waitsLetGo = waitsLetGo || waits.sample(90, 0) != MemoryGuard::Act::None;
     ok(!waitsLetGo, "memory-guard-steady-ms 0: it waits until the memory falls");
+
+    // A GATEWAY'S BROKER AT 161 % OF ITS BUDGET, its container at 81 %: held
+    // and not growing, it was let go - and grew on, its container to its limit.
+    MemoryGuard over(s);
+    for (int i = 0; i < 5; i++) over.sample(86, 60);
+    ok(over.holding(), "a gateway's broker past its guard: it holds");
+    bool overLetGo = false;
+    for (int i = 0; i < 200; i++) overLetGo = overLetGo || over.sample(161, 81) != MemoryGuard::Act::None;
+    ok(!overLetGo && over.holding(), "  held at 161 % of its budget, not growing: never let go");
+    bool boxLetGo = false;
+    MemoryGuard boxAtGuard(s);
+    for (int i = 0; i < 5; i++) boxAtGuard.sample(90, 0);
+    for (int i = 0; i < 200; i++) boxLetGo = boxLetGo || boxAtGuard.sample(90, 85) != MemoryGuard::Act::None;
+    ok(!boxLetGo && boxAtGuard.holding(), "  nor with its container at the guard (85 %), not only near its limit");
+    MemoryGuard within(s);
+    for (int i = 0; i < 5; i++) within.sample(98, 70);
+    act = MemoryGuard::Act::None;
+    for (int i = 0; i < 100 && act == MemoryGuard::Act::None; i++) act = within.sample(98, 70);
+    ok(act == MemoryGuard::Act::LetGoSteady, "  within its budget, its container under the guard: let go");
+    equal<unsigned long long>("  and takes hold again past its budget at the latest", within.armedAt(), 101u);
+    MemoryGuard again = within;
+    for (int i = 0; i < 4; i++) again.sample(101, 70);
+    ok(!again.holding() && again.sample(101, 70) == MemoryGuard::Act::TakeHold,
+       "  grown past its budget: taken hold again, sustained as ever");
+    MemoryGuard box = within;
+    for (int i = 0; i < 4; i++) box.sample(98, 85);
+    ok(box.sample(98, 85) == MemoryGuard::Act::TakeHold, "  its container grown to the guard: taken hold again");
+    MemoryGuard kernel = within;
+    ok(kernel.sample(98, 99) == MemoryGuard::Act::TakeHold, "  its container near its limit (98.7 %): at once");
+    MemoryGuard lower(s);
+    for (int i = 0; i < 5; i++) lower.sample(88, 40);
+    act = MemoryGuard::Act::None;
+    for (int i = 0; i < 100 && act == MemoryGuard::Act::None; i++) act = lower.sample(88, 40);
+    ok(act == MemoryGuard::Act::LetGoSteady && lower.armedAt() == 93u, "  let go at 88 %: armed at 93 %");
+    for (int i = 0; i < 5; i++) lower.sample(93, 40);
+    ok(lower.holding(), "  grown five points: taken hold again");
 }
 
 int main() {

@@ -72,18 +72,60 @@ bool ConnectionOutbox::open(const std::string& directory, bool syncFull, std::st
 
 void ConnectionOutbox::close() {
     writeAll();                              // a clean stop keeps what memory held
+    while (_batches > 0) endBatch();
+    if (_insert) sqlite3_finalize(_insert);
+    _insert = nullptr;
     if (_db) sqlite3_close(_db);
     _db = nullptr;
 }
 
 bool ConnectionOutbox::insert(const std::string& connection, uint64_t id, const AppMessage& message) {
-    Statement s(_db, "INSERT OR REPLACE INTO outbox(id, connection, bytes, taken, message) VALUES(?,?,?,?,?)");
-    s.number(1, (int64_t)id);
-    s.text(2, connection);
-    s.number(3, (int64_t)(message.topic.size() + message.payload.size()));
-    s.number(4, message.brokerTimeMs);
-    s.text(5, encodeAppMessage(message));
-    return sqlite3_step(s.s) == SQLITE_DONE;
+    // Prepared once: an edge node keeping 3,000 values a second prepared it 3,000 times.
+    if (_insert == nullptr &&
+        sqlite3_prepare_v2(_db, "INSERT OR REPLACE INTO outbox(id, connection, bytes, taken, message) VALUES(?,?,?,?,?)",
+                           -1, &_insert, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_reset(_insert);
+    sqlite3_bind_int64(_insert, 1, (int64_t)id);
+    sqlite3_bind_blob(_insert, 2, connection.data(), (int)connection.size(), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(_insert, 3, (int64_t)(message.topic.size() + message.payload.size()));
+    sqlite3_bind_int64(_insert, 4, message.brokerTimeMs);
+    const std::string blob = encodeAppMessage(message);
+    sqlite3_bind_blob(_insert, 5, blob.data(), (int)blob.size(), SQLITE_STATIC);
+    const bool ok = sqlite3_step(_insert) == SQLITE_DONE;
+    sqlite3_reset(_insert);
+    sqlite3_clear_bindings(_insert);
+    return ok;
+}
+
+// IN ONE TRANSACTION: savepoints nest, so a batch (Batch) holds the writes
+// inside it - writeHeld's, the replay journal's - until it ends.
+bool ConnectionOutbox::beginBatch() {
+    if (!_db) return false;
+    if (_batches == 0 && !exec(_db, "SAVEPOINT batch")) return false;
+    _batches++;
+    return true;
+}
+
+void ConnectionOutbox::endBatch() {
+    if (_batches == 0) return;
+    if (--_batches == 0 && _db && !exec(_db, "RELEASE batch")) {
+        exec(_db, "ROLLBACK TO batch");
+        exec(_db, "RELEASE batch");
+        diagnostics::error("connections", "outbox.db: a batch of writes could not be committed\n");
+    }
+}
+
+// WHAT ONE HELD IN MEMORY COSTS: the message as it is held, its strings, its
+// place in the queue and in the index by id. Counted as its topic and payload
+// alone, an edge node's value - some 70 bytes of those - was held at 800, and
+// the 64 MB the outbox might hold was some 700 MB.
+size_t ConnectionOutbox::costOf(const AppMessage& m) {
+    const auto heap = [](const std::string& x) -> size_t { return x.size() > 15 ? x.capacity() + 1 : 0; };
+    return sizeof(Held) + 3 * sizeof(void*) + sizeof(std::pair<const uint64_t, std::string>) + 2 * sizeof(void*) +
+           heap(m.topic) + heap(m.payload) + heap(m.clientId) + heap(m.login) + heap(m.tag) + heap(m.origin) +
+           2 * heap(m.connection) + m.properties.user.size() * 64;
 }
 
 bool ConnectionOutbox::push(const std::string& connection, const AppMessage& message, uint64_t& id) {
@@ -104,10 +146,11 @@ bool ConnectionOutbox::push(const std::string& connection, const AppMessage& mes
     h.id = id;
     h.message = message;
     h.bytes = bytes;
+    h.cost = costOf(message);
     h.at = std::chrono::steady_clock::now();
+    _memoryBytes += h.cost;
     _held[connection].push_back(std::move(h));
     _heldBy[id] = connection;
-    _memoryBytes += bytes;
     // More than memory may hold: the oldest of the largest to the file.
     while (_memoryBytes > _maxMemoryBytes) {
         auto largest = _held.end();
@@ -130,17 +173,18 @@ void ConnectionOutbox::writeHeld(const std::string& connection, size_t count) {
     std::deque<Held>& q = held->second;
     count = std::min(count, q.size());
     if (count == 0) return;
-    exec(_db, "BEGIN");
+    exec(_db, "SAVEPOINT held");
     bool ok = true;
     for (size_t i = 0; i < count && ok; i++) ok = insert(connection, q[i].id, q[i].message);
-    if (!ok || !exec(_db, "COMMIT")) {
-        exec(_db, "ROLLBACK");
+    if (!ok || !exec(_db, "RELEASE held")) {
+        exec(_db, "ROLLBACK TO held");
+        exec(_db, "RELEASE held");
         diagnostics::error("connections", "outbox.db: %zu message(s) of %s could not be written - kept in memory\n",
                            count, connection.c_str());
         return;
     }
     for (size_t i = 0; i < count; i++) {
-        _memoryBytes -= std::min(_memoryBytes, q.front().bytes);
+        _memoryBytes -= std::min(_memoryBytes, q.front().cost);
         _heldBy.erase(q.front().id);
         q.pop_front();
     }
@@ -237,7 +281,7 @@ void ConnectionOutbox::drop(uint64_t id) {
             std::deque<Held>& q = held->second;
             for (auto it = q.begin(); it != q.end(); ++it) {
                 if (it->id != id) continue;
-                _memoryBytes -= std::min(_memoryBytes, it->bytes);
+                _memoryBytes -= std::min(_memoryBytes, it->cost);
                 q.erase(it);
                 break;
             }
@@ -267,7 +311,7 @@ uint64_t ConnectionOutbox::dropAll(const std::string& connection) {
     auto held = _held.find(connection);
     if (held != _held.end()) {
         for (const Held& h : held->second) {
-            _memoryBytes -= std::min(_memoryBytes, h.bytes);
+            _memoryBytes -= std::min(_memoryBytes, h.cost);
             _heldBy.erase(h.id);
         }
         inMemory = held->second.size();
@@ -284,7 +328,7 @@ uint64_t ConnectionOutbox::dropAll(const std::string& connection) {
 bool ConnectionOutbox::replayApply(const std::string& node, const std::vector<ReplayChange>& changes) {
     if (!_db) return false;
     if (changes.empty()) return true;
-    if (!exec(_db, "BEGIN IMMEDIATE")) return false;
+    if (!exec(_db, "SAVEPOINT replay")) return false;
     bool ok = true;
     {
         Statement held(_db, "INSERT OR REPLACE INTO replay(node, serial, device, name, type, nullvalue, bits, at, quality) "
@@ -311,8 +355,9 @@ bool ConnectionOutbox::replayApply(const std::string& node, const std::vector<Re
             }
         }
     }
-    if (!ok || !exec(_db, "COMMIT")) {
-        exec(_db, "ROLLBACK");
+    if (!ok || !exec(_db, "RELEASE replay")) {
+        exec(_db, "ROLLBACK TO replay");
+        exec(_db, "RELEASE replay");
         return false;
     }
     return true;
@@ -344,6 +389,19 @@ void ConnectionOutbox::replayDropAll(const std::string& node) {
     Statement s(_db, "DELETE FROM replay WHERE node=?");
     s.text(1, node);
     sqlite3_step(s.s);
+}
+
+int64_t ConnectionOutbox::oldestMs(const std::string& connection) {
+    // Ids rise as messages are taken: the file's lowest is its oldest, and
+    // the file's are older than what memory holds.
+    if (_db) {
+        Statement s(_db, "SELECT taken FROM outbox WHERE connection=? ORDER BY id LIMIT 1");
+        s.text(1, connection);
+        if (sqlite3_step(s.s) == SQLITE_ROW) return sqlite3_column_int64(s.s, 0);
+    }
+    auto held = _held.find(connection);
+    if (held == _held.end() || held->second.empty()) return 0;
+    return held->second.front().message.brokerTimeMs;
 }
 
 ConnectionOutbox::Totals ConnectionOutbox::totals(const std::string& connection) {

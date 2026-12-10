@@ -579,6 +579,13 @@ struct AppConnections::EdgeNode {
     AppSparkplugEdgeNodeSpec spec;
     std::unique_ptr<MqttSparkplugNode> library;
     uint64_t history = 0, historyLost = 0, historyBytes = 0;
+    // WHAT IT KEPT, READ BACK A PAGE AT A TIME as it starts (restoreSome):
+    // counted, and the newest of each metric its current value, before it is
+    // born. Up to the id the outbox had reached when it started (what it keeps
+    // after that is counted as it is kept); key 0 history_first's, 1 the rest.
+    bool restoring = false;
+    int restoreKey = 0;
+    uint64_t restoreAfter = 0, restoreUpTo = 0;
     // What SetValues did with what it was given, in all: published live, kept
     // as history (in outbox.db); and live values the replay window wrote to
     // outbox.db for waiting write-after-ms unproven.
@@ -1334,7 +1341,7 @@ bool AppConnections::start(std::string& error) {
     // What store and forward held when the server stopped, before the
     // connections it belongs to are opened again.
     if (!_outbox.open(_directory, _syncFull, error)) return false;
-    _outbox.writeBehind(_journalAfterMs);
+    _outbox.writeBehind(_journalAfterMs, _outboxMemory);
     if (!_directory.empty()) {
         server_os::makeDirectory(_directory, 0700);
         if (!loadHosts(error)) return false;
@@ -1685,36 +1692,15 @@ void AppConnections::startEdgeNode(Connection& c) {
             if (at >= 0) e->first[(size_t)at] = m.historyFirst ? 1 : 0;
         }
         for (const std::string& d : e->spec.devices) node.deviceOnline(d.c_str());
-        for (const std::string& key : {e->key(), e->firstKey()}) {
-            const ConnectionOutbox::Totals kept = _outbox.totals(key);
-            e->history += kept.messages;
-            e->historyBytes += kept.bytes;
-        }
         // Its bdSeq and values from before a restart; then what it kept and
-        // has not sent, the newest of which is each metric's current value.
+        // has not sent - counted, the newest of each metric its current value
+        // - a page at a time from the manager's loop (restoreSome), born once
+        // it is all read. Read here in one go, a gateway's million values kept
+        // through an outage took the manager's thread for many seconds as the
+        // server started, every API call waiting behind it.
         loadEdgeState(*e);
-        for (const std::string& key : {e->key(), e->firstKey()}) {
-            for (uint64_t after = 0;;) {
-                std::vector<ConnectionOutbox::Kept> lost;
-                std::vector<ConnectionOutbox::Kept> page = _outbox.next(key, after, 1024, &lost);
-                stopCounting(*e, lost);
-                if (page.empty()) {
-                    if (lost.empty()) break;
-                    continue;               // those are gone: the same look again
-                }
-                for (const ConnectionOutbox::Kept& k : page) {
-                    AppSparkplugSet set;
-                    if (!valueOfKept(k.message, set)) continue;
-                    const int at = node.indexOf(e->device(k.message.clientId), set.name.c_str());
-                    if (at < 0 || node.pointAt((size_t)at)->type != set.value.type) continue;
-                    if (set.timestamp >= e->setAtMs[(size_t)at]) {
-                        e->setCurrent((size_t)at, set.value, set.text, set.timestamp);
-                        node.qualityAt((size_t)at, set.quality);
-                    }
-                }
-                after = page.back().id;
-            }
-        }
+        e->restoring = true;
+        e->restoreUpTo = _outbox.lastId();
         // What a link that died unnoticed swallowed, sent again after the next
         // birth as history (MqttSparkplugNode::replayWindow): 4096 values,
         // 160 kB - and on the disk, so a kill or a power cut does not lose
@@ -1743,14 +1729,66 @@ void AppConnections::startEdgeNode(Connection& c) {
         node.replayJournal(&EdgeNode::journaled, e.get());
         restoreReplay(*e);
         e->tokensAt = Clock::now();
-        node.connect();                            // its NDEATH is this connection's Will from now on
         c.edge = std::move(e);
+        restoreSome(c);                            // connects once what it kept is read
         return;
+    }
+}
+
+// What an edge node kept, read back for a few milliseconds a pass of the
+// manager's loop: the API's calls run between passes. All read, it connects.
+void AppConnections::restoreSome(Connection& c) {
+    EdgeNode& e = *c.edge;
+    MqttSparkplugNode& node = *e.library;
+    const Clock::time_point until = Clock::now() + std::chrono::milliseconds(20);
+    while (e.restoring) {
+        if (e.restoreKey > 1) {
+            e.restoring = false;
+            makeRoom(e, 0);                    // its limits, now that it is counted
+            expireHistory(e);
+            node.connect();                    // its NDEATH is this connection's Will from now on
+            break;
+        }
+        if (Clock::now() >= until) return;
+        const std::string key = e.restoreKey == 0 ? e.firstKey() : e.key();
+        std::vector<ConnectionOutbox::Kept> lost;
+        std::vector<ConnectionOutbox::Kept> page = _outbox.next(key, e.restoreAfter, 1024, &lost);
+        for (const ConnectionOutbox::Kept& k : lost) e.restoreAfter = std::max(e.restoreAfter, k.id);
+        e.historyLost += lost.size();          // would not read: dropped on the way, never counted
+        if (page.empty()) {
+            if (lost.empty()) {
+                e.restoreKey++;
+                e.restoreAfter = 0;
+            }
+            continue;                          // those are gone: the same look again
+        }
+        for (const ConnectionOutbox::Kept& k : page) {
+            if (k.id > e.restoreUpTo) {        // kept since it started: counted as it was
+                e.restoreKey++;
+                e.restoreAfter = 0;
+                break;
+            }
+            e.restoreAfter = k.id;
+            e.history++;
+            e.historyBytes += k.bytes;
+            AppSparkplugSet set;
+            if (!valueOfKept(k.message, set)) continue;
+            const int at = node.indexOf(e.device(k.message.clientId), set.name.c_str());
+            if (at < 0 || node.pointAt((size_t)at)->type != set.value.type) continue;
+            if (set.timestamp >= e.setAtMs[(size_t)at]) {
+                e.setCurrent((size_t)at, set.value, set.text, set.timestamp);
+                node.qualityAt((size_t)at, set.quality);
+            }
+        }
     }
 }
 
 void AppConnections::serviceEdgeNode(Connection& c) {
     if (!c.edge) return;
+    if (c.edge->restoring) {
+        restoreSome(c);
+        if (c.edge->restoring) return;
+    }
     EdgeNode& e = *c.edge;
     MqttSparkplugNode& node = *e.library;
     node.epochNow((uint64_t)utcNowMs());
@@ -1913,6 +1951,7 @@ void AppConnections::sendHistory(Connection& c) {
     // a host asking, a declaration changed - sent every value of it again,
     // after every birth, and its count never came back to 0.
     {
+        ConnectionOutbox::Batch batch(_outbox);
         size_t confirmed = 0;
         while (confirmed < e.sentHistory.size() &&
                (int32_t)(node.probesProven() - e.sentHistory[confirmed].probe) > 0) {
@@ -2007,6 +2046,8 @@ void AppConnections::sendHistory(Connection& c) {
 }
 
 void AppConnections::makeRoom(EdgeNode& e, size_t bytes) {
+    // Still counting what it kept (restoreSome): its limits once it knows.
+    if (e.restoring) return;
     const AppSparkplugEdgeNodeSpec& s = e.spec;
     auto full = [&] {
         return (s.historyMax != 0 && e.history >= s.historyMax) ||
@@ -2035,7 +2076,7 @@ void AppConnections::makeRoom(EdgeNode& e, size_t bytes) {
 }
 
 void AppConnections::expireHistory(EdgeNode& e) {
-    if (e.spec.historyMaxAgeMs == 0 || e.history == 0) return;
+    if (e.restoring || e.spec.historyMaxAgeMs == 0 || e.history == 0) return;
     const Clock::time_point now = Clock::now();
     if (now - e.expiredAt < std::chrono::seconds(1)) return;
     e.expiredAt = now;
@@ -2853,7 +2894,7 @@ AppConnectionInfo AppConnections::infoOf(const Connection& c) const {
     if (c.held) {
         info.readHeldMs += (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - c.heldSince).count();
     }
-    if (c.stored != 0) info.oldestStoredMs = const_cast<ConnectionOutbox&>(_outbox).totals(c.spec.id).oldestMs;
+    if (c.stored != 0) info.oldestStoredMs = const_cast<ConnectionOutbox&>(_outbox).oldestMs(c.spec.id);
     return info;
 }
 
@@ -3650,8 +3691,19 @@ AppSparkplugEdgeNodeInfo edgeInfoOf(const AppSparkplugEdgeNodeSpec& spec, const 
     return info;
 }
 
-ConnectionOutbox::Totals keptBy(ConnectionOutbox& outbox, const std::string& id) {
+// WHAT AN EDGE NODE KEEPS: a running one counts it as it goes (what its
+// limits look at); only one not running is counted in the file. Counted
+// there for every look, it was a scan of everything kept - a million rows on
+// the manager's thread for each GetEdgeNode - and with a gateway's link down
+// every other call waited behind it.
+ConnectionOutbox::Totals keptBy(ConnectionOutbox& outbox, const std::string& id,
+                                const AppConnections::EdgeNode* e = nullptr) {
     ConnectionOutbox::Totals all;
+    if (e != nullptr) {
+        all.messages = e->history;
+        all.bytes = e->historyBytes;
+        return all;
+    }
     for (const std::string& key : {"sparkplug-node:" + id, "sparkplug-node-first:" + id}) {
         const ConnectionOutbox::Totals one = outbox.totals(key);
         all.messages += one.messages;
@@ -3933,7 +3985,8 @@ bool AppConnections::putEdgeNode(const AppSparkplugEdgeNodeSpec& spec, AppSparkp
         ok = applyEdgeNode(spec, error);
         if (!ok || !info) return;
         auto at = _connections.find(spec.connection);
-        *info = edgeInfoOf(spec, at != _connections.end() ? at->second->edge.get() : nullptr, keptBy(_outbox, spec.id));
+        const EdgeNode* running = at != _connections.end() ? at->second->edge.get() : nullptr;
+        *info = edgeInfoOf(spec, running, keptBy(_outbox, spec.id, running));
     });
     return ok;
 }
@@ -3999,8 +4052,8 @@ bool AppConnections::getEdgeNode(const std::string& id, AppSparkplugEdgeNodeInfo
         auto spec = _edgeNodes.find(id);
         if (spec == _edgeNodes.end()) return;
         auto at = _connections.find(spec->second.connection);
-        info = edgeInfoOf(spec->second, at != _connections.end() ? at->second->edge.get() : nullptr,
-                          keptBy(const_cast<ConnectionOutbox&>(_outbox), id));
+        const EdgeNode* running = at != _connections.end() ? at->second->edge.get() : nullptr;
+        info = edgeInfoOf(spec->second, running, keptBy(const_cast<ConnectionOutbox&>(_outbox), id, running));
         found = true;
     });
     return found;
@@ -4011,8 +4064,9 @@ std::vector<AppSparkplugEdgeNodeInfo> AppConnections::edgeNodes() const {
     call([&] {
         for (const auto& spec : _edgeNodes) {
             auto at = _connections.find(spec.second.connection);
-            out.push_back(edgeInfoOf(spec.second, at != _connections.end() ? at->second->edge.get() : nullptr,
-                                     keptBy(const_cast<ConnectionOutbox&>(_outbox), spec.first)));
+            const EdgeNode* running = at != _connections.end() ? at->second->edge.get() : nullptr;
+            out.push_back(edgeInfoOf(spec.second, running,
+                                     keptBy(const_cast<ConnectionOutbox&>(_outbox), spec.first, running)));
         }
     });
     return out;
@@ -4048,6 +4102,36 @@ bool AppConnections::removeEdgeNode(const std::string& id) {
     return found;
 }
 
+bool AppConnections::datatypesOf(const std::string& id, const std::string& device, const std::vector<std::string>& names,
+                                 std::vector<uint32_t>& datatypes) const {
+    datatypes.assign(names.size(), 0);
+    bool found = false;
+    call([&] {
+        auto spec = _edgeNodes.find(id);
+        if (spec == _edgeNodes.end()) return;
+        found = true;
+        auto at = _connections.find(spec->second.connection);
+        const EdgeNode* e = at != _connections.end() ? at->second->edge.get() : nullptr;
+        if (e != nullptr) {
+            // Running: its own index, by name.
+            const MqttSparkplugNode& node = *e->library;
+            for (size_t i = 0; i < names.size(); i++) {
+                const int index = node.indexOf(e->device(device), names[i].c_str());
+                if (index >= 0) datatypes[i] = (uint32_t)node.pointAt((size_t)index)->type;
+            }
+            return;
+        }
+        std::unordered_map<std::string, size_t> wanted;
+        for (size_t i = 0; i < names.size(); i++) wanted.emplace(names[i], i);
+        for (const AppSparkplugMetricDeclaration& d : spec->second.metrics) {
+            if (d.device != device) continue;
+            auto w = wanted.find(d.name);
+            if (w != wanted.end()) datatypes[w->second] = d.datatype;
+        }
+    });
+    return found;
+}
+
 bool AppConnections::setValues(const std::string& id, const std::string& device, std::vector<AppSparkplugSet>& values,
                                uint32_t& sent, uint32_t& kept, std::vector<std::string>& unknown,
                                std::vector<std::string>& refused, std::string& error, bool* busy) {
@@ -4078,6 +4162,8 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
             return;
         }
         MqttSparkplugNode& node = *e->library;
+        // What it keeps, and what it drops for room, in one commit.
+        ConnectionOutbox::Batch batch(_outbox);
         // ITS LINK BEHIND: what it sent waits for its proof past half of
         // write-after-ms - a WAN slower than what is set, or dead and not
         // noticed yet. More would pile up in memory, then go to the disk:
@@ -4295,7 +4381,7 @@ bool AppConnections::tuneEdgeNode(const std::string& id, const EdgeTuning& t, Ap
         }
         saveHosts();                                // its own declaration's settings: small, and only if changed
         ok = true;
-        if (info) *info = edgeInfoOf(s, e, keptBy(_outbox, id));
+        if (info) *info = edgeInfoOf(s, e, keptBy(_outbox, id, e));
     });
     return ok;
 }
@@ -4342,8 +4428,8 @@ uint64_t AppConnections::watchEdgeNodes(const std::vector<std::string>& ids,
         for (const auto& spec : _edgeNodes) {
             if (!ids.empty() && std::find(ids.begin(), ids.end(), spec.first) == ids.end()) continue;
             auto at = _connections.find(spec.second.connection);
-            changed(edgeInfoOf(spec.second, at != _connections.end() ? at->second->edge.get() : nullptr,
-                               keptBy(_outbox, spec.first), false));
+            const EdgeNode* running = at != _connections.end() ? at->second->edge.get() : nullptr;
+            changed(edgeInfoOf(spec.second, running, keptBy(_outbox, spec.first, running), false));
         }
     });
     return id;

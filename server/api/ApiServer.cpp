@@ -3185,19 +3185,29 @@ public:
                                         v1::SparkplugValuesReply* reply) override {
         grpc::ServerUnaryReactor* reactor = context->DefaultReactor();
         if (!ready(context, reactor)) return reactor;
-        // The declarations first: a value is read as its metric's datatype wants it.
-        AppSparkplugEdgeNodeInfo info;
-        std::map<std::string, uint32_t> datatypes;
-        if (_connections->getEdgeNode(request->edge_node(), info)) {
-            for (const AppSparkplugMetricDeclaration& d : info.spec.metrics) {
-                if (d.device == request->device()) datatypes[d.name] = d.datatype;
+        // OVER THE MEMORY GUARD: refused before anything is done for it - not
+        // read, not looked up on the manager's thread. A refusal that cost a
+        // call there kept a gateway's broker at 100 % of its CPU, every other
+        // call waiting behind the refused ones.
+        {
+            std::string error;
+            if (_connections->refuseOverloaded((size_t)request->metrics_size(), error)) {
+                reactor->Finish(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, error));
+                return reactor;
             }
         }
+        // The declarations first: a value is read as its metric's datatype wants it.
+        std::vector<std::string> names;
+        names.reserve((size_t)request->metrics_size());
+        for (const v1::SparkplugMetric& m : request->metrics()) names.push_back(m.name());
+        std::vector<uint32_t> datatypes;
+        _connections->datatypesOf(request->edge_node(), request->device(), names, datatypes);
         std::vector<AppSparkplugSet> sets;
         std::vector<std::string> refused;
+        size_t nth = 0;
         for (const v1::SparkplugMetric& m : request->metrics()) {
-            auto declared = datatypes.find(m.name());
-            const uint32_t datatype = declared == datatypes.end() ? (uint32_t)v1::DATATYPE_UNKNOWN : declared->second;
+            const uint32_t datatype = nth < datatypes.size() ? datatypes[nth] : (uint32_t)v1::DATATYPE_UNKNOWN;
+            nth++;
             AppSparkplugSet set;
             set.name = m.name();
             set.timestamp = m.has_timestamp() ? m.timestamp() : 0;

@@ -11,6 +11,33 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The memory guard no longer lets go of a server past its memory**: after a minute held with the memory not
+  growing it let go - meant for retained messages and sessions kept on purpose - even with the server at 161 % of
+  what it may use and its container at 81 %, and each minute after that it let go again a little higher, while the
+  server grew on until its container was at its limit. It now lets go of held memory only with the server within
+  what it may use and its container under the guard, and takes hold again 5 points past where it let go, past
+  100 % at the latest, or as soon as its container reaches the guard. And a server hovering at its guard now takes
+  hold: the memory the allocator held free was given back before every sample, five times a second - each time a
+  walk of the whole heap with every allocating thread waiting - and measured under the guard each time, so a
+  gateway at 99 % of its share never did (Linux builds on glibc; now at most every 5 s).
+- **A gateway's API answers while its broker is overloaded**: every `SetValues` first fetched a copy of the edge
+  node's whole declaration (12,000 metrics on a gateway) and a count of everything it had kept - a scan of up to a
+  million stored values - on the thread that runs the connections, even when the memory guard was about to refuse
+  it. With the link down and history piling up, calls took seconds, the gateway's core timed out
+  (`DEADLINE_EXCEEDED`), and each call waiting held its own copy of the declarations. `SetValues` now looks up only
+  the metrics it is given, is refused at once while the server is over its memory guard, and `GetEdgeNode`,
+  `ListEdgeNodes` and `PutEdgeNode` count what an edge node keeps from its running totals instead of the disk.
+- **An edge node's history no longer costs ten times what was counted**: what managed connections and edge nodes
+  hold in memory before the disk was capped at 64 MB counted as the topic and payload alone - some 700 MB of real
+  memory for a gateway with a 256 MB share. It is now counted at what holding it costs, capped at a sixteenth of the
+  server's memory (`sessions: outbox-memory-mb`, `--outbox-memory-mb`, `MODBEE_SESSIONS_OUTBOX_MEMORY_MB`) and said
+  at start with the other limits. The values a `SetValues` keeps are written in one commit, not one each.
+- **A gateway restarted after an outage answers at once**: an edge node read everything it had kept - a million
+  values after a long outage - in one go as the server started, every API call waiting behind it. It now reads
+  them back a page at a time between other work, and is born once they are read.
+
 ## [0.1.25]
 
 The server at its limits. Run to failure with fixed CPU and memory - message storms, connection storms, slow and

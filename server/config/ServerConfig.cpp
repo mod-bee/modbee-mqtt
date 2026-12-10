@@ -1241,6 +1241,7 @@ bool loadServerConfig(const std::string& yamlText, const ConfigSource& source,
     if (sessions.choice("sync", sync, kSyncs)) out.sessions.syncFull = sync == "full";
     sessions.integer("write-after-ms", out.sessions.writeAfterMs, 0, 3600000);
     sessions.integer("write-behind-mb", out.sessions.writeBehindMb, 1, 1LL << 20);
+    sessions.integer("outbox-memory-mb", out.sessions.outboxMemoryMb, 1, 1LL << 20);
     sessions.finish();
 
     Section kafka = top.child("kafka");

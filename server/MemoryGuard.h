@@ -17,12 +17,16 @@
 //                container ten points further past (the kernel's limit near).
 //   LETS GO      ten points under for as many samples; or
 //   LETS GO, HELD NOT GROWING: after `steadySamples` with the memory no higher
-//                (a point's give) and the container not near its limit. What
-//                holds it is kept on purpose - retained messages, connected
-//                sessions - and does not drain; a guard that waited for it
-//                held for ever and locked the server out. It takes hold again
-//                only `regrow` points past where it let go, or with the
-//                container near its limit; back under the guard, that is over.
+//                (a point's give), the server's own memory within what it may
+//                use (100 %) and its container under the guard. What holds it
+//                is kept on purpose - retained messages, connected sessions -
+//                and does not drain; a guard that waited for it held for ever
+//                and locked the server out. Never past its budget, nor with
+//                its container at the guard: a gateway's broker let go at
+//                161 % of its budget and grew on until its container was at
+//                its limit. It takes hold again `regrow` points past where it
+//                let go (past 100 % at the latest), or with its container at
+//                the guard; back under the guard, that is over.
 
 #ifndef MODBEE_MEMORY_GUARD_H
 #define MODBEE_MEMORY_GUARD_H
@@ -50,7 +54,7 @@ public:
         if (worst + 10 < _s.percent) _armedAt = _s.percent;     // a release for held memory is over
         if (!_holding) {
             _under = 0;
-            _over = worst >= _armedAt ? _over + 1 : 0;
+            _over = past(own, box) ? _over + 1 : 0;
             if (_over >= _s.sustainSamples || kernelNear) {
                 _holding = true;
                 _over = 0;
@@ -73,21 +77,25 @@ public:
             _armedAt = _s.percent;
             return Act::LetGo;
         }
-        if (_s.steadySamples > 0 && _steady >= _s.steadySamples && !kernelNear) {
+        // Held, not growing - but within its budget and its container under
+        // the guard, or it is not let go however long it has been steady.
+        if (_s.steadySamples > 0 && _steady >= _s.steadySamples && own <= 100 && box < _s.percent) {
             _holding = false;
-            _armedAt = worst + _s.regrow;
+            _armedAt = std::min<unsigned long long>(std::max(own, _s.percent) + _s.regrow, 101);
             return Act::LetGoSteady;
         }
         return Act::None;
     }
 
     bool holding() const { return _holding; }
-    // Where it takes hold now: the guard, or above it after letting go of held memory.
+    // Where its own memory takes hold now: the guard, or above it after
+    // letting go of held memory (past 100 % at the latest). Its container's
+    // takes hold at the guard whichever.
     unsigned long long armedAt() const { return _armedAt; }
     // Not holding, and this would be the first sample past: the moment to give
     // back what the allocator holds free and measure again.
     bool firstPast(unsigned long long own, unsigned long long box) const {
-        return !_holding && _over == 0 && std::max(own, box) >= _armedAt;
+        return !_holding && _over == 0 && past(own, box);
     }
 
 private:
@@ -95,6 +103,7 @@ private:
     bool _holding = false;
     long long _over = 0, _under = 0, _steady = 0;
     unsigned long long _level = 0, _armedAt = 0;
+    bool past(unsigned long long own, unsigned long long box) const { return own >= _armedAt || box >= _s.percent; }
 };
 
 #endif
