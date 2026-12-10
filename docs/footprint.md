@@ -104,3 +104,49 @@ linked for `toNumber()`.
 And the other half of the claim is checked rather than asserted: the
 long-form program's symbol table contains **no `MqttDevice` symbols at
 all**. A sketch that does not use the facade does not carry it.
+
+## The server, idle
+
+The server (`modbee-mqtt serve`) sizes its limits from the memory it is
+given (`--memory`): connections, sessions, retained messages, queues. An
+idle server holds only what is in use. Its tables grow in fixed blocks, as
+clients connect, subscribe and queue, up to those limits, and a block, once
+made, never moves.
+
+Measured on 2026-12-10, not by the footprint script: `modbee-mqtt serve
+--data <empty> --port 0 --status-every 0`, no clients, resident memory
+after 12 s, 4 CPUs, in a container limited to 31 GB, Linux (glibc build).
+About 15 MB of each figure is the program and its libraries. The older
+figures are 0.1.25.
+
+| `--memory` | shards | 0.1.25 | now |
+| --- | ---: | ---: | ---: |
+| 50% (15.5 GB) | 1 | 162 MB | 18 MB |
+| 50% | 2 | 233 MB | 19 MB |
+| 50% | 4 | 254 MB | 22 MB |
+| 50% | 8 | 331 MB | 27 MB |
+| 1GB | 4 | 87 MB | 22 MB |
+| 512MB | 4 | 82 MB | 22 MB |
+| 256MB | 4 | 79 MB | 22 MB |
+| 512MB | 2 | 61 MB | 19 MB |
+| 256MB | 1 | 21 MB | 18 MB |
+
+What used to be built whole at the start, and now grows:
+
+- **Each listener's connection slots**: about 120 bytes for every
+  connection the server might take. Built as clients arrive, a quarter
+  more at a time (at least 16).
+- **The shards' mailboxes to each other**: 72 bytes for every message
+  one shard may hold for another (`--mailbox`). Taken in blocks of 256
+  as messages wait, and given back as they are delivered (one block kept
+  spare).
+- **The subscription index**: a bucket for every two sessions the server
+  might hold. Starts with 64 and doubles with the subscriptions, up to
+  that size.
+
+Connection and session slots, retained messages and queues already grew
+this way. What is left is about 1 MB a shard (its thread, what it waits
+on, its timers), and the Application API's threads when `--api` is on
+(about 7 MB). The connection and session tables still reserve address
+space for their limits, so a slot never moves; that is virtual memory,
+not resident, and costs nothing until it is used.

@@ -151,11 +151,14 @@ private:
     // Free pool entries, lowest on top, and each entry's place in the pool -
     // what accept() and release() used to find by walking it, once per
     // connection, which at 200,000 connections was most of a broker's poll.
-    // Both built in configure() and never grown.
+    // Both grow with the pool (build()).
     std::vector<uint32_t> _free;
     std::vector<uint8_t> _isFree;
     std::unordered_map<const MqttTransport*, uint32_t> _poolIndex;
     void giveBack(uint32_t index);
+    // Entries built at configure(); the rest come as connections arrive.
+    enum : size_t { kFirstBlock = 17 };
+    void build(size_t count);
 
     void fail(const std::string& what);
 };

@@ -207,11 +207,13 @@ void MqttTcpListener::configure(const char* address, uint16_t port, size_t maxim
 
     if (maximum == 0) maximum = 1;
 
-    // The pool is built once, here, and never grows. A broker that allocated
-    // per connection would do its allocating exactly when it is busiest, and
-    // on a gateway with no spare heap that is the afternoon it falls over.
+    // The pool is SIZED here and BUILT as connections arrive (build()), a
+    // block at a time: entries are created on the heap and never move, so a
+    // transport handed out stays where it is while later blocks are added. A
+    // pool built whole at start cost a server sized for a few hundred
+    // thousand connections over a hundred megabytes before anybody connected.
     for (MqttAcceptedTransport* entry : _pool) delete entry;
-    _pool.clear();
+    std::vector<MqttAcceptedTransport*>().swap(_pool);
     // ONE MORE THAN ASKED FOR, and the extra one is not for serving.
     //
     // When every serving slot is taken, a connection that arrives has to be
@@ -220,19 +222,22 @@ void MqttTcpListener::configure(const char* address, uint16_t port, size_t maxim
     // there is nowhere, which is why this used to decline to accept() at all
     // and leave the client with a dropped SYN and no idea why.
     _servingCapacity = maximum;
-    _pool.reserve(maximum + 1);
-    for (size_t index = 0; index < maximum + 1; index++) {
-        _pool.push_back(new MqttAcceptedTransport());
-    }
+    std::unordered_map<const MqttTransport*, uint32_t>().swap(_poolIndex);
+    std::vector<uint32_t>().swap(_free);
+    std::vector<uint8_t>().swap(_isFree);
+    build(maximum + 1 < (size_t)kFirstBlock ? maximum + 1 : (size_t)kFirstBlock);
+}
 
-    _poolIndex.clear();
-    _poolIndex.reserve(_pool.size());
-    _free.clear();
-    _free.reserve(_pool.size());
-    _isFree.assign(_pool.size(), 1);
-    for (size_t index = _pool.size(); index > 0; index--) {
+// Adds `count` entries to the pool, free, the lowest on top of the stack.
+void MqttTcpListener::build(size_t count) {
+    const size_t from = _pool.size();
+    _isFree.resize(from + count, 1);
+    for (size_t index = from + count; index > from; index--) {
         _free.push_back((uint32_t)(index - 1));
-        _poolIndex[_pool[index - 1]] = (uint32_t)(index - 1);
+    }
+    for (size_t index = from; index < from + count; index++) {
+        _pool.push_back(new MqttAcceptedTransport());
+        _poolIndex[_pool[index]] = (uint32_t)index;
     }
 }
 
@@ -310,7 +315,8 @@ bool MqttTcpListener::begin() {
     // in MQTT, with a reason - which is a different and far better thing than
     // a TCP connection the kernel dropped. SOMAXCONN caps it, and the kernel
     // clamps silently anyway, so asking for more than it allows is harmless.
-    int backlog = (int)_pool.size();
+    const size_t pool = _servingCapacity + 1 > _pool.size() ? _servingCapacity + 1 : _pool.size();
+    int backlog = pool > 0x7FFFFFFF ? 0x7FFFFFFF : (int)pool;
     if (backlog < 16) backlog = 16;
 #if defined(SOMAXCONN)
     if (backlog > SOMAXCONN) backlog = SOMAXCONN;
@@ -341,15 +347,9 @@ bool MqttTcpListener::begin() {
 }
 
 void MqttTcpListener::grow(size_t maximum) {
-    if (_pool.empty() || maximum + 1 <= _pool.size()) return;
+    // Room for more, built as they arrive like the rest.
+    if (_pool.empty() || maximum <= _servingCapacity) return;
     _servingCapacity = maximum;
-    const size_t from = _pool.size();
-    _isFree.resize(maximum + 1, 1);
-    for (size_t index = from; index < maximum + 1; index++) {
-        _pool.push_back(new MqttAcceptedTransport());
-        _poolIndex[_pool[index]] = (uint32_t)index;
-        _free.push_back((uint32_t)index);
-    }
 }
 
 void MqttTcpListener::useSocket(int socket, uint16_t port, size_t maximum) {
@@ -403,16 +403,20 @@ MqttTransport* MqttTcpListener::accept() {
         for (size_t index = _pool.size(); index > 0; index--) {
             if (!_pool[index - 1]->inUse()) giveBack((uint32_t)(index - 1));
         }
-#if defined(MQTT_PLATFORM_HOST)
-        // ON A HOST, MORE. Every transport is lent - and a server of several
-        // brokers lends its listeners' to connections living on the others,
-        // so the share a listener was sized for can run out while the server
-        // has room. Left so, the connection waiting would never be taken, and
-        // its listening socket, readable, would wake the loop waiting on it
-        // at once, every time: a shard spinning, and a client never answered.
-        // What is accepted is still bounded by the brokers' own slots.
-        if (_free.empty()) grow(_pool.size() - 1 + (_pool.size() / 4 > 16 ? _pool.size() / 4 : 16));
-#endif
+        // Then more: the pool is built as it is needed, a block at a time,
+        // each a quarter of what is there (at least 16), so a storm of
+        // arrivals walks the pool a few dozen times on the way to a hundred
+        // thousand, not once per client.
+        //
+        // AND PAST THE SIZE IT WAS GIVEN. Every transport is lent - and a
+        // server of several brokers lends its listeners' to connections
+        // living on the others, so the share a listener was sized for can
+        // run out while the server has room. Left so, the connection waiting
+        // would never be taken, and its listening socket, readable, would
+        // wake the loop waiting on it at once, every time: a shard spinning,
+        // and a client never answered. What is accepted is still bounded by
+        // the brokers' own slots.
+        if (_free.empty()) build(_pool.size() / 4 > 16 ? _pool.size() / 4 : 16);
         if (_free.empty()) return nullptr;
         slotIndex = _free.back();
         slot = _pool[slotIndex];
@@ -467,6 +471,8 @@ size_t MqttTcpListener::capacityRemaining() const {
     for (const auto* entry : _pool) {
         if (!entry->inUse()) free++;
     }
+    // And the entries not built yet, which are room all the same.
+    if (_servingCapacity + 1 > _pool.size()) free += _servingCapacity + 1 - _pool.size();
     // The reserve is not capacity: it exists to refuse, not to serve. Reporting
     // it would tell a caller it had room when the next client will be told no.
     return free > 0 ? free - 1 : 0;

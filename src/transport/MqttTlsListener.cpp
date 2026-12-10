@@ -274,21 +274,31 @@ void MqttTlsListener::configure(const char* address, uint16_t port, size_t maxim
     if (maximum == 0) maximum = 1;
 
     for (MqttAcceptedTlsTransport* entry : _pool) delete entry;
-    _pool.clear();
+    std::vector<MqttAcceptedTlsTransport*>().swap(_pool);
     // One more than asked for; see MqttTcpListener::configure(). The spare is
     // where a connection that has to be refused gets told so in MQTT.
     _servingCapacity = maximum;
-    _pool.reserve(maximum + 1);
-    for (size_t i = 0; i < maximum + 1; i++) _pool.push_back(new MqttAcceptedTlsTransport());
+    std::unordered_map<const MqttTransport*, uint32_t>().swap(_poolIndex);
+    std::vector<uint32_t>().swap(_free);
+    std::vector<uint8_t>().swap(_isFree);
+#if defined(MQTT_PLATFORM_HOST)
+    // Sized here, built as connections arrive, as MqttTcpListener's is.
+    build(maximum + 1 < (size_t)kFirstBlock ? maximum + 1 : (size_t)kFirstBlock);
+#else
+    build(maximum + 1);
+#endif
+}
 
-    _poolIndex.clear();
-    _poolIndex.reserve(_pool.size());
-    _free.clear();
-    _free.reserve(_pool.size());
-    _isFree.assign(_pool.size(), 1);
-    for (size_t index = _pool.size(); index > 0; index--) {
+// Adds `count` entries to the pool, free, the lowest on top of the stack.
+void MqttTlsListener::build(size_t count) {
+    const size_t from = _pool.size();
+    _isFree.resize(from + count, 1);
+    for (size_t index = from + count; index > from; index--) {
         _free.push_back((uint32_t)(index - 1));
-        _poolIndex[_pool[index - 1]] = (uint32_t)(index - 1);
+    }
+    for (size_t index = from; index < from + count; index++) {
+        _pool.push_back(new MqttAcceptedTlsTransport());
+        _poolIndex[_pool[index]] = (uint32_t)index;
     }
 }
 
@@ -595,7 +605,8 @@ bool MqttTlsListener::begin() {
     // in MQTT, with a reason - which is a different and far better thing than
     // a TCP connection the kernel dropped. SOMAXCONN caps it, and the kernel
     // clamps silently anyway, so asking for more than it allows is harmless.
-    int backlog = (int)_pool.size();
+    const size_t pool = _servingCapacity + 1 > _pool.size() ? _servingCapacity + 1 : _pool.size();
+    int backlog = pool > 0x7FFFFFFF ? 0x7FFFFFFF : (int)pool;
     if (backlog < 16) backlog = 16;
 #if defined(SOMAXCONN)
     if (backlog > SOMAXCONN) backlog = SOMAXCONN;
@@ -626,15 +637,11 @@ bool MqttTlsListener::begin() {
 }
 
 void MqttTlsListener::grow(size_t maximum) {
-    if (_pool.empty() || maximum + 1 <= _pool.size()) return;
+    if (_pool.empty() || maximum <= _servingCapacity) return;
     _servingCapacity = maximum;
-    const size_t from = _pool.size();
-    _isFree.resize(maximum + 1, 1);
-    for (size_t index = from; index < maximum + 1; index++) {
-        _pool.push_back(new MqttAcceptedTlsTransport());
-        _poolIndex[_pool[index]] = (uint32_t)index;
-        _free.push_back((uint32_t)index);
-    }
+#if !defined(MQTT_PLATFORM_HOST)
+    if (maximum + 1 > _pool.size()) build(maximum + 1 - _pool.size());
+#endif
 }
 
 void MqttTlsListener::useSocket(int socket, uint16_t port, size_t maximum) {
@@ -685,14 +692,10 @@ MqttTransport* MqttTlsListener::accept() {
             if (!_pool[index - 1]->inUse()) giveBack((uint32_t)(index - 1));
         }
 #if defined(MQTT_PLATFORM_HOST)
-        // ON A HOST, MORE. Every transport is lent - and a server of several
-        // brokers lends its listeners' to connections living on the others,
-        // so the share a listener was sized for can run out while the server
-        // has room. Left so, the connection waiting would never be taken, and
-        // its listening socket, readable, would wake the loop waiting on it
-        // at once, every time: a shard spinning, and a client never answered.
-        // What is accepted is still bounded by the brokers' own slots.
-        if (_free.empty()) grow(_pool.size() - 1 + (_pool.size() / 4 > 16 ? _pool.size() / 4 : 16));
+        // ON A HOST, MORE: built as needed, and past the size it was given,
+        // for the reasons MqttTcpListener::accept() gives. What is accepted
+        // is still bounded by the brokers' own slots.
+        if (_free.empty()) build(_pool.size() / 4 > 16 ? _pool.size() / 4 : 16);
 #endif
         if (_free.empty()) return nullptr;
         slotIndex = _free.back();
@@ -754,6 +757,8 @@ size_t MqttTlsListener::capacityRemaining() const {
     for (const auto* entry : _pool) {
         if (!entry->inUse()) free++;
     }
+    // And the entries not built yet, which are room all the same.
+    if (_servingCapacity + 1 > _pool.size()) free += _servingCapacity + 1 - _pool.size();
     // The reserve is not capacity: it exists to refuse, not to serve. Reporting
     // it would tell a caller it had room when the next client will be told no.
     return free > 0 ? free - 1 : 0;

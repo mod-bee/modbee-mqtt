@@ -63,8 +63,10 @@ class MqttRouteIndex {
 public:
     enum : uint32_t { kNone = 0xFFFFFFFFu };
 
-    // `buckets` is rounded up to a power of two. `reserveEntries` is how many
-    // subscriptions to make room for now; more are added as they come.
+    // `buckets` is rounded up to a power of two: the most the index will
+    // have. It starts with a few and doubles as subscriptions are added.
+    // `reserveEntries` is how many subscriptions to make room for now; more
+    // are added as they come.
     void configure(size_t buckets, size_t reserveEntries);
     bool configured() const { return !_heads.empty(); }
 
@@ -79,6 +81,7 @@ public:
     void candidates(const MqttSpan& topic, std::vector<uint32_t>& out) const;
 
     size_t entries() const { return _entries; }
+    size_t buckets() const { return _heads.size(); }
 
     // --- For a server running one broker per core ---
     //
@@ -121,7 +124,9 @@ private:
     std::vector<Entry> _pool;
     uint32_t _free = kNone;          // the free entries, linked through `next`
     size_t _mask = 0;
+    size_t _maxBuckets = 0;
     size_t _entries = 0;
+    enum : size_t { kFirstBuckets = 64 };
     KeyObserver _observer = nullptr;
     void* _observerContext = nullptr;
     ShareObserver _shareObserver = nullptr;
@@ -132,6 +137,7 @@ private:
     static uint32_t keyOf(bool prefix, const uint8_t* data, size_t length);
     static uint32_t keyOfFilter(const std::string& filter);
     void appendBucket(uint32_t key, std::vector<uint32_t>& out) const;
+    void grow();
 };
 
 #endif  // MQTT_PLATFORM_HOST

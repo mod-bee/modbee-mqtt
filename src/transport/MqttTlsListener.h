@@ -288,6 +288,10 @@ private:
     std::vector<uint8_t> _isFree;
     std::unordered_map<const MqttTransport*, uint32_t> _poolIndex;
     void giveBack(uint32_t index);
+    // Entries built at configure() on a host; the rest come as connections
+    // arrive. Elsewhere the whole pool is built there.
+    enum : size_t { kFirstBlock = 17 };
+    void build(size_t count);
 
     void releaseContext();
     bool buildContext();

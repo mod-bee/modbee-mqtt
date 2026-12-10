@@ -16,8 +16,15 @@
 void MqttRouteIndex::configure(size_t buckets, size_t reserveEntries) {
     size_t size = 16;
     while (size < buckets) size *= 2;
-    _heads.assign(size, kNone);
-    _mask = size - 1;
+    // The buckets asked for are the most it will have. It starts with few and
+    // doubles as subscriptions arrive (grow()), so a server sized for a
+    // million sessions does not hold a bucket array for them while idle.
+    _maxBuckets = size;
+    size_t first = kFirstBuckets;
+    while (first < reserveEntries && first < size) first *= 2;
+    if (first > size) first = size;
+    std::vector<uint32_t>(first, kNone).swap(_heads);
+    _mask = first - 1;
     _pool.clear();
     _pool.reserve(reserveEntries);
     _free = kNone;
@@ -62,6 +69,7 @@ void MqttRouteIndex::add(uint32_t session, const std::string& filter, bool tell)
         _pool.push_back(Entry());
     }
     const uint32_t key = keyOfFilter(filter);
+    if (_entries >= _heads.size() && _heads.size() < _maxBuckets) grow();
     const size_t bucket = key & _mask;
     _pool[entry].session = session;
     _pool[entry].key = key;
@@ -92,6 +100,28 @@ void MqttRouteIndex::remove(uint32_t session, const std::string& filter, bool te
         }
         link = &candidate.next;
     }
+}
+
+// Twice the buckets, every chain split between its old bucket and the one
+// half the table above it, in the order it had - what a lookup finds is
+// exactly what it found before.
+void MqttRouteIndex::grow() {
+    const size_t size = _heads.size() * 2;
+    std::vector<uint32_t> heads(size, kNone);
+    std::vector<uint32_t> tails(size, kNone);
+    for (size_t bucket = 0; bucket < _heads.size(); bucket++) {
+        for (uint32_t entry = _heads[bucket]; entry != kNone;) {
+            const uint32_t next = _pool[entry].next;
+            const size_t to = _pool[entry].key & (size - 1);
+            _pool[entry].next = kNone;
+            if (tails[to] == kNone) heads[to] = entry;
+            else _pool[tails[to]].next = entry;
+            tails[to] = entry;
+            entry = next;
+        }
+    }
+    _heads.swap(heads);
+    _mask = size - 1;
 }
 
 void MqttRouteIndex::appendBucket(uint32_t key, std::vector<uint32_t>& out) const {

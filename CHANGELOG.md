@@ -13,6 +13,13 @@ minor version may change the API or the configuration, and says how here.
 
 ### Fixed
 
+- **An idle server holds only what it uses**: given half of a 31 GB host, a server with nobody connected held
+  about 250 MB (330 MB with 8 shards), and one given 256 MB about 80 MB - too much for a panel with 1 or 2 GB.
+  Each listener built a slot for every connection the server might take, the shards' mailboxes to each other were
+  built whole for `--mailbox`, and the subscription index held a bucket for every two sessions the server might
+  hold. They now grow as clients connect, messages wait and subscriptions arrive, in fixed blocks up to the same
+  limits, and the mailboxes give their blocks back as they empty. Idle, the server now takes 18 to 27 MB whatever
+  `--memory` says; the figures are in docs/footprint.md.
 - **The memory guard no longer lets go of a server past its memory**: after a minute held with the memory not
   growing it let go - meant for retained messages and sessions kept on purpose - even with the server at 161 % of
   what it may use and its container at 81 %, and each minute after that it let go again a little higher, while the
