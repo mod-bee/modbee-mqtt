@@ -1051,25 +1051,73 @@ public:
     void deleteRetained(const v1::DeleteRetainedRequest& request, v1::DeleteReply* reply, Done done) {
         if (_s.admin == nullptr || _s.messages == nullptr) return done(unavailable());
         if (request.filter().empty()) return done(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "a topic or filter is required"));
-        AppHub* hub = _s.messages;
-        const std::string filter = request.filter();
-        _s.admin->oneShard(0, [hub, filter, reply, done](MqttBroker& broker) {
+        // A CHUNK AT A TIME, the next once the last is gone from every shard.
+        // Every matching topic was listed and an empty retained message queued
+        // for each at once: a server held by the memory guard for its retained
+        // messages - the moment an operator reaches for this - was killed for
+        // the memory that took (600,000 topics, 400 MB). Now at most kChunk
+        // are listed and on their way; the walk goes on from the slot it
+        // stopped at, and takes only what was stored when it was asked.
+        struct Job {
+            AppAdmin* admin;
+            AppHub* hub;
+            std::string filter;
+            v1::DeleteReply* reply;
+            Done done;
+            size_t from = 0;
+            bool started = false;
+            uint32_t storedUpTo = 0;
+            uint64_t removed = 0;
+            std::atomic<size_t> owed{0};
+        };
+        std::shared_ptr<Job> job(new Job{_s.admin, _s.messages, request.filter(), reply, std::move(done)});
+        step(job);
+    }
+
+    static constexpr size_t kDeleteChunk = 4096;
+
+    template <typename JobPtr>
+    static void step(JobPtr job) {
+        job->admin->oneShard(0, [job](MqttBroker& broker) {
+            if (!job->started) {
+                job->started = true;
+                job->storedUpTo = broker.retained().sequence();
+            }
             std::vector<std::string> topics;
             MqttSpan span;
-            span.data = (const uint8_t*)filter.data();
-            span.length = (uint32_t)filter.size();
-            broker.retained().visitMatching(span, mq_millis(), [](void* context, const MqttRetainedMessage& m, uint32_t, bool) {
-                static_cast<std::vector<std::string>*>(context)->push_back(m.topic);
-            }, &topics);
+            span.data = (const uint8_t*)job->filter.data();
+            span.length = (uint32_t)job->filter.size();
+            job->from = broker.retained().visitMatchingFrom(
+                span, mq_millis(), job->from,
+                [](void* context, const MqttRetainedMessage& m, uint32_t, bool) {
+                    std::vector<std::string>& into = *static_cast<std::vector<std::string>*>(context);
+                    if (into.size() >= kDeleteChunk) return false;     // this one starts the next chunk
+                    into.push_back(m.topic);
+                    return true;
+                },
+                &topics, 0, job->storedUpTo);
+            job->removed += topics.size();
+            if (topics.empty()) {
+                job->reply->set_removed(job->removed);
+                job->done(grpc::Status::OK);
+                return;
+            }
+            const bool last = job->from == MqttRetainedStore::kDone;
+            job->owed.store(topics.size());
             for (const std::string& topic : topics) {
                 AppPublish clear;
                 clear.topic = topic;
                 clear.retain = true;
                 clear.origin = "admin";
-                hub->publish(clear, [](const AppPublishResult&) {});
+                // Answered once every shard has taken it: the next chunk is
+                // walked after this one is gone everywhere.
+                job->hub->publish(clear, [job, last](const AppPublishResult&) {
+                    if (job->owed.fetch_sub(1) != 1) return;
+                    if (!last) return step(job);
+                    job->reply->set_removed(job->removed);
+                    job->done(grpc::Status::OK);
+                });
             }
-            reply->set_removed(topics.size());
-            done(grpc::Status::OK);
         });
     }
 
@@ -3061,6 +3109,7 @@ void hostInfoTo(const AppSparkplugHostInfo& info, v1::SparkplugHostInfo& wire) {
     wire.set_decode_failures(info.decodeFailures);
     wire.set_rebirths_requested(info.rebirthsRequested);
     wire.set_nodes_refused(info.nodesRefused);
+    wire.set_nodes_forgotten(info.nodesForgotten);
     wire.set_metrics_refused(info.metricsRefused);
 }
 

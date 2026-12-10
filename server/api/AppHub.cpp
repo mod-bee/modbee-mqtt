@@ -264,6 +264,7 @@ bool AppHub::begin(size_t shards, std::string& error) {
         c.syncFull = _config.syncFull;
         c.maxPendingBytes = _config.maxPendingBytes;
         c.writeAfterMs = _config.syncFull ? 0 : _config.writeAfterMs;
+        c.batchMs = _config.writeBatchMs >= 0 ? (uint32_t)_config.writeBatchMs : (_config.syncFull ? 0u : 200u);
         _store.reset(new GroupStore(c));
         std::vector<StoredGroup> kept;
         // After each commit the shards look at the PUBACKs they hold. Each

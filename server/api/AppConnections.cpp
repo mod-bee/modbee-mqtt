@@ -21,6 +21,7 @@
 #include <list>
 #include <set>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -466,6 +467,46 @@ struct AppConnections::Host {
         return std::string(group ? group : "") + "/" + (node ? node : "");
     }
 
+    // AN OFFLINE NODE THE LIBRARY LET GO (sparkplug.offline-nodes-max) is let
+    // go here too: its births, its names, what was asked of it. Kept, they
+    // were the memory a host never gave back - every node id it ever saw.
+    uint32_t forgottenSeen = 0;
+    uint64_t forgottenSaid = 0;
+    bool tracked(const std::string& key) const {
+        const size_t slash = key.find('/');
+        if (slash == std::string::npos) return false;
+        return library->findNode(key.substr(0, slash).c_str(), key.substr(slash + 1).c_str()) != nullptr;
+    }
+    template <typename Map>
+    void keepTracked(Map& map) {
+        for (auto it = map.begin(); it != map.end();) {
+            if (tracked(it->first)) ++it;
+            else it = map.erase(it);
+        }
+    }
+    void letGoForgotten() {
+        keepTracked(gapsSeen);
+        keepTracked(lastAsked);
+        keepTracked(reorderAnswered);
+        keepTracked(births);
+        keepTracked(memberTypes);
+        // By topic: spBv1.0/<group>/<kind>/<node>[/<device>].
+        for (auto it = shared.begin(); it != shared.end();) {
+            const std::string& topic = it->first;
+            const size_t a = topic.find('/'), b = a == std::string::npos ? a : topic.find('/', a + 1);
+            const size_t c = b == std::string::npos ? b : topic.find('/', b + 1);
+            if (c == std::string::npos) {
+                ++it;
+                continue;
+            }
+            const size_t d = topic.find('/', c + 1);
+            const std::string group = topic.substr(a + 1, b - a - 1);
+            const std::string node = topic.substr(c + 1, d == std::string::npos ? std::string::npos : d - c - 1);
+            if (library->findNode(group.c_str(), node.c_str()) != nullptr) ++it;
+            else it = shared.erase(it);
+        }
+    }
+
     // A rebirth, unless this node was asked within the limit (or a person asks).
     bool ask(const char* group, const char* node, bool force) {
         const std::string key = keyOf(group, node);
@@ -632,6 +673,7 @@ struct AppConnections::EdgeNode {
     };
     std::vector<Sent> sentHistory;
     uint32_t walksSeen = 0;      // the node's serverWalks() last acted on
+    uint32_t commandsSeen = 0;   // the node's commandsApplied() its writes were last let go at
     uint64_t sentUpTo[2] = {0, 0};   // by class: history_first's, then the rest
     uint32_t birthsSeen = 0;     // the node's nodeBirthCount() the sent history went out under
     // history_rate: values it may send now, filled as time passes.
@@ -1805,10 +1847,15 @@ void AppConnections::serviceEdgeNode(Connection& c) {
     }
     saveEdgeState(e, false);
     // A host's writes reach the application on the connection, as NCMD and
-    // DCMD; the node's own queue of them is let go.
-    MqttSparkplugValue ignored;
-    for (size_t i = 0; i < node.pointCount(); i++) {
-        while (node.commandPendingAt(i) && node.takeAt(i, ignored)) {}
+    // DCMD; the node's own queue of them is let go - looked for only when one
+    // came: every metric asked on every pass of the loop was most of a
+    // gateway broker's CPU with 12,000 of them.
+    if (node.commandsApplied() != e.commandsSeen) {
+        e.commandsSeen = node.commandsApplied();
+        MqttSparkplugValue ignored;
+        for (size_t i = 0; i < node.pointCount(); i++) {
+            while (node.commandPendingAt(i) && node.takeAt(i, ignored)) {}
+        }
     }
     expireHistory(e);
     sendHistory(c);
@@ -1950,7 +1997,9 @@ void AppConnections::sendHistory(Connection& c) {
     // It waited two keepalives born instead, and a rebirth sooner than that -
     // a host asking, a declaration changed - sent every value of it again,
     // after every birth, and its count never came back to 0.
-    {
+    // (A batch only for some: opened every pass, for nothing, it was a
+    // transaction of the outbox's file each time.)
+    if (!e.sentHistory.empty() && (int32_t)(node.probesProven() - e.sentHistory.front().probe) > 0) {
         ConnectionOutbox::Batch batch(_outbox);
         size_t confirmed = 0;
         while (confirmed < e.sentHistory.size() &&
@@ -2185,6 +2234,7 @@ void AppConnections::startHost(Connection& c) {
         h->spec = one.second;
         h->library.reset(new MqttSparkplugHost(c.client));
         h->library->metricLimit(h->spec.metricLimit);
+        h->library->offlineNodeLimit(_offlineNodesMax);
         h->library->hostId(h->spec.hostId.c_str());
         h->library->watch(h->spec.groups.empty() ? nullptr : h->spec.groups.front().c_str());
         for (size_t g = 1; g < h->spec.groups.size(); g++) h->library->watchAlso(h->spec.groups[g].c_str());
@@ -2215,6 +2265,10 @@ void AppConnections::serviceHost(Connection& c) {
         }
     }
     h.library->poll();
+    if (h.library->nodesForgotten() != h.forgottenSeen) {
+        h.forgottenSeen = h.library->nodesForgotten();
+        h.letGoForgotten();
+    }
     // Its own session begun: every node it knows is asked again - what it
     // missed while it was away.
     const bool born = h.library->isBorn() && c.client.isConnected();
@@ -2616,6 +2670,14 @@ void AppConnections::service(Connection& c) {
                                      (unsigned long long)(c.host->library->metricsRefused() - c.metricsRefusedSaid));
                 c.nodesRefusedSaid = c.host->library->nodesRefused();
                 c.metricsRefusedSaid = c.host->library->metricsRefused();
+                said = true;
+            }
+            if (c.host && c.host->library->nodesForgotten() > c.host->forgottenSaid) {
+                diagnostics::warning("connections", "sparkplug host \"%s\": %llu offline node(s) let go, the longest offline "
+                                     "first - it remembers %llu (sparkplug offline-nodes-max)\n", c.host->spec.id.c_str(),
+                                     (unsigned long long)(c.host->library->nodesForgotten() - c.host->forgottenSaid),
+                                     (unsigned long long)c.host->library->offlineNodeLimit());
+                c.host->forgottenSaid = c.host->library->nodesForgotten();
                 said = true;
             }
             if (said) c.lossSaidAt = now;
@@ -3346,6 +3408,7 @@ AppSparkplugHostInfo hostInfoOf(const AppSparkplugHostSpec& spec, const AppConne
     info.rebirthsRequested = host->rebirths;
     info.nodesRefused = host->library->nodesRefused();
     info.metricsRefused = host->library->metricsRefused();
+    info.nodesForgotten = host->library->nodesForgotten();
     return info;
 }
 
@@ -4231,7 +4294,17 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
         // same value again is not news", against the one before it.
         std::vector<MqttSparkplugRecord> live;
         std::vector<const AppSparkplugSet*> liveSets;
-        std::map<size_t, const AppSparkplugSet*> last;   // the last given of each metric
+        live.reserve(values.size());
+        liveSets.reserve(values.size());
+        // Each metric given: the last of it (what its current value becomes),
+        // and its newest entry among `live` - looked up, not searched for: a
+        // call of thousands went through every one before it, per value.
+        struct Given {
+            const AppSparkplugSet* last;
+            size_t live;   // its newest in `live`; SIZE_MAX: none
+        };
+        std::unordered_map<size_t, Given> last;
+        last.reserve(values.size());
         for (AppSparkplugSet& set : values) {
             const int index = node.indexOf(e->device(device), set.name.c_str());
             if (index < 0) {
@@ -4264,19 +4337,15 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
                 record.index = at;
                 record.value = set.value;           // a text's span is set.text, alive for the call
                 record.timestamp = set.timestamp;
-                const MqttSparkplugRecord* previous = nullptr;
-                for (auto r = live.rbegin(); r != live.rend(); ++r) {
-                    if (r->index == at) {
-                        previous = &*r;
-                        break;
-                    }
-                }
+                Given& given = last.emplace(at, Given{&set, SIZE_MAX}).first->second;
+                given.last = &set;
+                const MqttSparkplugRecord* previous = given.live != SIZE_MAX ? &live[given.live] : nullptr;
                 // Its quality moves with it, or stays what it was.
                 record.quality = set.hasQuality ? set.quality
                                                 : previous ? previous->quality : node.qualityOf(at);
-                last[at] = &set;
                 // Not news: neither sent nor kept as history (it used to be kept).
                 if (!node.isNewsAfter(at, record.value, record.quality, previous)) continue;
+                given.live = live.size();
                 live.push_back(record);
                 liveSets.push_back(&set);
                 continue;
@@ -4310,7 +4379,7 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
         // Each metric's current value - what the next birth carries - is the
         // last one given, whether it went or a deadband held it.
         for (const auto& given : last) {
-            const AppSparkplugSet& set = *given.second;
+            const AppSparkplugSet& set = *given.second.last;
             e->setCurrent(given.first, set.value, set.text, set.timestamp);   // false: unchanged
             if (set.hasQuality && set.quality != node.qualityOf(given.first)) {
                 node.qualityAt(given.first, set.quality);

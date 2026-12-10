@@ -746,6 +746,8 @@ message SparkplugHostInfo {
   // Nodes it could not follow (its node limit), and messages refused for carrying more metrics than it takes.
   uint64 nodes_refused = 6;
   uint64 metrics_refused = 7;
+  // Offline nodes it let go, the longest offline first, past the server's sparkplug offline-nodes-max.
+  uint64 nodes_forgotten = 8;
 }
 message SparkplugHostList {
   repeated SparkplugHostInfo hosts = 1;

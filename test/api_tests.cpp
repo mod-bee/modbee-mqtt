@@ -68,6 +68,7 @@ struct Server {
         c.address = "127.0.0.1";
         c.port = 0;
         c.shards = 2;
+        c.broker.maxRetained = 20000;     // past DeleteRetained's chunk, twice
         c.extension = &chain;
         if (!broker.start(c)) return;
         ApiServerConfig a;
@@ -2414,7 +2415,154 @@ void namedListenersOverApi() {
 }
 #endif
 
+// DELETERETAINED IN CHUNKS: every matching topic, however many - here more
+// than two chunks' worth - and none of what did not match. It listed them all
+// and queued a deletion for each at once: a server held by the memory guard
+// for its retained messages, when an operator reaches for this, was killed
+// for the memory that took.
+void deleteRetainedInChunks(Server& server) {
+    section("DeleteRetained: ten thousand topics, a chunk at a time, every one gone and nothing else");
+    Fleet fleet(server.broker.port());
+    Client& device = fleet.make("bulk-publisher");
+    ok(fleet.connected(device), "a device connects");
+    const size_t before = server.broker.status().total.retained;
+    const int kTopics = 10000;
+    int sent = 0;
+    fleet.until([&] {
+        while (sent < kTopics) {
+            const MqttResult r = device.publish("bulk/" + std::to_string(sent), "v", MQ_QOS_0, true);
+            if (r != MqttResult::Ok && r != MqttResult::Queued) break;     // its queue full: polled, then more
+            sent++;
+        }
+        return sent == kTopics && server.broker.status().total.retained >= before + kTopics;
+    }, 30000);
+    device.publish("kept/one", "v", MQ_QOS_0, true);
+    ok(fleet.until([&] { return server.broker.status().total.retained == before + kTopics + 1; }, 10000),
+       "  10,000 retained topics under bulk/, and one under kept/");
+    auto admin = v1::Admin::NewStub(server.channel());
+    grpc::ClientContext context;
+    authorize(context);
+    context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(60));
+    v1::DeleteRetainedRequest request;
+    request.set_filter("bulk/#");
+    v1::DeleteReply reply;
+    const grpc::Status status = admin->DeleteRetained(&context, request, &reply);
+    ok(status.ok(), "DeleteRetained bulk/# answers");
+    equal<uint64_t>("  every one of them removed", reply.removed(), (uint64_t)kTopics);
+    ok(fleet.until([&] { return server.broker.status().total.retained == before + 1; }, 10000),
+       "  gone from the server, and kept/one is still there");
+}
+
+// What this process has written to storage so far (Linux), less what it
+// wrote and then truncated away before it reached the disk; -1 elsewhere.
+long long storageWritten() {
+#if defined(__linux__)
+    FILE* f = std::fopen("/proc/self/io", "r");
+    if (f == nullptr) return -1;
+    char line[128];
+    long long written = -1, cancelled = 0;
+    while (std::fgets(line, sizeof line, f) != nullptr) {
+        long long n = 0;
+        if (std::sscanf(line, "write_bytes: %lld", &n) == 1) written = n;
+        if (std::sscanf(line, "cancelled_write_bytes: %lld", &n) == 1) cancelled = n;
+    }
+    std::fclose(f);
+    return written < 0 ? -1 : written - cancelled;
+#else
+    return -1;
+#endif
+}
+
+// A GROUP NOBODY READS, KEEPING ITS NEWEST ON DISK, WRITES ABOUT WHAT IT
+// KEEPS. Each message spilled was a commit of its own, rewriting every page
+// it touched, and the file wrote each page twice (write-ahead log, then the
+// file): a dead group at a few thousand messages a second wrote five to ten
+// times what it kept, on storage (an SD card, eMMC) that wears with every
+// write.
+struct SpillWrites {
+    uint64_t spilled = 0, dropped = 0, kept = 0;
+    long long written = -1;      // -1: not measured here
+};
+
+SpillWrites spillFor(bool pastAllowance) {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() /
+                         ("modbee-api-tests-spill-" +
+                          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    SpillWrites out;
+    long long before = -1;
+    {
+        AppHubConfig config;
+        config.directory = dir.string();
+        config.maxQueued = 100;                    // its memory share: 100 messages
+        // On disk past that: 2 MB, its oldest dropped past it - or room for all.
+        config.maxDiskBytes = pastAllowance ? (2ull << 20) : (64ull << 20);
+        AppHub hub(config);
+        std::string error;
+        if (!hub.begin(1, error)) return out;
+        struct Nobody : AppConsumer {
+            void deliver(uint64_t, const AppMessage&, bool, bool) override {}
+        } nobody;
+        AppConsumeOptions dead;
+        dead.group = "dead";
+        dead.filters = {"spBv1.0/plant/DDATA/#"};
+        dead.connection = "link";
+        hub.close(hub.open(dead, &nobody, error, nullptr, nullptr));
+        before = storageWritten();
+        // 4,000 a second for 4 s - a steady flow, not one burst the writer
+        // takes in a few commits - of 230 bytes each, a Sparkplug DDATA's size.
+        const int kRate = 4000, kSeconds = 4;
+        const auto start = std::chrono::steady_clock::now();
+        for (int n = 0; n < kRate * kSeconds; n++) {
+            std::shared_ptr<AppMessage> m(new AppMessage());
+            m->topic = "spBv1.0/plant/DDATA/node-" + std::to_string(n % 50) + "/dev";
+            m->payload = std::to_string(n) + std::string(200, 'x');
+            m->qos = 1;
+            out.spilled += m->topic.size() + m->payload.size();
+            hub.connectionMessage("link", m);
+            if (n % 40 == 39) {
+                std::this_thread::sleep_until(start + std::chrono::microseconds((long long)(n + 1) * 1000000 / kRate));
+            }
+        }
+        for (const AppGroupInfo& g : hub.groups()) {
+            if (g.group == "dead") out.dropped = g.droppedOldest;
+        }
+    }   // the hub ended: everything still waiting written, as at a clean stop
+    const long long after = storageWritten();
+    std::error_code ignored;
+    out.kept = (uint64_t)fs::file_size(dir / "groups.db", ignored);
+    if (before >= 0 && after >= 0) out.written = after - before;
+    fs::remove_all(dir, ignored);
+    return out;
+}
+
+void spillWritesWhatItKeeps() {
+    section("a dead group spilling to disk writes about what it keeps, not several times it");
+    const SpillWrites growing = spillFor(false);
+    if (growing.written < 0) {
+        std::printf("  (not measured: this system does not count a process's writes)\n");
+        return;
+    }
+    if (growing.written == 0) {
+        std::printf("  (not measured: the temporary directory is in memory)\n");
+        return;
+    }
+    std::printf("  %llu bytes spilled, a file of %llu: %lld written (%.2f times the file, %.2f the bytes spilled)\n",
+                (unsigned long long)growing.spilled, (unsigned long long)growing.kept, growing.written,
+                (double)growing.written / (double)growing.kept, (double)growing.written / (double)growing.spilled);
+    ok((double)growing.written <= 1.6 * (double)growing.kept,
+       "  everything kept: written to storage within 1.6 times the file it keeps them in (5 times before)");
+    const SpillWrites cycling = spillFor(true);
+    std::printf("  past its allowance: %llu bytes spilled, %llu oldest dropped: %lld written (%.2f times)\n",
+                (unsigned long long)cycling.spilled, (unsigned long long)cycling.dropped, cycling.written,
+                (double)cycling.written / (double)cycling.spilled);
+    ok(cycling.dropped > 0 && (double)cycling.written <= 3.5 * (double)cycling.spilled,
+       "  past its allowance, its oldest dropped: within 3.5 times the bytes spilled (11 times before)");
+}
+
 int main() {
+    spillWritesWhatItKeeps();
     Server server;
     helloAndToken(server);
     if (server.started) consumeAndPublish(server);
@@ -2429,6 +2577,7 @@ int main() {
     if (server.started) kafkaWithoutKafka(server);
     if (server.started) sessionCounters(server);
     if (server.started) listenersLive(server);
+    if (server.started) deleteRetainedInChunks(server);
 #if MQTT_TLS_SOCKETS
     namedListenersOverApi();
 #endif

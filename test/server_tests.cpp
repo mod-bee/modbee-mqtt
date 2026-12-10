@@ -455,6 +455,65 @@ static void serverWideCap() {
     broker.stop();
 }
 
+// FULL, AND EVERY ARRIVAL TOLD SO PROMPTLY. A full broker refused through
+// one slot, and a connection in it that had not sent its CONNECT kept it for
+// the whole connect timeout (10 s): every other arrival waited in the kernel's
+// backlog with no answer, the server idle. Now several slots refuse, and one
+// whose client is silent gives it up after the refusal's own short deadline.
+static void refusalsNeverWaitBehindASilentOne() {
+    section("full: connections that never send their CONNECT do not hold up the answer to the rest");
+    ShardedBroker broker;
+    ShardedBrokerConfig c;
+    c.address = "127.0.0.1";
+    c.port = 0;
+    c.shards = 1;
+    c.broker.maxConnections = 1;
+    c.broker.maxSessions = 16;
+    ok(broker.start(c), "one shard, one connection");
+    Fleet fleet(broker.port());
+    Client& in = fleet.make("in");
+    ok(fleet.connected(in), "  the one connects");
+    // Opened, and never a byte sent: a client slow to sign in, or a scanner.
+    std::vector<std::unique_ptr<MqttTcpTransport>> silent;
+    const auto openSilent = [&](size_t count) {
+        for (size_t n = 0; n < count; n++) {
+            silent.emplace_back(new MqttTcpTransport());
+            silent.back()->configure("127.0.0.1", broker.port());
+            silent.back()->begin();
+        }
+        return fleet.until([&] {
+            for (auto& t : silent) if (!t->isConnected() && !t->peerClosed()) return false;
+            return true;
+        }, 3000);
+    };
+    ok(openSilent(3), "  three connections that send nothing");
+    fleet.until([] { return false; }, 300);       // taken into refusing slots
+    Client& late = fleet.make("late");
+    late.start();
+    const auto told = [&](Client& one, int ms) {
+        return fleet.until([&] { return one.mqtt.status().connectReasonCode != 0; }, ms) &&
+               one.mqtt.status().connectReasonCode == 0x89;
+    };
+    ok(told(late, 1500), "  the next is told 0x89 at once, not after the silent ones' connect timeout");
+    // Every refusing slot taken by a silent one: each gives it up after the
+    // refusal's deadline (2 s), not the connect timeout (10 s).
+    ok(openSilent(10), "  more silent ones than there are refusing slots (8 by default)");
+    fleet.until([] { return false; }, 300);
+    Client& later = fleet.make("later");
+    later.start();
+    ok(told(later, 5000), "  the next is still told 0x89 within the refusal's deadline");
+    ok(fleet.until([&] {
+           for (size_t n = 0; n < 3; n++) {
+               (void)silent[n]->readable();      // reads, and so sees the close
+               if (silent[n]->isConnected() && !silent[n]->peerClosed()) return false;
+           }
+           return true;
+       }, 5000),
+       "  and the silent ones are closed after it");
+    ok(in.mqtt.isConnected(), "  the one connected stays");
+    broker.stop();
+}
+
 // OVER THE MEMORY GUARD, A NEW CONNECTION IS ANSWERED: it waited in the
 // kernel's backlog for as long as the guard held - a timeout and no reason,
 // and an admin locked out with everyone else. 0x97 Quota exceeded at 5.0,
@@ -503,6 +562,98 @@ static void refusedWhileOverloaded() {
     broker.overloaded(false);
     Client& after = fleet.make("after");
     ok(fleet.connected(after), "let go: a new one connects");
+    broker.stop();
+}
+
+// HELD FOR GOOD - RETAINED MESSAGES PAST THE BUDGET - THE OPERATOR STILL GETS
+// IN AND CLEARS IT, NO RESTART: the logins `modbee-mqtt serve` exempts
+// (overloadExemptLogins) - an enabled admin in the login database, the file's
+// own admin - are let in and may delete retained messages; a disabled admin
+// and a device are not let in; a device connected before may delete its
+// retained topics (an empty retained message only gives memory back) but
+// publish nothing else.
+static void operatorRecoversWhileOverloaded() {
+    section("over the memory guard for good: the admin logins get in and delete retained, no restart");
+    TempDir dir("overload-admin");
+    const std::string database = (dir.path / "auth.db").string();
+    AuthGateConfig g;
+    g.database = database;
+    g.backupEveryHours = 0;
+    g.admins = {{"file-admin", "file-password-1"}};
+    AuthGate gate(g);
+    ShardExtensionChain chain;
+    chain.add(&gate);
+    ShardedBrokerConfig c;
+    c.address = "127.0.0.1";
+    c.port = 0;
+    c.shards = 2;
+    c.broker.maxConnections = 64;
+    c.broker.maxSessions = 128;
+    c.extension = &chain;
+    c.overloadExempt = overloadExemptLogins({"file-admin"}, &gate);
+    ShardedBroker broker;
+    ok(broker.start(c), "a server with a login database and an admin in its file");
+    // As `modbee-mqtt user add` and `modbee-mqtt admin` write them, beside it.
+    const auto put = [&](const std::string& name, const std::string& password, bool admin, bool enabled) {
+        AuthStore other;
+        std::string why;
+        if (!other.open(database, 0, why)) return false;
+        AuthUser u;
+        u.username = name;
+        u.hash = auth::hashChosen(password);
+        u.generated = false;
+        u.admin = admin;
+        u.enabled = enabled;
+        return other.putUser(u, true) == AuthResult::Ok;
+    };
+    ok(put("ops", "ops-password-1", true, true) && put("ops-old", "old-password-1", true, false) &&
+           put("dev-1", "dev-password-1", false, true) && put("dev-2", "dev-password-2", false, true),
+       "  an admin, a disabled admin and two devices in the login database");
+    Fleet fleet(broker.port());
+    Client& device = fleet.make("dev-1");
+    device.login("dev-1", "dev-password-1");
+    ok(fleet.connected(device), "a device connects");
+    device.publish("plant/a", "1", MQ_QOS_1, true);
+    device.publish("plant/b", "1", MQ_QOS_1, true);
+    device.publish("plant/c", "1", MQ_QOS_1, true);
+    // Taken: acknowledged, or 0x10 (nobody subscribes to them).
+    ok(fleet.until([&] { return device.completed + device.failed == 3 && broker.status().total.retained == 3; }) &&
+           device.lastFailure != MqttResult::QuotaExceededByPeer,
+       "  and keeps three retained topics");
+    broker.overloaded(true);
+    Client& late = fleet.make("dev-2");
+    late.login("dev-2", "dev-password-2");
+    ok(!fleet.connected(late, 3000) && late.mqtt.status().connectReasonCode == 0x97,
+       "overloaded: another device is told 0x97");
+    Client& disabled = fleet.make("ops-old");
+    disabled.login("ops-old", "old-password-1");
+    ok(!fleet.connected(disabled, 3000) && disabled.mqtt.status().connectReasonCode != 0,
+       "  a disabled admin login is not let in");
+    Client& ops = fleet.make("ops-tool");
+    ops.login("ops", "ops-password-1");
+    ok(fleet.connected(ops), "  the admin login from the database is let in");
+    Client& fileAdmin = fleet.make("file-admin-tool");
+    fileAdmin.login("file-admin", "file-password-1");
+    ok(fleet.connected(fileAdmin), "  the file's admin is let in");
+    ops.publish("plant/a", "", MQ_QOS_1, true);
+    fileAdmin.publish("plant/b", "", MQ_QOS_1, true);
+    ok(fleet.until([&] { return ops.completed + ops.failed >= 1 && fileAdmin.completed + fileAdmin.failed >= 1; }) &&
+           ops.lastFailure != MqttResult::QuotaExceededByPeer &&
+           fileAdmin.lastFailure != MqttResult::QuotaExceededByPeer,
+       "  each deletes a retained topic: taken, not refused 0x97");
+    device.publish("plant/c", "", MQ_QOS_1, true);
+    ok(fleet.until([&] { return device.completed + device.failed >= 4; }) &&
+           device.lastFailure != MqttResult::QuotaExceededByPeer,
+       "  the device's own deletion is taken too");
+    ok(fleet.until([&] { return broker.status().total.retained == 0; }), "  and every retained topic is gone");
+    device.publish("plant/d", "2", MQ_QOS_1);
+    ok(fleet.until([&] { return device.completed + device.failed >= 5; }) &&
+           device.lastFailure == MqttResult::QuotaExceededByPeer,
+       "  anything else it publishes is refused 0x97");
+    broker.overloaded(false);
+    Client& after = fleet.make("dev-2-again");
+    after.login("dev-2", "dev-password-2");
+    ok(fleet.connected(after), "the memory given back and the guard let go: the device connects, no restart");
     broker.stop();
 }
 
@@ -599,7 +750,9 @@ int main() {
     keptAcrossRestart();
     adminSetBeside();
     serverWideCap();
+    refusalsNeverWaitBehindASilentOne();
     refusedWhileOverloaded();
+    operatorRecoversWhileOverloaded();
     memoryGuardLetsGoOfHeldMemory();
 #if MQTT_TLS_SOCKETS
     namedListenerCaps();

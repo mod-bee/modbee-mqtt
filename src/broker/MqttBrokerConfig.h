@@ -222,6 +222,21 @@ struct MqttBrokerConfig {
     // only defence against a port scanner holding every slot.
     mq_time_t connectTimeoutMs = 10000;
 
+    // SLOTS THAT ONLY SAY NO, past maxConnections: a connection arriving while
+    // every serving slot is taken is accepted into one, its CONNECT read, and
+    // it is answered 0x89 Server Busy (3 at 3.1.1) and closed. With one, a
+    // single client slow to send its CONNECT held every refusal behind it, and
+    // the rest of a connection storm waited in the kernel's backlog with no
+    // answer at all. 0: 8 on a host, 1 on a microcontroller (each is a
+    // slot's memory).
+    size_t refuseSlots = 0;
+
+    // How long a connection in one of those slots has to send its CONNECT
+    // (a TLS handshake included) before it is closed - far shorter than
+    // connectTimeoutMs, because it will only be told the broker is full and
+    // the slot is needed for the next one to be told.
+    mq_time_t refuseConnectTimeoutMs = 2000;
+
     // How long a connection is held open AFTER we have sent a DISCONNECT.
     //
     // NOT politeness. A DISCONNECT is the only way the client learns WHY it

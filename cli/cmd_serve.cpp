@@ -133,6 +133,8 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"memory", 0, true, "the memory this server may use: bytes (512MB, 2GB) or a percent of what it detects (25%); every auto default is sized from it (default: all it detects)"},
         {"max-connections", 'c', true, "connections, whole server (default auto: from the memory and the open-files limit)"},
         {"max-connecting", 0, true, "connections taken but not yet answered at once - TLS, CONNECT, an authority's answer; the rest wait (default auto: 256 a CPU)"},
+        {"max-refusing", 0, true, "connections told the server is full (0x89) at once, while it is full (default auto: 32 a CPU)"},
+        {"refuse-timeout-ms", 0, true, "milliseconds a connection arriving while the server is full has to send its CONNECT and be told so (default 2000)"},
         {"max-connect-rate", 0, true, "a fixed cap on new connections a second as well, whole server; the rest wait (default 0: none, paced by load)"},
         {"receive-maximum", 0, true, "QoS 1/2 publishes a client may have unacknowledged (default 1024)"},
         {"topic-alias-maximum", 0, true, "topic aliases a client may use, 0 none (default 64, at most 256)"},
@@ -167,6 +169,7 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"group-queue", 0, true, "messages a consumer group holds (default auto: an eighth of the memory, 3 kB each)"},
         {"api-batch-us", 0, true, "a Consume stream waits this long (us) for more deliveries before it writes (default 1000; 0: at once)"},
         {"write-after-ms", 0, true, "a group's message or an edge node's value is written once unconfirmed this long (default 5000; sync full: at once)"},
+        {"write-batch-ms", 0, true, "the consumer groups' file written at most once in this many ms, the changes meanwhile together (default 200; sync full: 0, each at once)"},
         {"write-behind-mb", 0, true, "group messages waiting for the disk past which groups take no more, MB (default auto: an eighth of the memory)"},
         {"outbox-memory-mb", 0, true, "what store and forward and edge nodes' history hold in memory before the disk, MB (default auto: a sixteenth of the memory)"},
         {"retained-save-after-ms", 0, true, "--retained-store file: the topics changed, written this long after a change and at a clean stop (default 60000; 600000 is 10 minutes, 1800000 is 30)"},
@@ -187,6 +190,7 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"events", 0, false, "publish client events on $modbee/events/... (and to API consumers)"},
         {"sparkplug-aware", 0, false, "keep every Sparkplug birth on $sparkplug/certificates/... (Sparkplug Aware)"},
         {"replay-window-max", 0, true, "live values an edge node's replay window grows to (default: a 64th of memory, 40 bytes each)"},
+        {"offline-nodes-max", 0, true, "offline Sparkplug nodes a host remembers; past them the longest offline is let go (default: a 64th of memory, 16 kB each)"},
         {"set", 0, true, "any setting by its place in modbee.yaml: --set broker.max-keepalive=60 (repeatable)"},
         {"help", 0, false, "show this help"},
     };
@@ -442,6 +446,9 @@ constexpr unsigned long long kConnectionBytes = 17ull << 10;
 constexpr unsigned long long kConnectionTlsBytes = 48ull << 10;
 constexpr unsigned long long kRetainedBytes = 850;
 constexpr unsigned long long kGroupMessageBytes = 3072;
+// An offline Sparkplug node a host remembers: its tables, births and names -
+// some 12 kB measured for one of three devices of five metrics.
+constexpr unsigned long long kOfflineNodeBytes = 16ull << 10;
 
 static bool sizeFromMachine(ServerConfig& file, Sized& z, std::string& error) {
     BrokerSection& b = file.broker;
@@ -511,6 +518,12 @@ static bool sizeFromMachine(ServerConfig& file, Sized& z, std::string& error) {
     if (autoConnecting) b.maxConnecting = clamp(256ull * z.cpus, 256, 16384);
     b.maxConnecting = std::min(b.maxConnecting, b.maxConnections);
     note("connecting at once", std::to_string(b.maxConnecting), autoConnecting);
+    // Told it is full at once: 32 a CPU - an answer is a CONNECT read and four
+    // bytes written, unless the client is slow to send its CONNECT
+    // (refuse-timeout-ms), when it waits on that client alone.
+    const bool autoRefusing = b.maxRefusing < 0;
+    if (autoRefusing) b.maxRefusing = clamp(32ull * z.cpus, 32, 4096);
+    note("refused at once", std::to_string(b.maxRefusing), autoRefusing);
     if (b.maxConnectRate > 0) note("connect rate", std::to_string(b.maxConnectRate) + "/s", false);
     // Retained: every shard holds every slot (216 bytes each), plus the message.
     const bool autoRetained = b.maxRetained < 0;
@@ -582,6 +595,9 @@ static bool sizeFromMachine(ServerConfig& file, Sized& z, std::string& error) {
     const bool autoReplay = file.sparkplug.replayWindowMax == 0;
     if (autoReplay) file.sparkplug.replayWindowMax = (long long)std::max<unsigned long long>(4096, B / 64 / 40);
     note("replay window", std::to_string(file.sparkplug.replayWindowMax) + " values", autoReplay);
+    const bool autoOffline = file.sparkplug.offlineNodesMax == 0;
+    if (autoOffline) file.sparkplug.offlineNodesMax = (long long)std::max<unsigned long long>(256, B / 64 / kOfflineNodeBytes);
+    note("offline nodes a host remembers", std::to_string(file.sparkplug.offlineNodesMax), autoOffline);
 
     // A LIMIT SET PAST THE MEMORY is taken - the memory guard holds before it
     // is reached - but said, with what it would take: 5,000,000 retained
@@ -601,6 +617,7 @@ static bool sizeFromMachine(ServerConfig& file, Sized& z, std::string& error) {
     past("group-queue", file.api.maxQueued, kGroupMessageBytes, autoGroups);
     past("write-behind-mb", file.sessions.writeBehindMb, 1ull << 20, autoBehind);
     past("outbox-memory-mb", file.sessions.outboxMemoryMb, 1ull << 20, autoOutbox);
+    past("offline-nodes-max", file.sparkplug.offlineNodesMax, kOfflineNodeBytes, autoOffline);
     return true;
 }
 
@@ -753,6 +770,8 @@ int cmdServe(int argc, char** argv) {
         !flag("max-connections", 0, 1, 100000000, b.maxConnections) ||
         !flag("max-connect-rate", 0, 0, 10000000, b.maxConnectRate) ||
         !flag("max-connecting", 0, 1, 10000000, b.maxConnecting) ||
+        !flag("max-refusing", 0, 1, 1000000, b.maxRefusing) ||
+        !flag("refuse-timeout-ms", 2000, 100, 300000, b.refuseTimeoutMs) ||
         !flag("receive-maximum", 1024, 1, 65535, b.receiveMaximum) ||
         !flag("topic-alias-maximum", 64, 0, MQTT_MAX_ALIASES, b.topicAliasMaximum) ||
         !flag("max-sessions", 0, 0, 100000000, b.maxSessions) ||
@@ -781,7 +800,9 @@ int cmdServe(int argc, char** argv) {
         !flag("consume-opens-per-client", 0, 0, 100000000, file.api.consumeOpensPerClient) ||
         !flag("api-batch-us", 1000, 0, 100000, file.api.batchUs) ||
         !flag("write-after-ms", 5000, 0, 3600000, file.sessions.writeAfterMs) ||
+        !flag("write-batch-ms", 200, 0, 60000, file.sessions.writeBatchMs) ||
         !flag("replay-window-max", 0, 0, 1LL << 32, file.sparkplug.replayWindowMax) ||
+        !flag("offline-nodes-max", 0, 0, 1LL << 24, file.sparkplug.offlineNodesMax) ||
         !flag("write-behind-mb", 0, 1, 1LL << 20, file.sessions.writeBehindMb) ||
         !flag("outbox-memory-mb", 0, 1, 1LL << 20, file.sessions.outboxMemoryMb) ||
         !flag("retained-save-after-ms", 60000, 0, 3600000, file.retained.saveAfterMs) ||
@@ -982,6 +1003,8 @@ int cmdServe(int argc, char** argv) {
     config.broker.maxSubscriptionsPerSession = b.subscriptions;
     config.broker.maximumSessionExpiry = (uint32_t)b.maxSessionExpiry;
     config.broker.connectTimeoutMs = (mq_time_t)(b.connectTimeout * 1000);
+    config.broker.refuseSlots = (size_t)((b.maxRefusing + (long long)count - 1) / (long long)count);
+    config.broker.refuseConnectTimeoutMs = (mq_time_t)b.refuseTimeoutMs;
     config.broker.serverKeepAliveMaximum = (uint16_t)b.maxKeepAlive;
     config.broker.maxRetained = b.maxRetained;
     config.broker.reserveUpFront = args.has("reserve-up-front");
@@ -1225,6 +1248,7 @@ int cmdServe(int argc, char** argv) {
             h.directory = file.sessions.directory;
             h.syncFull = file.sessions.syncFull;
             h.writeAfterMs = (uint32_t)file.sessions.writeAfterMs;
+            h.writeBatchMs = file.sessions.writeBatchMs;     // -1: AppHub's choice (200; 0 with sync full)
             h.maxPendingBytes = (size_t)file.sessions.writeBehindMb << 20;
         }
         hub.reset(new AppHub(h));
@@ -1247,14 +1271,7 @@ int cmdServe(int argc, char** argv) {
         if (file.authentication.hasAdmin && !file.authentication.accounts.empty()) {
             exempt.push_back(file.authentication.accounts[0].username);
         }
-        AuthGate* const admins = gate.get();
-        config.overloadExempt = [exempt, admins](uint32_t shard, const std::string& login) {
-            for (const std::string& name : exempt) {
-                if (name == login) return true;
-            }
-            AuthUser user;
-            return admins != nullptr && admins->store().getUser(shard, login, user) && user.admin && user.enabled;
-        };
+        config.overloadExempt = overloadExemptLogins(exempt, gate.get());
     }
 
     cliInstallSignalHandlers();
@@ -1308,6 +1325,7 @@ int cmdServe(int argc, char** argv) {
         // sizeFromMachine: a 64th of the memory, 40 bytes a value - 1 GB holds
         // about 420,000, 42 s at 10,000 values a second unproven.
         connections->replayWindowMax((size_t)std::min<unsigned long long>((unsigned long long)file.sparkplug.replayWindowMax, 1ULL << 32));
+        connections->offlineNodesMax((size_t)file.sparkplug.offlineNodesMax);
         connections->reachThisServer([&server, internalLogin, internalUser, internalPassword](
                                          AppConnections::ThisServer& where) {
             if (server.internalPort() != 0) {

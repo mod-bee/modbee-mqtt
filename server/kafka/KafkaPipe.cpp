@@ -668,6 +668,7 @@ struct KafkaPipe::Shard {
         size_t queued = 0, queuedBytes = 0;   // the cluster's records in the producers now
         size_t returned = 0;               // at the front: came back since the last went out
         bool sending = false;
+        bool told = false;                 // the log has said these are sent again (until a delivery succeeds)
         mq_time_t triedAt = 0;             // sending last began, or a record last came back
         size_t maxRecords = 100000, maxBytes = (size_t)65536 * 1024;   // the producer's, made
         bool room(size_t more) const {
@@ -1002,15 +1003,17 @@ void KafkaMappingCounters::noteFailure(const std::string& mapping, const char* w
 void KafkaMappingCounters::noteRetry(const std::string& mapping, const char* why, int64_t now) {
     retried.fetch_add(1, std::memory_order_relaxed);
     int64_t none = 0;
-    failingSince.compare_exchange_strong(none, now, std::memory_order_relaxed);
+    const bool began = failingSince.compare_exchange_strong(none, now, std::memory_order_relaxed);
     std::string reason = std::string(why != nullptr ? why : "unknown") + " (kept, to be sent again)";
+    // SAID WHEN IT BEGINS, then once a minute while it lasts - not every
+    // second of an outage: nothing is lost, and the counters say the rest.
     bool log = false;
     {
         std::lock_guard<std::mutex> guard(healthLock);
         lastFailure = reason;
         lastFailureAt = now;
-        if (now - failureLoggedAt >= 1000) {
-            failureLoggedAt = now;
+        if (began || now - retryLoggedAt >= 60000) {
+            retryLoggedAt = now;
             log = true;
         }
     }
@@ -1074,7 +1077,16 @@ void KafkaPipe::Shard::onDelivery(rd_kafka_t* handle, const rd_kafka_message_t* 
         }
         counters.success.fetch_add(1, std::memory_order_relaxed);
         counters.lastSuccessAt.store(unixMillis(), std::memory_order_relaxed);
-        counters.failingSince.store(0, std::memory_order_relaxed);
+        // KAFKA TAKES RECORDS AGAIN, as a delivery shows - said once, as the
+        // failing ends; and this cluster's kept records, sent again from
+        // here on, are said once more should it fail again.
+        const int64_t failingSince = counters.failingSince.exchange(0, std::memory_order_relaxed);
+        hold.told = false;
+        if (failingSince != 0) {
+            diagnostics::warning("kafka", "mqtt-to-kafka %s: Kafka takes records again, after %lld s - those kept are "
+                                          "sent again, in order\n",
+                                 topic.owner->config.id.c_str(), (long long)((unixMillis() - failingSince) / 1000));
+        }
         const int64_t latency = rd_kafka_message_latency(message);
         if (latency > 0) counters.latencyMicros.fetch_add((uint64_t)latency, std::memory_order_relaxed);
     } else if (refused) {
@@ -2549,9 +2561,24 @@ void KafkaPipe::Shard::sendHeld(mq_time_t now) {
             hold.sending = true;
             hold.returned = 0;
             hold.triedAt = now;
-            diagnostics::warning("kafka", "mqtt-to-kafka: Kafka cluster %s answers - sending %zu kept records "
-                                          "again, in order (shard %u)\n",
-                                 entry.first.c_str(), hold.records.size(), index);
+            // SAID ONCE, until a delivery to the cluster succeeds: they come
+            // back and go again every time Kafka cannot take them, and each
+            // time is not news. Nor is Kafka said to answer: tried at
+            // kHeldProbeMs it may not - a delivery says when it does.
+            if (!hold.told) {
+                hold.told = true;
+                const bool unreachable = down || (pipe->_watch && !pipe->_watch->reachable(entry.first));
+                if (unreachable) {
+                    diagnostics::warning("kafka", "mqtt-to-kafka: %zu records kept for Kafka cluster %s, which cannot be "
+                                                  "reached - tried again in order every %u s until it takes them "
+                                                  "(shard %u)\n",
+                                         hold.records.size(), entry.first.c_str(), (unsigned)(kHeldProbeMs / 1000), index);
+                } else {
+                    diagnostics::warning("kafka", "mqtt-to-kafka: %zu records kept for Kafka cluster %s - sent again in "
+                                                  "order now that it can be reached (shard %u)\n",
+                                         hold.records.size(), entry.first.c_str(), index);
+                }
+            }
         }
         size_t budget = kSendHeldBudget;
         while (!hold.records.empty() && hold.sending) {

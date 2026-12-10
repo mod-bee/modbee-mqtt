@@ -541,6 +541,8 @@ void readBroker(Loader& loader, Section broker, BrokerSection& out) {
     broker.integer("max-connections", out.maxConnections, 1, 100000000);
     broker.integer("max-connect-rate", out.maxConnectRate, 0, 10000000);
     broker.integer("max-connecting", out.maxConnecting, 1, 10000000);
+    broker.integer("max-refusing", out.maxRefusing, 1, 1000000);
+    broker.integer("refuse-timeout-ms", out.refuseTimeoutMs, 100, 300000);
     broker.integer("receive-maximum", out.receiveMaximum, 1, 65535);
     broker.integer("topic-alias-maximum", out.topicAliasMaximum, 0, MQTT_MAX_ALIASES);
     broker.integer("max-sessions", out.maxSessions, 0, 100000000);
@@ -1148,6 +1150,7 @@ bool loadServerConfig(const std::string& yamlText, const ConfigSource& source,
     Section sparkplug = top.child("sparkplug");
     sparkplug.flag("aware", out.sparkplug.aware);
     sparkplug.integer("replay-window-max", out.sparkplug.replayWindowMax, 0, 1LL << 32);
+    sparkplug.integer("offline-nodes-max", out.sparkplug.offlineNodesMax, 0, 1LL << 24);
     if (sparkplug.present()) sparkplug.finish();
     // Who may connect. One login for every device -
     //   authentication: {username: devices, password: ...}
@@ -1240,6 +1243,7 @@ bool loadServerConfig(const std::string& yamlText, const ConfigSource& source,
     std::string sync;
     if (sessions.choice("sync", sync, kSyncs)) out.sessions.syncFull = sync == "full";
     sessions.integer("write-after-ms", out.sessions.writeAfterMs, 0, 3600000);
+    sessions.integer("write-batch-ms", out.sessions.writeBatchMs, 0, 60000);
     sessions.integer("write-behind-mb", out.sessions.writeBehindMb, 1, 1LL << 20);
     sessions.integer("outbox-memory-mb", out.sessions.outboxMemoryMb, 1, 1LL << 20);
     sessions.finish();

@@ -219,3 +219,11 @@ private:
     std::string _lastBackup;
     std::atomic<size_t> _stopped{0};
 };
+
+// WHO STILL GETS IN while the memory guard holds (ShardedBrokerConfig::
+// overloadExempt), to clear what holds the memory: the logins named - the
+// server's own, the file's admin, broker.overload-exempt-logins - and every
+// enabled admin login in `gate`'s login database (read on the shard's own
+// thread, from its own reader). `gate` may be null: the names alone.
+std::function<bool(uint32_t shard, const std::string& login)> overloadExemptLogins(std::vector<std::string> names,
+                                                                                     AuthGate* gate);

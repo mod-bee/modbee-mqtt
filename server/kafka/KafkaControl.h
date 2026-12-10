@@ -103,6 +103,7 @@ struct KafkaMappingCounters {
     std::string lastFailure;              //   mqtt-to-kafka: why the last record failed, under healthLock
     int64_t lastFailureAt = 0;            //   and when (Unix ms), under healthLock
     int64_t failureLoggedAt = 0;          //   the log told of one, at most once a second, under healthLock
+    int64_t retryLoggedAt = 0;            //   of one kept: when the failing began, then once a minute, under healthLock
     // A record that failed: counted, its reason kept and logged (problems only;
     // the log folds repeats together).
     void noteFailure(const std::string& mapping, const char* why, bool queueWasFull, int64_t now);

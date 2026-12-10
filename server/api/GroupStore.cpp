@@ -264,8 +264,20 @@ bool GroupStore::open(std::vector<StoredGroup>& groups, uint64_t& nextId, std::f
         return false;
     }
     sqlite3_busy_timeout(_db, 5000);
-    if (!exec(_db, "PRAGMA journal_mode=WAL") ||
-        !exec(_db, _config.syncFull ? "PRAGMA synchronous=FULL" : "PRAGMA synchronous=NORMAL") ||
+    // A ROLLBACK JOURNAL, NOT WAL. Write-ahead logging writes every page
+    // twice - to the log, then into the file at each checkpoint - and a group
+    // keeping its newest on disk only ever adds pages: with a rollback
+    // journal a page the file did not have before the commit is written once,
+    // and only the few it changes (the last page, the tree above it) go to
+    // the journal first. Measured, a group spilling to disk wrote 3.05 times
+    // the bytes spilled under WAL, 1.8 times so. PERSIST: the journal is
+    // emptied by its header, not deleted and made again on every commit (two
+    // changes to the directory each time); kept to 4 MB at most. FULL: the
+    // journal reaches the disk before the file is changed, so a power cut
+    // never leaves the file damaged - one fsync more a commit than NORMAL,
+    // and commits come at most every batchMs.
+    if (!exec(_db, "PRAGMA journal_mode=PERSIST") || !exec(_db, "PRAGMA journal_size_limit=4194304") ||
+        !exec(_db, "PRAGMA synchronous=FULL") ||
         !exec(_db, kTables) || !addSubscribeColumn(_db) || !addExcludeFiltersColumn(_db) || !addMaxDiskColumn(_db)) {
         error = file + ": " + sqlite3_errmsg(_db);
         sqlite3_close(_db);
@@ -277,8 +289,8 @@ bool GroupStore::open(std::vector<StoredGroup>& groups, uint64_t& nextId, std::f
         _db = nullptr;
         return false;
     }
-    // Reading back what a group kept here alone, beside the writer (WAL: a
-    // reader never waits for it).
+    // Reading back what a group kept here alone, beside the writer: waiting
+    // at most for one commit to finish (sqlite3_busy_timeout).
     if (sqlite3_open_v2(file.c_str(), &_reader, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
         error = file + ": " + (_reader ? sqlite3_errmsg(_reader) : "cannot open");
         sqlite3_close(_reader);
@@ -463,6 +475,10 @@ bool GroupStore::flush(uint32_t ms) {
     return done;
 }
 
+// Changes past which a commit does not wait for batchMs: as many as one
+// transaction should hold.
+const size_t kBatchMost = 20000;
+
 void GroupStore::write() {
     const auto after = std::chrono::milliseconds(_config.writeAfterMs);
     std::unique_lock<std::mutex> guard(_lock);
@@ -481,6 +497,23 @@ void GroupStore::write() {
             if (!all && c.kind == Change::PutMessage && !c.now && now - c.at < after) break;
             if (c.kind == Change::PutMessage) overdue += c.bytes;
             due++;
+        }
+        // ONE COMMIT IN batchMs AT MOST. Each commit writes every page it
+        // touched in full - the table's last page, its index's, the oldest's
+        // pages where a dead group drops - so a message a commit wrote a page
+        // or four for a few hundred bytes: a dead group spilling a few thousand
+        // a second wrote ten times what it kept. Taken together they share
+        // their pages. Not when stopping or flushing, nor once a commit takes
+        // longer than this: then there is no wait at all. With every message
+        // written at once (writeAfterMs 0) as well, if asked for: AppHub's
+        // sync: full has it 0 unless set.
+        if (!_quit && !_flushing && _config.batchMs != 0 && due + _nowWaiting < kBatchMost) {
+            const auto next = _lastCommit + std::chrono::milliseconds(_config.batchMs);
+            if (now < next) {
+                _overdueBytes.store(overdue, std::memory_order_relaxed);
+                _wake.wait_until(guard, next);
+                continue;
+            }
         }
         // KEPT HERE ALONE (`now`) behind a younger message still in its wait:
         // taken out of turn - nothing else holds it, so it is not left in
@@ -537,6 +570,7 @@ void GroupStore::write() {
             c.pending.reset();
         }
         if (!apply(batch)) _failures++;
+        _lastCommit = std::chrono::steady_clock::now();
         _commits++;
         _changes += batch.size();
         _overdueBytes.store(0, std::memory_order_relaxed);

@@ -46,34 +46,42 @@ bool MqttOperations::setCapacity(size_t capacity) {
     return true;
 }
 
+// EVERY WALK STOPS AT THE LAST OPERATION IN USE (_live of them): the slots
+// are as many as the queue may hold - thousands on a server's connection -
+// and every poll walked all of them, empty or not. A gateway's link spent
+// more of its broker's CPU there than on the values it carried.
 int MqttOperations::indexOfOpId(uint32_t opId) const {
     if (opId == 0) return -1;
-    for (int i = 0; i < (int)slots(); i++) {
+    size_t seen = 0;
+    for (int i = 0; i < (int)slots() && seen < _live; i++) {
+        if (!_ops[i].inUse()) continue;
         if (_ops[i].opId == opId) return i;
+        seen++;
     }
     return -1;
 }
 
 int MqttOperations::indexOfPacketId(uint16_t packetId) const {
     if (packetId == MQ_PACKET_ID_NONE) return -1;
-    for (int i = 0; i < (int)slots(); i++) {
-        if (_ops[i].inUse() && _ops[i].packetId == packetId) return i;
+    size_t seen = 0;
+    for (int i = 0; i < (int)slots() && seen < _live; i++) {
+        if (!_ops[i].inUse()) continue;
+        if (_ops[i].packetId == packetId) return i;
+        seen++;
     }
     return -1;
 }
 
 size_t MqttOperations::pending() const {
-    size_t count = 0;
-    for (int i = 0; i < (int)slots(); i++) {
-        if (_ops[i].inUse()) count++;
-    }
-    return count;
+    return _live;
 }
 
 size_t MqttOperations::sentCount() const {
-    size_t count = 0;
-    for (int i = 0; i < (int)slots(); i++) {
-        if (_ops[i].inUse() && _ops[i].sent) count++;
+    size_t count = 0, seen = 0;
+    for (int i = 0; i < (int)slots() && seen < _live; i++) {
+        if (!_ops[i].inUse()) continue;
+        seen++;
+        if (_ops[i].sent) count++;
     }
     return count;
 }
@@ -170,6 +178,7 @@ MqttResult MqttOperations::add(const MqttOperation& operation) {
         _ops[i].priority = operation.priority || _priorityMode;
         _ops[i].opId = _nextOpId++;
         if (_nextOpId == 0) _nextOpId = 1;   // never zero: zero means unused
+        _live++;
         _ops[i].sent = false;
         _ops[i].packetId = MQ_PACKET_ID_NONE;
         return MqttResult::Queued;
@@ -196,9 +205,12 @@ MqttOperation* MqttOperations::nextUnsent() {
     uint32_t oldest = 0;
     int found = -1;
     bool foundPriority = false;
+    size_t seen = 0;
 
-    for (int i = 0; i < (int)slots(); i++) {
-        if (!_ops[i].inUse() || _ops[i].sent) continue;
+    for (int i = 0; i < (int)slots() && seen < _live; i++) {
+        if (!_ops[i].inUse()) continue;
+        seen++;
+        if (_ops[i].sent) continue;
 
         const bool isPriority = _ops[i].priority;
         if (found >= 0) {
@@ -249,6 +261,7 @@ void MqttOperations::retireAt(int index, MqttResult result) {
     unreserve(_ops[index]);
 #endif
     _ops[index] = MqttOperation();
+    _live--;
     _concluded++;
 
     dispatch(handler, context, result, packetId);
@@ -285,9 +298,14 @@ size_t MqttOperations::concludeOverdue(mq_time_t now, mq_time_t timeoutMs,
     // retire an operation that was never attempted.
     const uint32_t live = mark();
     size_t concluded = 0;
+    // As many were queued before the mark as are live now; a handler may
+    // retire one of them before the walk reaches it, and then it walks on.
+    const size_t before = _live;
+    size_t seen = 0;
 
-    for (int index = 0; index < (int)slots(); index++) {
+    for (int index = 0; index < (int)slots() && seen < before; index++) {
         if (!queuedBefore(_ops[index], live)) continue;
+        seen++;
         if (!_ops[index].sent) continue;
         // QoS 0 has nothing to wait for: it concludes when it is written.
         if (_ops[index].packetId == MQ_PACKET_ID_NONE) continue;

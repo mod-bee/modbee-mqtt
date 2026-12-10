@@ -75,14 +75,20 @@ struct Sha256 {
         }
     }
 
+    // The padding in place: a byte at a time through update() was most of
+    // the cost of a 32-byte message, and a password check is 8,192 of them.
     void finish(uint8_t out[32]) {
         const uint64_t bits = total * 8;
-        const uint8_t one = 0x80, zero = 0;
-        update(&one, 1);
-        while (used != 56) update(&zero, 1);
-        uint8_t length[8];
-        for (int i = 0; i < 8; i++) length[i] = (uint8_t)(bits >> (56 - 8 * i));
-        update(length, 8);
+        block[used++] = 0x80;
+        if (used > 56) {
+            std::memset(block + used, 0, 64 - used);
+            compress(block);
+            used = 0;
+        }
+        std::memset(block + used, 0, 56 - used);
+        for (int i = 0; i < 8; i++) block[56 + i] = (uint8_t)(bits >> (56 - 8 * i));
+        compress(block);
+        used = 0;
         for (int i = 0; i < 8; i++) {
             out[4 * i] = (uint8_t)(h[i] >> 24);
             out[4 * i + 1] = (uint8_t)(h[i] >> 16);
@@ -135,23 +141,41 @@ void sha256(const uint8_t* data, size_t length, uint8_t out[32]) {
     s.finish(out);
 }
 
+namespace {
+
+// HMAC-SHA-256 with its key's two padded blocks absorbed once (RFC 2104):
+// each message then costs its own blocks only. PBKDF2 macs thousands of
+// messages under one key, and absorbing the pads every time was half of a
+// sign-in's CPU - on a gateway's one core, a storm of devices signing in
+// waited on it.
+struct Hmac {
+    Sha256 inner, outer;
+    Hmac(const uint8_t* key, size_t keyLength) {
+        uint8_t k[64] = {0};
+        if (keyLength > 64) sha256(key, keyLength, k);
+        else std::memcpy(k, key, keyLength);
+        uint8_t pad[64];
+        for (int i = 0; i < 64; i++) pad[i] = (uint8_t)(k[i] ^ 0x36);
+        inner.update(pad, 64);
+        for (int i = 0; i < 64; i++) pad[i] = (uint8_t)(k[i] ^ 0x5c);
+        outer.update(pad, 64);
+    }
+    void mac(const uint8_t* data, size_t length, uint8_t out[32]) const {
+        Sha256 i = inner;
+        i.update(data, length);
+        uint8_t innerHash[32];
+        i.finish(innerHash);
+        Sha256 o = outer;
+        o.update(innerHash, 32);
+        o.finish(out);
+    }
+};
+
+} // namespace
+
 void hmacSha256(const uint8_t* key, size_t keyLength, const uint8_t* data, size_t length,
                 uint8_t out[32]) {
-    uint8_t k[64] = {0};
-    if (keyLength > 64) sha256(key, keyLength, k);
-    else std::memcpy(k, key, keyLength);
-    uint8_t pad[64];
-    for (int i = 0; i < 64; i++) pad[i] = (uint8_t)(k[i] ^ 0x36);
-    Sha256 inner;
-    inner.update(pad, 64);
-    inner.update(data, length);
-    uint8_t innerHash[32];
-    inner.finish(innerHash);
-    for (int i = 0; i < 64; i++) pad[i] = (uint8_t)(k[i] ^ 0x5c);
-    Sha256 outer;
-    outer.update(pad, 64);
-    outer.update(innerHash, 32);
-    outer.finish(out);
+    Hmac(key, keyLength).mac(data, length, out);
 }
 
 // RFC 8018 section 5.2.
@@ -166,16 +190,17 @@ void pbkdf2Sha256(const uint8_t* password, size_t passwordLength, const uint8_t*
     }
     std::vector<uint8_t> first(saltLength + 4);
     std::memcpy(first.data(), salt, saltLength);
+    const Hmac hmac(password, passwordLength);
     for (uint32_t block = 1; outLength > 0; block++) {
         first[saltLength] = (uint8_t)(block >> 24);
         first[saltLength + 1] = (uint8_t)(block >> 16);
         first[saltLength + 2] = (uint8_t)(block >> 8);
         first[saltLength + 3] = (uint8_t)block;
         uint8_t u[32], t[32];
-        hmacSha256(password, passwordLength, first.data(), first.size(), u);
+        hmac.mac(first.data(), first.size(), u);
         std::memcpy(t, u, 32);
         for (uint32_t i = 1; i < iterations; i++) {
-            hmacSha256(password, passwordLength, u, 32, u);
+            hmac.mac(u, 32, u);
             for (int j = 0; j < 32; j++) t[j] ^= u[j];
         }
         const size_t take = outLength < 32 ? outLength : 32;

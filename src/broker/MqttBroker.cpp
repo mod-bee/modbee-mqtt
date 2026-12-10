@@ -179,6 +179,11 @@ void MqttBroker::begin(const MqttBrokerConfig& config) {
     _config = config;
 
     if (_config.maxConnections == 0) _config.maxConnections = 1;
+#if defined(MQTT_PLATFORM_HOST)
+    if (_config.refuseSlots == 0) _config.refuseSlots = 8;
+#else
+    if (_config.refuseSlots == 0) _config.refuseSlots = 1;
+#endif
     if (_config.maxSessions < _config.maxConnections) {
         _config.maxSessions = _config.maxConnections;
     }
@@ -243,9 +248,10 @@ void MqttBroker::begin(const MqttBrokerConfig& config) {
     _indexBuiltAt = 0xFFFFFFFFu;   // stale until the first route()
 
 
-    // ONE MORE THAN CONFIGURED. The extra slot never serves; it is where a
-    // connection arriving at a full broker is told 0x89 Server Busy instead of
-    // being left to time out. See MqttBrokerConnection::refuseOnly.
+    // MORE THAN CONFIGURED. The refuseSlots past the limit never serve; they
+    // are where a connection arriving at a full broker is told 0x89 Server
+    // Busy instead of being left to time out. See
+    // MqttBrokerConnection::refuseOnly.
     //
     // ON A HOST, BUILT AS THEY ARE NEEDED. Both tables reserve their whole
     // limit - address space, which costs nothing until it is touched, and
@@ -259,14 +265,14 @@ void MqttBroker::begin(const MqttBrokerConfig& config) {
     // Room for raising the limit later without moving a slot: reserved, not
     // built (setMaxConnections).
     std::vector<MqttBrokerConnection>().swap(_connections);
-    _connections.reserve(_config.connectionCapacity + _config.listenerRoom + 1);
+    _connections.reserve(_config.connectionCapacity + _config.listenerRoom + _config.refuseSlots);
     const size_t connectionsBuilt =
         _config.reserveUpFront || _config.maxConnections < kSlotBlock ? _config.maxConnections
                                                                       : (size_t)kSlotBlock;
 #else
     const size_t connectionsBuilt = _config.maxConnections;
 #endif
-    _connections.resize(connectionsBuilt + 1);
+    _connections.resize(connectionsBuilt + _config.refuseSlots);
     for (MqttBrokerConnection& connection : _connections) {
         connection = MqttBrokerConnection();
     }
@@ -353,22 +359,24 @@ void MqttBroker::growSessions(size_t index) {
     for (size_t at = built; at < target; at++) prepareSession(_sessions[at]);
 }
 
-// The next block of connection slots, the refusing one kept last. False when
+// The next block of connection slots, the refusing ones kept last. False when
 // every slot the limit allows is built.
 bool MqttBroker::growConnections() {
-    const size_t built = _connections.size();      // with the refusing slot
-    if (built == 0) return false;
-    const size_t serving = built - 1;
+    const size_t built = _connections.size();      // with the refusing slots
+    if (built < _config.refuseSlots) return false;
+    const size_t serving = built - _config.refuseSlots;
     // Every slot kept: the broker's own room and the named listeners'. Which
     // connections may use them is counted elsewhere (freeConnection()).
     const size_t room = _config.connectionCapacity + _config.listenerRoom;
     if (serving >= room) return false;
     size_t target = serving + kSlotBlock;
     if (target > room) target = room;
-    _connections.resize(target + 1);
-    for (size_t index = target; index > built; index--) _freeConnections.push_back((uint32_t)(index - 1));
-    // The old refusing slot serves now - once it is not refusing somebody.
-    if (!_connections[built - 1].inUse()) _freeConnections.push_back((uint32_t)(built - 1));
+    _connections.resize(target + _config.refuseSlots);
+    // The new slots, and the old refusing ones that serve now - each once it
+    // is not refusing somebody (releaseConnectionSlot() stacks it then).
+    for (size_t index = target; index > serving; index--) {
+        if (!_connections[index - 1].inUse()) _freeConnections.push_back((uint32_t)(index - 1));
+    }
     return true;
 }
 #endif
@@ -1534,9 +1542,9 @@ void MqttBroker::poll() {
 }
 
 MqttBrokerConnection* MqttBroker::freeConnection(bool pooled, bool handedOver) {
-    // The serving slots first. _connections holds maxConnections + 1; the last
-    // is the reserve and is never handed out for ordinary service.
-    const size_t serving = _connections.size() > 0 ? _connections.size() - 1 : 0;
+    // The serving slots first. _connections holds the serving slots and then
+    // refuseSlots more, the reserve, never handed out for ordinary service.
+    const size_t serving = _connections.size() > _config.refuseSlots ? _connections.size() - _config.refuseSlots : 0;
 
 #if defined(MQTT_PLATFORM_HOST)
     // From the free stack, not a walk (L13). The slot is LOOKED AT here and
@@ -1572,12 +1580,22 @@ MqttBrokerConnection* MqttBroker::freeConnection(bool pooled, bool handedOver) {
     }
 #endif
 
-    // Everything is busy. The reserve is handed out marked, so the CONNECT
+    // Everything is busy. A reserve slot is handed out marked, so the CONNECT
     // that arrives on it is answered rather than ignored.
-    MqttBrokerConnection& reserve = _connections[_connections.size() - 1];
-    if (reserve.inUse()) return nullptr;    // already refusing somebody
-    reserve.refuseOnly = true;
-    return &reserve;
+    return reserveSlot();
+}
+
+// A refusing slot nobody is being refused on, marked; null while every one is.
+MqttBrokerConnection* MqttBroker::reserveSlot() {
+    const size_t count = _connections.size();
+    const size_t first = count > _config.refuseSlots ? count - _config.refuseSlots : 0;
+    for (size_t index = count; index > first; index--) {
+        MqttBrokerConnection& reserve = _connections[index - 1];
+        if (reserve.inUse()) continue;     // refusing somebody already
+        reserve.refuseOnly = true;
+        return &reserve;
+    }
+    return nullptr;
 }
 
 #if defined(MQTT_PLATFORM_HOST)
@@ -1585,7 +1603,7 @@ MqttBrokerConnection* MqttBroker::freeConnection(bool pooled, bool handedOver) {
 void MqttBroker::releaseConnectionSlot(MqttBrokerConnection& connection) {
     pauseListeners(false);      // a slot - serving or the reserve - is free again
     const uint32_t index = slotOf(connection);
-    if (_connections.empty() || index + 1 >= _connections.size()) return;
+    if ((size_t)index + _config.refuseSlots >= _connections.size()) return;
     _freeConnections.push_back(index);
 }
 
@@ -1647,11 +1665,7 @@ const char* MqttBroker::listenerNameOf(const MqttBrokerConnection& connection) c
 }
 
 MqttBrokerConnection* MqttBroker::refusingSlot() {
-    if (_connections.empty()) return nullptr;
-    MqttBrokerConnection& reserve = _connections[_connections.size() - 1];
-    if (reserve.inUse()) return nullptr;
-    reserve.refuseOnly = true;
-    return &reserve;
+    return reserveSlot();
 }
 #endif
 
@@ -2070,8 +2084,11 @@ void MqttBroker::serviceConnection(MqttBrokerConnection& connection) {
 bool MqttBroker::checkDeadlines(MqttBrokerConnection& connection, mq_time_t now) {
     // [V5:3.1] A connection that has not sent a CONNECT is not a client yet
     // and is holding a slot every real client might need.
-    if (!connection.connectSeen &&
-        mq_elapsed(connection.openedAt, now) > _config.connectTimeoutMs) {
+    // One taken only to be told the broker is full has far less: the slot is
+    // wanted for the next to be told (MqttBrokerConfig::refuseConnectTimeoutMs).
+    const mq_time_t connectBy = connection.refuseOnly && _config.refuseConnectTimeoutMs < _config.connectTimeoutMs
+                                    ? _config.refuseConnectTimeoutMs : _config.connectTimeoutMs;
+    if (!connection.connectSeen && mq_elapsed(connection.openedAt, now) > connectBy) {
         closeConnection(connection, MQ_REASON_MAXIMUM_CONNECT_TIME, false, false);
         return true;
     }
@@ -5136,13 +5153,15 @@ bool MqttBroker::setMaxConnections(size_t limit) {
     if (limit > _config.connectionCapacity) return false;
     const size_t built = _connections.size();
     // Built as they are needed (growConnections()), unless reserved up front.
-    if (_config.reserveUpFront && limit + 1 > built) {
+    if (_config.reserveUpFront && limit + _config.refuseSlots > built) {
         // Within what begin() reserved, so no slot moves. The old reserve
-        // becomes a serving slot - refusing someone, it comes back on the
-        // stack when that ends - and the last new one is the reserve.
-        _connections.resize(limit + 1);
-        for (size_t index = limit; index > built; index--) _freeConnections.push_back((uint32_t)(index - 1));
-        if (!_connections[built - 1].inUse()) _freeConnections.push_back((uint32_t)(built - 1));
+        // becomes serving slots - one refusing someone comes back on the
+        // stack when that ends - and the last new ones are the reserve.
+        const size_t serving = built - _config.refuseSlots;
+        _connections.resize(limit + _config.refuseSlots);
+        for (size_t index = limit; index > serving; index--) {
+            if (!_connections[index - 1].inUse()) _freeConnections.push_back((uint32_t)(index - 1));
+        }
     }
     _config.maxConnections = limit;
     pauseListeners(false);      // room again, if it was full

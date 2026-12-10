@@ -1379,3 +1379,13 @@ AuthGateStatus AuthGate::status() const {
     s.certificateRefused = _certificateRefused.load();
     return s;
 }
+
+std::function<bool(uint32_t, const std::string&)> overloadExemptLogins(std::vector<std::string> names, AuthGate* gate) {
+    return [names, gate](uint32_t shard, const std::string& login) {
+        for (const std::string& name : names) {
+            if (name == login) return true;
+        }
+        AuthUser user;
+        return gate != nullptr && gate->store().getUser(shard, login, user) && user.admin && user.enabled;
+    };
+}

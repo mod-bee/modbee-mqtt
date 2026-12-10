@@ -174,6 +174,7 @@ bool MqttSparkplugHost::unwatch(const char* group) {
         tracked.hasSeq = false;
         tracked.reordering = false;
         tracked.rebirthAsked = false;
+        _forgetDue = true;
     }
     return true;
 }
@@ -393,6 +394,7 @@ void MqttSparkplugHost::poll() {
     if (!_shared) _client.poll();   // a shared client's owner polls it
     if (_retargetOwed && !connectInFlight()) retarget();
     serviceReorder();
+    if (_forgetDue) forgetOffline();
 
     // A shared client restarts from here, never from inside its own poll.
     if (_restartOwed) {
@@ -705,6 +707,7 @@ bool MqttSparkplugHashIndex::insert(uint32_t hash, size_t position) {
 int MqttSparkplugHost::trackNode(const char* group, const char* node) {
     const MqttSparkplugTrackedNode* known = findNode(group, node);
     if (known != nullptr) return (int)(known - &_nodes[0]);
+    forgetOffline();
 
     // A LIMIT FIRST, then memory: a client publishing births under ever new
     // node ids is refused at the limit, counted, and costs nothing more.
@@ -732,6 +735,57 @@ int MqttSparkplugHost::trackNode(const char* group, const char* node) {
     }
 #endif
     return (int)(_nodeCount - 1);
+}
+
+void MqttSparkplugHost::offlineNodeLimit(size_t nodes) {
+    _offlineNodeLimit = nodes;
+    forgetOffline();
+}
+
+void MqttSparkplugHost::forgetOffline() {
+    _forgetDue = false;
+    // Fewer nodes than the limit: fewer offline, and nothing to look for.
+    if (_offlineNodeLimit == (size_t)-1 || _nodeCount <= _offlineNodeLimit) return;
+    for (;;) {
+        size_t offline = 0, oldest = _nodeCount;
+        for (size_t index = 0; index < _nodeCount; index++) {
+            const MqttSparkplugTrackedNode& tracked = _nodes[index];
+            if (tracked.online) continue;
+            offline++;
+            if (oldest == _nodeCount || tracked.offlineAt < _nodes[oldest].offlineAt) oldest = index;
+        }
+        if (offline <= _offlineNodeLimit || oldest == _nodeCount) return;
+        forgetNodeAt(oldest);
+    }
+}
+
+// The last node moves into its place: positions are not kept anywhere but
+// the reorder list, which follows.
+void MqttSparkplugHost::forgetNodeAt(size_t position) {
+    if (position >= _nodeCount) return;
+    const size_t last = _nodeCount - 1;
+    for (size_t at = 0; at < _reorderCount;) {
+        if (_reorderList[at] == (uint32_t)position) {
+            _reorderList[at] = _reorderList[_reorderCount - 1];
+            _reorderCount--;
+            continue;
+        }
+        if (_reorderList[at] == (uint32_t)last) _reorderList[at] = (uint32_t)position;
+        at++;
+    }
+    if (position != last) _nodes[position] = std::move(_nodes[last]);
+    // What it held is let go now, not when the slot is reused.
+    MqttSparkplugTrackedNode gone;
+    _nodes[last] = std::move(gone);
+    _nodeCount--;
+    _nodesForgotten++;
+#if MQ_SP_HOST_INDEX
+    if (!_nodeIndex.rebuild(_nodeCount, [&](size_t at) {
+            return nodeHash(_nodes[at].group.c_str(), _nodes[at].node.c_str());
+        })) {
+        _outOfMemory = true;
+    }
+#endif
 }
 
 const MqttSparkplugTrackedNode* MqttSparkplugHost::nodeAt(size_t index) const {
@@ -1346,6 +1400,7 @@ void MqttSparkplugHost::handleMessage(const MqttMessage& message) {
                 // UTC time. The TCK asked; the host had only `online`.
                 const uint64_t now = hostUtcNow();
                 tracked.offlineAt = now;
+                _forgetDue = true;
                 for (size_t m = 0; m < tracked.metricCount; m++) {
                     if (tracked.metrics[m].stale) continue;
                     tracked.metrics[m].stale = true;

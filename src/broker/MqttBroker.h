@@ -1033,8 +1033,8 @@ private:
     // Free SERVING connection slots, lowest on top - what freeConnection()
     // used to find by walking the pool from slot 0 on every accept. At
     // 130,000 connections that walk was most of a 20 ms poll and the accept
-    // rate fell to a few hundred a second (L13). The refuse-only reserve slot
-    // is never on it.
+    // rate fell to a few hundred a second (L13). The refuse-only reserve slots
+    // are never on it.
     std::vector<uint32_t> _freeConnections;
     void releaseConnectionSlot(MqttBrokerConnection& connection);
 
@@ -1057,8 +1057,7 @@ private:
     size_t _secureConnections = 0;     // of the broker's own (not pooled), those through a TLS listener
     // The listener's name a connection came through ("" for the broker's own).
     const char* listenerNameOf(const MqttBrokerConnection& connection) const;
-    // The refusing slot, if nobody is being refused on it: for a listener
-    // whose own pool is full.
+    // A refusing slot, if one is free: for a listener whose own pool is full.
     MqttBrokerConnection* refusingSlot();
     // Paused by the accept limit rather than for want of a slot, until then.
     MqttAcceptLimit* _acceptLimit = nullptr;
@@ -1231,6 +1230,9 @@ private:
     // `pooled`: for a connection counted in a listener's own pool, which
     // maxConnections does not limit - only the slots kept for them.
     MqttBrokerConnection* freeConnection(bool pooled = false, bool handedOver = false);
+    // One of the refusing slots past the serving ones (refuseSlots), marked
+    // refuseOnly; null while every one is refusing somebody.
+    MqttBrokerConnection* reserveSlot();
     MqttBrokerConnection* connectionForSession(const MqttBrokerSession& session);
 
     // --- Packets in ---

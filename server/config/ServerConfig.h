@@ -99,6 +99,16 @@ struct BrokerSection {
     // memory guard holds them all). Auto (-1): 256 a usable CPU, at least 256.
     // Named listeners have their own room and are not held by it.
     long long maxConnecting = -1;
+    // FULL, AND SAYING SO: connections being told the server is full (0x89,
+    // 3 at 3.1.1) at once, whole server, split between shards. Each is
+    // accepted, its CONNECT read, answered and closed, so a storm past
+    // max-connections is answered rather than left in the kernel's backlog.
+    // Auto (-1): 32 a usable CPU, at least 32.
+    long long maxRefusing = -1;
+    // Milliseconds one of those has to send its CONNECT (TLS included) before
+    // it is closed: a client slow to sign in never holds up the answers to
+    // the rest. Never more than connect-timeout.
+    long long refuseTimeoutMs = 2000;
     // QoS 1 and 2 PUBLISHes a client may have unacknowledged towards us, stated
     // in CONNACK and enforced (0x93). 1024: on a server of several shards an
     // acknowledgement waits for the others, so a client pipelining a burst
@@ -383,6 +393,13 @@ struct SessionsSection {
     // (sync: full writes what a client handed us at once instead; an edge
     // node's own live values follow write-after-ms under either.)
     long long writeAfterMs = 5000;
+    // The consumer groups' file written at most once in this many ms, what
+    // changed meanwhile written together: each write rewrites every page it
+    // touches, so a write a message - a group nobody reads, keeping its
+    // newest on disk - wrote ten times the bytes it kept. Auto (-1): 200, or
+    // 0 with sync: full, where a publisher's acknowledgement waits for the
+    // write. 0: each change as soon as it is due.
+    long long writeBatchMs = -1;
     // A kept group's messages waiting for the disk, past which the groups
     // take no more until it catches up (MB). Auto (-1): an eighth of the
     // memory, at least 16.
@@ -416,6 +433,11 @@ struct SparkplugSection {
     // their delivery is proven (40 bytes each). 0: sized from the server's
     // memory (a 64th of it); an edge node's own replay_window overrides it.
     long long replayWindowMax = 0;
+    // The offline nodes a Sparkplug host in the server remembers - their
+    // births, names and last values - at most; past them the one offline
+    // longest is let go (a node that comes back births again). 0: sized from
+    // the server's memory (a 64th of it, 16 kB a node).
+    long long offlineNodesMax = 0;
 };
 
 struct AuthoritySection {

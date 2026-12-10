@@ -498,6 +498,19 @@ public:
     uint32_t nodesRefused() const { return _nodesRefused; }
     uint32_t metricsRefused() const { return _metricsRefused; }
 
+    // OFFLINE NODES REMEMBERED, at most: past this, the one offline longest
+    // is forgotten - its tables, its metrics' names and values - at the next
+    // poll() after a node goes offline, before a new node is tracked, and at
+    // once when the limit is lowered. A node that
+    // comes back births again, and is tracked anew. An online node is never
+    // forgotten. Without it, nodes that came under ever new ids (a device
+    // that makes one up each start, a fleet replaced) were remembered for
+    // ever, and a server's host held more each time until its memory ran out.
+    // Counted (nodesForgotten()). Default: no limit.
+    void offlineNodeLimit(size_t nodes);
+    size_t offlineNodeLimit() const { return _offlineNodeLimit; }
+    uint32_t nodesForgotten() const { return _nodesForgotten; }
+
     // --- Connecting ---
     bool connect();
     void disconnect();
@@ -595,6 +608,10 @@ private:
                       const MqttSparkplugPayload& payload,
                       const char* deviceId);
     int trackNode(const char* group, const char* node);
+    // Forgets the offline nodes past offlineNodeLimit(), the longest offline
+    // first.
+    void forgetOffline();
+    void forgetNodeAt(size_t position);
 
     static void deathTrampoline(void* context, MqttResult result,
                                 uint16_t packetId);
@@ -667,6 +684,9 @@ private:
     size_t _metricLimit = MQ_SP_HOST_METRIC_LIMIT;
     uint32_t _nodesRefused = 0;
     uint32_t _metricsRefused = 0;
+    size_t _offlineNodeLimit = (size_t)-1;
+    uint32_t _nodesForgotten = 0;
+    bool _forgetDue = false;     // a node went offline: looked at in the next poll()
     mq_time_t _rebirthHoldoff = 5000;
 
     // The nodes whose reorder window is open (positions in _nodes).

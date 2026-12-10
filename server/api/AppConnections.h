@@ -203,6 +203,7 @@ struct AppSparkplugHostInfo {
     uint32_t decodeFailures = 0;
     uint64_t rebirthsRequested = 0;
     uint64_t nodesRefused = 0, metricsRefused = 0;
+    uint64_t nodesForgotten = 0;           // offline nodes let go past sparkplug.offline-nodes-max
 };
 
 // One metric a node's births declared, with the last value of a number or a
@@ -509,6 +510,9 @@ public:
     // The most an edge node's replay window grows to, as values flow, when its
     // spec does not say (replay_window): sparkplug.replay-window-max.
     void replayWindowMax(size_t entries) { _replayWindowMax = entries < 4096 ? 4096 : entries; }
+    // The offline nodes a host remembers, at most (sparkplug.offline-nodes-max):
+    // past them, the one offline longest is let go.
+    void offlineNodesMax(size_t nodes) { _offlineNodesMax = nodes < 1 ? 1 : nodes; }
 
     // Opens what was kept, and starts the thread.
     bool start(std::string& error);
@@ -629,6 +633,7 @@ private:
     long long _journalAfterMs = 5000;
     size_t _outboxMemory = (size_t)64 << 20;
     size_t _replayWindowMax = (size_t)1 << 20;
+    size_t _offlineNodesMax = (size_t)1 << 20;
     std::function<bool()> _overloaded;
     std::function<void(uint64_t)> _overloadRefused;
     std::function<bool(ThisServer&)> _thisServer;

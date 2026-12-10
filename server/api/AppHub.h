@@ -222,6 +222,12 @@ struct AppHubConfig {
     // PUBACK no longer waits for the disk. syncFull: 0 - every one written
     // at once, the PUBACK after it, as a power cut must lose nothing.
     uint32_t writeAfterMs = 5000;
+    // The file written at most once in this many ms, what changed meanwhile
+    // written together (GroupStore::batchMs): a commit rewrites every page it
+    // touches, so one a message wrote ten times its bytes. 0: each change
+    // as soon as it is due. -1: 200, or 0 with syncFull - where a QoS 1/2
+    // publisher's PUBACK waits for the write.
+    int64_t writeBatchMs = -1;
 };
 
 struct AppHubStatus {

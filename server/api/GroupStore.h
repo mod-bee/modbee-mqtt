@@ -19,8 +19,10 @@
 // message taken, a message acknowledged); a writer thread commits them to
 // <directory>/groups.db in batches, one transaction each, and the hub's shards
 // are woken after each so a QoS 1 or 2 publisher's PUBACK, held until its
-// message is on disk, goes. WAL mode survives the process being killed;
-// `sync: full` also the power going.
+// message is on disk, goes. A rollback journal, synced at each commit,
+// survives the process being killed and the power going (what was committed
+// stays, the file undamaged); `sync: full` writes every message at once, so a
+// power cut loses nothing a publisher was told was taken.
 //
 // PAST A GROUP'S MEMORY SHARE (on_full: keep) its newest messages are kept
 // here alone: put at once (no write-after wait - nothing else holds them),
@@ -55,7 +57,7 @@ struct sqlite3;
 
 struct GroupStoreConfig {
     std::string directory;       // groups.db in it
-    bool syncFull = false;       // fsync every commit (power-cut safe), not only WAL
+    bool syncFull = false;       // every message written at once (writeAfterMs 0 - AppHub's choice)
     // Messages waiting for the writer, in bytes, past which behind() is true:
     // the groups then take no more until it catches up (AppHub::take,
     // roomFor). Without a bound, a writer slower than the messages arriving
@@ -69,6 +71,13 @@ struct GroupStoreConfig {
     // most this much of what was not acknowledged. 0: every message at
     // once (syncFull's, where a power cut must lose nothing).
     uint32_t writeAfterMs = 5000;
+    // ONE COMMIT IN THIS MANY MILLISECONDS AT MOST, the changes meanwhile
+    // written together: each commit rewrites every page it touches, so one a
+    // message wrote several times its bytes (a dead group spilling to disk).
+    // What waits for it is held in memory meanwhile, as for writeAfterMs; a
+    // publisher whose acknowledgement waits for the disk waits this much
+    // longer at most. 0: each change as soon as it is due.
+    uint32_t batchMs = 200;
 };
 
 // A group as it was kept, and its messages, oldest first: read into memory
@@ -172,6 +181,7 @@ private:
     bool _quit = false;
     std::thread _writer;
     std::atomic<uint64_t> _committed{0};
+    std::chrono::steady_clock::time_point _lastCommit{};
     std::atomic<uint64_t> _commits{0}, _changes{0}, _failures{0};
 
     uint64_t queue(Change change);

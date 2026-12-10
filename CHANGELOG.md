@@ -13,6 +13,57 @@ minor version may change the API or the configuration, and says how here.
 
 ### Fixed
 
+- **A gateway's edge node costs a fraction of the CPU it did**: every pass of the managed connections' loop - up to
+  200 a second, busy or idle - asked each of an edge node's points whether a host had written to it, walked every
+  slot of each connection's send queue whether anything was in it or not, and opened a transaction on the outbox
+  file to confirm history when there was none. A gateway's broker with 12,000 points and its link took 2.5 % of a
+  core doing nothing and 3.5 % at 3,000 values a second (about 12 microseconds a value). The points are now asked
+  only when a command came, the queues' walks stop at the last message in them, and the file is touched only for
+  history that was sent; values given several at a time no longer search the ones before them. The same gateway
+  now takes 2.0 % at 3,000 values a second and 1.1 % idle (about 7 microseconds a value).
+- **Devices sign in faster**: checking a password did twice the hashing it needed - the key's padding was hashed
+  again for each of its 8,192 rounds - and a storm of 200 devices signing in at once to a gateway's broker on one
+  core waited up to 2.1 s (95th percentile). Each check now costs half, with the same stored passwords; the same
+  storm now waits 1.0 s, and 0.6 s over TLS where it waited 2.5 s.
+- **A Sparkplug host in the server no longer grows for ever with nodes that come and go**: it remembered every node
+  it ever saw - births, names, last values - so nodes coming back under new ids (a device that makes one up at
+  each start, a fleet replaced) took a gateway's broker 2.5 MB further every 200, never given back, until its
+  memory guard refused new connections. It now remembers at most `sparkplug: offline-nodes-max` offline nodes
+  (`--offline-nodes-max`, `MODBEE_SPARKPLUG_OFFLINE_NODES_MAX`; default a 64th of the server's memory at 16 kB a
+  node, at least 256) and lets go of the one offline longest past that - counted in `nodes_forgotten` on the
+  host's info and said in the log. An online node is never let go; one that comes back births again.
+
+- **A full server answers every connection promptly**: at its connection cap, a server told new clients it was
+  full (0x89, 3 at 3.1.1) through one spare slot a shard, and a client in it that had not sent its CONNECT yet
+  kept it for the whole connect timeout (10 s). Every other arrival then waited in the kernel's backlog with no
+  answer while the server sat idle: in a connection storm to 80,000, probes hung for 8 s and thousands of clients
+  saw their connection dropped with no reason. The spare slots are now a pool (`--max-refusing`,
+  `broker.max-refusing`; 32 a CPU), and a client in one has 2 s to send its CONNECT (`--refuse-timeout-ms`,
+  `broker.refuse-timeout-ms`). In the same storm no probe hung and every client turned away was told why; the
+  cap still holds exactly.
+- **A consumer group keeping its messages on disk wears the disk far less**: a group nobody read, keeping its
+  newest messages on disk past its memory share, wrote each one in a commit of its own, and the file wrote every
+  page twice (a write-ahead log, then the file) - 10.5 GB written for 2.1 GB kept; in a test at 4,000 messages a
+  second, 11 times the bytes it was given. The file is now written at most every 200 ms with what changed meanwhile
+  (`--write-batch-ms`, `sessions.write-batch-ms`; 0 with `sync: full`, where a publisher's acknowledgement waits
+  for the write), and with a rollback journal, so a page it adds is written once: 1.3 times the bytes the file
+  keeps while a group is filling its allowance, about 3 times what it was given once it is full and dropping its
+  oldest. The journal is synced at every commit, so a power cut leaves the file whole.
+- **Deleting retained messages through the API no longer kills a server held by its memory guard**:
+  `Admin.DeleteRetained` (`modbee-mqtt retained delete`, `DELETE /v1/retained`) listed every matching topic and
+  queued a deletion for each at once. A server held by its memory guard for its retained messages - just when an
+  operator reaches for this - was killed for the memory that took: 418,000 retained topics on a server given
+  400 MB. It now deletes them 4,096 at a time, the next once the last are gone from every shard; the same call
+  removed all 418,302 in about a second, the memory fell from 355 MB to 249 MB, the guard let go and devices
+  connected again, with no restart. While the guard holds, the admin logins - the file's own, and every enabled
+  admin in the login database - and the server's own connections still get in, and anyone's empty retained
+  message (a deletion) is taken.
+- **The Kafka pipe's log says what is true, once**: while Kafka could not be reached, the pipe logged "Kafka
+  cluster k answers - sending 9168 kept records again" about once a second, which it did not, and "Kafka could not
+  take records" every second as well. Records kept for Kafka are now said once when they are first sent again -
+  that Kafka can be reached, or that they are tried every 30 s until it takes them - "Kafka could not take
+  records" when it begins and then once a minute, and "Kafka takes records again" once, when a delivery
+  succeeds.
 - **An idle server holds only what it uses**: given half of a 31 GB host, a server with nobody connected held
   about 250 MB (330 MB with 8 shards), and one given 256 MB about 80 MB - too much for a panel with 1 or 2 GB.
   Each listener built a slot for every connection the server might take, the shards' mailboxes to each other were

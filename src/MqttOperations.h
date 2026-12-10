@@ -327,6 +327,7 @@ private:
     uint32_t _superseded = 0;
     uint32_t _refused = 0;
     uint32_t _concluded = 0;
+    size_t _live = 0;          // slots in use: every walk stops after the last of them
 
     // --- Re-entrancy ---
     //
