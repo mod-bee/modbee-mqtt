@@ -167,6 +167,7 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"group-disk-mb", 0, true, "what consumer groups past their memory share keep on disk together, MiB; past it a group drops its oldest (default auto: a tenth of the free space where sessions are kept, at most 4096; 0 nothing on disk)"},
         {"consume-opens", 0, true, "Consume streams opened a second, the whole server's (default auto: 100 a CPU; 0 no limit)"},
         {"consume-opens-per-client", 0, true, "Consume streams one client address may open a second (default auto: a fifth of consume-opens, at least 10)"},
+        {"large-calls", 0, true, "Sparkplug calls carrying an edge node's declarations (PutEdgeNode, GetEdgeNode, ListEdgeNodes, PutDevice, ListNodes) run at once; past it RESOURCE_EXHAUSTED with retry-after-ms (default auto: one a CPU, at least 2; 0 no limit)"},
         {"group-queue", 0, true, "messages a consumer group holds (default auto: an eighth of the memory, 3 kB each)"},
         {"api-batch-us", 0, true, "a Consume stream waits this long (us) for more deliveries before it writes (default 1000; 0: at once)"},
         {"write-after-ms", 0, true, "a group's message or an edge node's value is written once unconfirmed this long (default 5000; sync full: at once)"},
@@ -408,6 +409,9 @@ void renderMetrics(void* context, std::string& out) {
     family(out, "modbee_consume_opens_refused_total", "counter",
            "Consume streams refused at open for their rate (api.consume-opens, consume-opens-per-client).");
     sample(out, "modbee_consume_opens_refused_total", ApiServer::consumeOpensRefused());
+    family(out, "modbee_large_calls_refused_total", "counter",
+           "Sparkplug calls carrying an edge node's declarations refused while api.large-calls of them ran.");
+    sample(out, "modbee_large_calls_refused_total", ApiServer::largeCallsRefused());
 #endif
 #if defined(MODBEE_HAVE_KAFKA)
     if (sources.pipe) renderKafkaMetrics(sources.pipe->status(), out);
@@ -607,6 +611,10 @@ static bool sizeFromMachine(ServerConfig& file, Sized& z, std::string& error) {
                                                      std::to_string(file.api.consumeOpensPerClient) + "/s a client"
                                                : std::string("no limit"),
          autoOpens && autoOpensClient);
+    const bool autoLarge = file.api.largeCalls < 0;
+    if (autoLarge) file.api.largeCalls = std::max<long long>(2, (long long)z.cpus);
+    note("large calls at once", file.api.largeCalls ? std::to_string(file.api.largeCalls) : std::string("no limit"),
+         autoLarge);
     const bool autoBehind = file.sessions.writeBehindMb < 0;
     if (autoBehind) file.sessions.writeBehindMb = std::max<long long>(16, (long long)((B / 8) >> 20));
     note("write-behind", std::to_string(file.sessions.writeBehindMb) + " MB", autoBehind);
@@ -831,6 +839,7 @@ int cmdServe(int argc, char** argv) {
         !flag("group-disk-mb", 0, 0, 1LL << 30, file.api.groupDiskMb) ||
         !flag("consume-opens", 0, 0, 100000000, file.api.consumeOpens) ||
         !flag("consume-opens-per-client", 0, 0, 100000000, file.api.consumeOpensPerClient) ||
+        !flag("large-calls", 0, 0, 100000, file.api.largeCalls) ||
         !flag("api-batch-us", 1000, 0, 100000, file.api.batchUs) ||
         !flag("write-after-ms", 5000, 0, 3600000, file.sessions.writeAfterMs) ||
         !flag("write-batch-ms", 1000, 0, 60000, file.sessions.writeBatchMs) ||
@@ -1348,6 +1357,7 @@ int cmdServe(int argc, char** argv) {
         c.memoryQuotaBytes = file.api.memoryMb > 0 ? (size_t)file.api.memoryMb << 20 : 0;
         c.consumeOpensPerSecond = (uint32_t)std::max<long long>(0, file.api.consumeOpens);
         c.consumeOpensPerClient = (uint32_t)std::max<long long>(0, file.api.consumeOpensPerClient);
+        c.largeCalls = (uint32_t)std::max<long long>(0, file.api.largeCalls);
         c.sendGatherMicros = (uint32_t)file.api.batchUs;
         std::string why;
         if (!read) why = "api: a tls file could not be read";

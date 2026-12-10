@@ -1728,4 +1728,7 @@ message StatsReply {
   uint64 groups_disk_bytes = 44;
   uint64 groups_disk_limit = 45;
   uint64 groups_dropped_oldest = 46;
+  // Sparkplug calls that carry an edge node's declarations, refused because api.large-calls of them were running
+  // (answered RESOURCE_EXHAUSTED with "retry-after-ms").
+  uint64 large_calls_refused = 47;
 }

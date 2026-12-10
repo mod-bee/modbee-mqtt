@@ -11,6 +11,19 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A gateway's broker comes back in seconds after it is killed, however its core asks**: a core that polled
+  `ListEdgeNodes` while it put its two edge nodes of 12,000 points again could have ten or more of those replies,
+  each of every declaration, built at once on a single CPU. Each was tens of thousands of small allocations, all
+  waiting on the allocator's lock; none finished before its caller gave up and asked again, so the CPU stayed taken
+  for one to two minutes, the memory guard tripped, and `PutEdgeNode` and `SetValues` ran out their deadlines - in
+  about half the restarts. Calls that carry an edge node's declarations (`PutEdgeNode`, `GetEdgeNode`,
+  `ListEdgeNodes`, `PutDevice`, `ListNodes`) now run at most `api.large-calls` at once (`--large-calls`,
+  `MODBEE_API_LARGE_CALLS`; one a CPU, at least 2, said at start-up; 0 no limit). One more is answered at once
+  `RESOURCE_EXHAUSTED` with `retry-after-ms`, counted in `Admin.Stats` `large_calls_refused` and
+  `modbee_large_calls_refused_total`, and a call whose caller has already given up is not started.
+
 ## [0.1.26]
 
 The server proven at its limits, at real scale and in a quick gate. A consumer group keeping its messages on disk

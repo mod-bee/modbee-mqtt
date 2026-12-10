@@ -1124,6 +1124,7 @@ bool loadServerConfig(const std::string& yamlText, const ConfigSource& source,
     api.integer("group-disk-mb", out.api.groupDiskMb, -1, 1LL << 30);
     api.integer("consume-opens", out.api.consumeOpens, -1, 100000000);
     api.integer("consume-opens-per-client", out.api.consumeOpensPerClient, -1, 100000000);
+    api.integer("large-calls", out.api.largeCalls, -1, 100000);
     api.integer("batch-us", out.api.batchUs, 0, 100000);
     api.text("state-directory", out.api.stateDirectory);
     api.flag("rest", out.api.rest);

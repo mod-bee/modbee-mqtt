@@ -532,6 +532,11 @@ struct ApiSection {
     // (its address): past them an open is answered RESOURCE_EXHAUSTED, to
     // come back later. -1: 100 a CPU, and a fifth of that a client; 0: no limit.
     long long consumeOpens = -1, consumeOpensPerClient = -1;
+    // Sparkplug calls that carry an edge node's declarations (PutEdgeNode,
+    // GetEdgeNode, ListEdgeNodes, PutDevice, ListNodes) run at once; past it a
+    // call is answered RESOURCE_EXHAUSTED with when to come back. -1: one a CPU,
+    // at least 2; 0: no limit.
+    long long largeCalls = -1;
     long long batchUs = 1000;            // a Consume stream's sender waits this long (us) for more before it writes
     std::string stateDirectory = "/var/lib/modbee";   // managed connections are kept here
     // The REST surface, /v1/..., on the metrics listener: off a loopback

@@ -159,6 +159,87 @@ OpenAdmission& openAdmission() {
 
 uint64_t consumeOpensRefused() { return openAdmission().refused(); }
 
+// CALLS THAT CARRY AN EDGE NODE'S DECLARATIONS, A FEW AT A TIME. A reply or a
+// request with tens of thousands of declarations is as many small objects to
+// make, copy and free. A core polling ListEdgeNodes while its two edge nodes
+// of 12,000 points were put again, on a gateway's single CPU, had ten or more
+// of them building at once: every one waiting on the allocator's lock, none
+// finishing before its client gave up and asked again, the CPU taken for
+// minutes and the memory guard tripped, while PutEdgeNode waited 40 s for its
+// turn. At most `limit` run at once; past it, RESOURCE_EXHAUSTED at once, with
+// a retry hint (trailing metadata "retry-after-ms") from how long they take.
+class LargeCalls {
+public:
+    void configure(uint32_t limit) {
+        std::lock_guard<std::mutex> guard(_lock);
+        _limit = limit;
+    }
+
+    // True: admitted, and leave() is owed. False: refused, `retryMs` the hint.
+    bool enter(uint32_t& retryMs) {
+        std::lock_guard<std::mutex> guard(_lock);
+        if (_limit == 0 || _running < _limit) {
+            _running++;
+            return true;
+        }
+        // About when one running now is done: the recent average, at least 20 ms.
+        retryMs = (uint32_t)std::min<double>(5000.0, std::max(20.0, _averageMs));
+        _refused++;
+        return false;
+    }
+
+    void leave(std::chrono::steady_clock::time_point began) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+        std::lock_guard<std::mutex> guard(_lock);
+        if (_running > 0) _running--;
+        _averageMs = _averageMs <= 0 ? ms : _averageMs * 0.8 + ms * 0.2;
+    }
+
+    uint64_t refused() const { return _refused.load(); }
+
+private:
+    std::mutex _lock;
+    uint32_t _limit = 0, _running = 0;
+    double _averageMs = 0;
+    std::atomic<uint64_t> _refused{0};
+};
+
+LargeCalls& largeCalls() {
+    static LargeCalls calls;
+    return calls;
+}
+
+// A large call's reactor: admitted, it holds its place until the call is
+// done - its reply written, not only made.
+class LargeCallReactor final : public grpc::ServerUnaryReactor {
+public:
+    // False: answered already - refused with its retry hint, or its caller gone.
+    bool admit(grpc::CallbackServerContext* context) {
+        if (context->IsCancelled()) {
+            Finish(grpc::Status(grpc::StatusCode::CANCELLED, "the caller gave up before it was answered"));
+            return false;
+        }
+        uint32_t retryMs = 0;
+        if (!largeCalls().enter(retryMs)) {
+            context->AddTrailingMetadata("retry-after-ms", std::to_string(retryMs));
+            Finish(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
+                                "busy with other calls that carry an edge node's declarations (api.large-calls): "
+                                "send again in " + std::to_string(retryMs) + " ms"));
+            return false;
+        }
+        _in = true;
+        return true;
+    }
+    void OnDone() override {
+        if (_in) largeCalls().leave(_began);
+        delete this;
+    }
+
+private:
+    std::chrono::steady_clock::time_point _began = std::chrono::steady_clock::now();
+    bool _in = false;
+};
+
 // A client's address without its port: "ipv4:10.0.0.7:51234" is "ipv4:10.0.0.7".
 std::string clientAddressOf(const std::string& peer) {
     const size_t colon = peer.rfind(':');
@@ -1455,6 +1536,7 @@ public:
             reply->set_groups_dropped_oldest(h.droppedOldest);
         }
         reply->set_consume_opens_refused(consumeOpensRefused());
+        reply->set_large_calls_refused(largeCalls().refused());
         done(grpc::Status::OK);
     }
 
@@ -3159,8 +3241,8 @@ public:
 
     grpc::ServerUnaryReactor* PutEdgeNode(grpc::CallbackServerContext* context, const v1::SparkplugEdgeNodeSpec* request,
                                           v1::SparkplugEdgeNodeInfo* reply) override {
-        grpc::ServerUnaryReactor* reactor = context->DefaultReactor();
-        if (!ready(context, reactor)) return reactor;
+        LargeCallReactor* reactor = new LargeCallReactor();
+        if (!ready(context, reactor) || !reactor->admit(context)) return reactor;
         AppSparkplugEdgeNodeSpec spec;
         spec.id = request->id();
         spec.connection = request->connection();
@@ -3199,8 +3281,8 @@ public:
 
     grpc::ServerUnaryReactor* GetEdgeNode(grpc::CallbackServerContext* context, const v1::SparkplugEdgeNodeRef* request,
                                           v1::SparkplugEdgeNodeInfo* reply) override {
-        grpc::ServerUnaryReactor* reactor = context->DefaultReactor();
-        if (!ready(context, reactor)) return reactor;
+        LargeCallReactor* reactor = new LargeCallReactor();
+        if (!ready(context, reactor) || !reactor->admit(context)) return reactor;
         AppSparkplugEdgeNodeInfo info;
         if (!_connections->getEdgeNode(request->id(), info)) {
             reactor->Finish(grpc::Status(grpc::StatusCode::NOT_FOUND, "no edge node \"" + request->id() + "\""));
@@ -3213,8 +3295,8 @@ public:
 
     grpc::ServerUnaryReactor* ListEdgeNodes(grpc::CallbackServerContext* context, const v1::Empty*,
                                             v1::SparkplugEdgeNodeList* reply) override {
-        grpc::ServerUnaryReactor* reactor = context->DefaultReactor();
-        if (!ready(context, reactor)) return reactor;
+        LargeCallReactor* reactor = new LargeCallReactor();
+        if (!ready(context, reactor) || !reactor->admit(context)) return reactor;
         for (const AppSparkplugEdgeNodeInfo& info : _connections->edgeNodes()) edgeInfoTo(info, *reply->add_edge_nodes());
         reactor->Finish(grpc::Status::OK);
         return reactor;
@@ -3390,8 +3472,8 @@ public:
 
     grpc::ServerUnaryReactor* PutDevice(grpc::CallbackServerContext* context, const v1::SparkplugDeviceSpec* request,
                                         v1::SparkplugDeviceInfo* reply) override {
-        grpc::ServerUnaryReactor* reactor = context->DefaultReactor();
-        if (!ready(context, reactor)) return reactor;
+        LargeCallReactor* reactor = new LargeCallReactor();
+        if (!ready(context, reactor) || !reactor->admit(context)) return reactor;
         std::vector<AppSparkplugMetricDeclaration> metrics;
         std::vector<AppSparkplugTemplateDefinition> templates;
         std::string error;
@@ -3550,8 +3632,8 @@ public:
 
     grpc::ServerUnaryReactor* ListNodes(grpc::CallbackServerContext* context, const v1::SparkplugNodesRequest* request,
                                         v1::SparkplugNodesReply* reply) override {
-        grpc::ServerUnaryReactor* reactor = context->DefaultReactor();
-        if (!ready(context, reactor)) return reactor;
+        LargeCallReactor* reactor = new LargeCallReactor();
+        if (!ready(context, reactor) || !reactor->admit(context)) return reactor;
         std::vector<AppSparkplugNodeInfo> nodes;
         std::string error;
         if (!_connections->nodes(request->host(), request->group(), request->node(), nodes, error)) {
@@ -3903,6 +3985,7 @@ ApiServer::ApiServer() : _impl(new Impl()) {}
 ApiServer::~ApiServer() { stop(); }
 
 uint64_t ApiServer::consumeOpensRefused() { return openAdmission().refused(); }
+uint64_t ApiServer::largeCallsRefused() { return largeCalls().refused(); }
 
 bool ApiServer::start(const ApiServerConfig& config, const Services& services, std::string& error) {
     (void)thisRun();     // started now, not at the first Hello
@@ -3910,6 +3993,7 @@ bool ApiServer::start(const ApiServerConfig& config, const Services& services, s
     self.config = config;
     self.services = services;
     openAdmission().configure(config.consumeOpensPerSecond, config.consumeOpensPerClient);
+    largeCalls().configure(config.largeCalls);
     Authority* authority = services.authority;
     AppHub* messages = services.messages;
     AppConnections* connections = services.connections;

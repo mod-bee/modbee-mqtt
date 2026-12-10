@@ -54,6 +54,10 @@ struct ApiServerConfig {
     // address's; 0: no limit. Past one, an open is answered RESOURCE_EXHAUSTED
     // with a retry hint (trailing metadata "retry-after-ms").
     uint32_t consumeOpensPerSecond = 0, consumeOpensPerClient = 0;
+    // Sparkplug calls that carry an edge node's declarations (PutEdgeNode,
+    // GetEdgeNode, ListEdgeNodes, PutDevice, ListNodes) run at once (api.large-calls);
+    // past it, RESOURCE_EXHAUSTED with a retry hint ("retry-after-ms"). 0: no limit.
+    uint32_t largeCalls = 0;
     // How long a Consume stream's sender waits for more deliveries before it
     // writes (api.batch-us): those of that time go out in one write. 0: at once.
     uint32_t sendGatherMicros = 1000;
@@ -66,6 +70,8 @@ public:
 
     // Consume streams refused at open for their rate (ApiServerConfig::consumeOpensPerSecond).
     static uint64_t consumeOpensRefused();
+    // Large calls refused for others running (ApiServerConfig::largeCalls).
+    static uint64_t largeCallsRefused();
 
     // What it serves. None is owned; each outlives stop(). One left null has
     // its service say so: Authority without an authority (logins are the
