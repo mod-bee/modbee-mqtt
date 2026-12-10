@@ -36,6 +36,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <sstream>
+#include <string>
 #include <thread>
 
 namespace server_os {
@@ -305,6 +307,37 @@ bool containerMemory(unsigned long long& used, unsigned long long& limit) {
     }
 #endif
     used = limit = 0;
+    return false;
+}
+
+unsigned long long kernelListenBacklogLimit() {
+#if defined(__linux__)
+    std::ifstream file("/proc/sys/net/core/somaxconn");
+    unsigned long long n = 0;
+    if (file >> n) return n;
+#endif
+    return 0;
+}
+
+bool kernelListenDrops(unsigned long long& drops) {
+    drops = 0;
+#if defined(__linux__)
+    // Two lines per group: the names, then the values in the same order.
+    std::ifstream file("/proc/net/netstat");
+    std::string names, values;
+    while (std::getline(file, names) && std::getline(file, values)) {
+        if (names.compare(0, 7, "TcpExt:") != 0 || values.compare(0, 7, "TcpExt:") != 0) continue;
+        std::istringstream n(names), v(values);
+        std::string name, value;
+        while (n >> name && v >> value) {
+            if (name == "ListenDrops") {
+                drops = std::strtoull(value.c_str(), nullptr, 10);
+                return true;
+            }
+        }
+        return false;
+    }
+#endif
     return false;
 }
 

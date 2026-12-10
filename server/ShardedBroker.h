@@ -255,6 +255,13 @@ struct ShardedBrokerConfig {
     // added while it runs (changeListeners) up to it. 0: none.
     size_t listenerRoom = 0;
     std::vector<ShardedNamedListener> named;   // at the start
+    // THE LISTEN BACKLOG, each listening socket's: connections the kernel has
+    // completed and holds until a shard accepts them. Past it the kernel
+    // drops what arrives (counted in TcpExt ListenDrops) and the client sees
+    // a slow or failed connect, or its connection reset - never an answer.
+    // The kernel cuts it to its own limit (Linux net.core.somaxconn).
+    // 0: the connections a shard may hold.
+    size_t listenBacklog = 0;
     // THE SERVER'S OWN CONNECTIONS TO ITSELF (a Sparkplug host or edge node on
     // its own devices): a listener of their own on loopback, an ephemeral
     // port, taking this login only - up whatever the device listeners are,
@@ -446,6 +453,7 @@ private:
     std::atomic<uint32_t> _maxPacket{0};
     std::atomic<size_t> _maxQueued{0}, _maxQueuedBytes{0}, _maxQueuedBytesTotal{0};
     bool _everyShardListens = true;
+    size_t _listenBacklog = 0;           // set once, at start (ShardedBrokerConfig::listenBacklog)
     std::mutex _changeLock;                // one change of TLS or listeners at a time
     std::string _lastError;
     std::atomic<bool> _stopping{false};

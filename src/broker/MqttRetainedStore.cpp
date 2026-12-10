@@ -137,7 +137,7 @@ bool MqttRetainedStore::hasExpired(const MqttRetainedMessage& message, mq_time_t
     // milliseconds. Multiplying the interval up would overflow a 32-bit
     // millisecond count at 49.7 days, so the elapsed time is divided down
     // instead - which cannot overflow and loses at most a second.
-    const mq_time_t elapsedSeconds = mq_elapsed(message.storedAt, now) / 1000u;
+    const mq_time_t elapsedSeconds = mq_age(message.storedAt, now) / 1000u;
     return elapsedSeconds >= message.properties.expiryInterval;
 }
 
@@ -242,7 +242,7 @@ namespace {
 bool remainingExpiryOf(const MqttRetainedMessage& message, mq_time_t now,
                        uint32_t& remaining) {
     if (!message.properties.hasExpiry) return false;
-    const uint32_t waited = (uint32_t)(mq_elapsed(message.storedAt, now) / 1000u);
+    const uint32_t waited = (uint32_t)(mq_age(message.storedAt, now) / 1000u);
     remaining = waited >= message.properties.expiryInterval
                     ? 0 : message.properties.expiryInterval - waited;
     return true;

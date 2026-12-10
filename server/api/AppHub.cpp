@@ -569,12 +569,20 @@ bool AppHub::keep(Group& group, const std::shared_ptr<const AppMessage>& message
     if (canSpill(group) && !_store->behind()) {
         const uint64_t disk = GroupStore::diskCostOf(*message);
         const uint64_t limit = diskLimitOf(group);
-        bool room = disk <= limit;
+        // ITS ALIAS TABLES COUNT TOO, each once: what the file holds of them
+        // for this group, and the one this message brings if new. Not
+        // counted, they grew the file past the allowance - for ever while a
+        // member held an old message. They go from the file with the last
+        // message that names them, a commit after it is dropped.
+        uint64_t names = 0, allNames = 0;
+        _store->namesBytes(group.name, group.connection, message.get(), names, allNames);
+        bool room = disk + names <= limit;
         // Its oldest go until it has room: the oldest not yet sent in memory
         // (and then the disk's oldest counted in memory in its place), else
         // the disk's own oldest. What every group keeps together is over the
         // cap with none of it this group's: it cannot make room by itself.
-        while (room && (group.diskBytes + disk > limit || _diskBytes + disk > _config.maxDiskBytes)) {
+        while (room && (group.diskBytes + names + disk > limit ||
+                        _diskBytes + allNames + disk > _config.maxDiskBytes)) {
             if (group.onDisk() == 0) {
                 room = false;
                 break;
@@ -1479,6 +1487,12 @@ std::vector<AppGroupInfo> AppHub::groups() const {
         info.queuedBytes = group.queuedBytes;
         info.onDisk = group.onDisk();
         info.diskBytes = group.diskBytes;
+        if (_store) {
+            // Its alias tables in the file too, as its allowance counts them.
+            uint64_t names = 0, all = 0;
+            _store->namesBytes(group.name, group.connection, nullptr, names, all);
+            info.diskBytes += names;
+        }
         info.diskLimit = diskLimitOf(group);
         info.droppedOldest = group.droppedOldest;
         info.onFull = group.options.onFull;
@@ -1536,6 +1550,11 @@ AppHubStatus AppHub::status() const {
         out.heldBytes = _heldBytes;
         out.onDisk = _onDisk;
         out.diskBytes = _diskBytes;
+    }
+    if (_store) {
+        uint64_t names = 0, all = 0;
+        _store->namesBytes(std::string(), std::string(), nullptr, names, all);
+        out.diskBytes += all;
     }
     out.heldBytesLimit = _config.maxHeldBytes;
     out.diskBytesLimit = _store ? _config.maxDiskBytes : 0;

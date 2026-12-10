@@ -1270,6 +1270,7 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
     const bool everyShardListens = false;
 #endif
     _everyShardListens = everyShardListens;
+    _listenBacklog = config.listenBacklog;
     uint16_t port = config.port;
     uint16_t tlsPort = config.tls.port;
     uint16_t internalPort = 0;
@@ -1286,6 +1287,7 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
         if (config.plain && listens) {
             s.listener.configure(config.address.c_str(), port, pool);
             s.listener.setReusePort(count > 1);
+            s.listener.setBacklog(config.listenBacklog);
             if (!s.listener.begin()) {
                 return abandon("shard " + std::to_string(s.index) + ": " + s.listener.lastError());
             }
@@ -1306,6 +1308,7 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
             const std::string& address = tls.address.empty() ? config.address : tls.address;
             s.tlsListener.configure(address.c_str(), tlsPort, pool);
             s.tlsListener.setReusePort(count > 1);
+            s.tlsListener.setBacklog(config.listenBacklog);
             if (s.index == 0) {
                 if (!tls.certificateFile.empty()) {
                     s.tlsListener.useCertificateFile(tls.certificateFile.c_str(), tls.keyFile.c_str());
@@ -1652,8 +1655,9 @@ bool ShardedBroker::openSockets(uint16_t port, const std::string& address, std::
     bound = port;
     for (size_t i = 0; i < _shards.size(); i++) {
         if (!_everyShardListens && i != 0) continue;
-        const size_t pool = roomOf(_shards[i]->config);
-        sockets[i] = mq_socket::openListeningSocket(address, bound, _shards.size() > 1, (int)pool + 1, bound, error);
+        const size_t backlog = _listenBacklog != 0 ? _listenBacklog : roomOf(_shards[i]->config) + 1;
+        sockets[i] = mq_socket::openListeningSocket(address, bound, _shards.size() > 1,
+                                                    backlog > 0x7FFFFFFF ? 0x7FFFFFFF : (int)backlog, bound, error);
         if (sockets[i] < 0) {
             for (int opened : sockets) {
                 if (opened >= 0) MQ_CLOSE(opened);

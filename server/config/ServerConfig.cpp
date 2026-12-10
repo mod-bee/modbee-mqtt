@@ -543,6 +543,7 @@ void readBroker(Loader& loader, Section broker, BrokerSection& out) {
     broker.integer("max-connecting", out.maxConnecting, 1, 10000000);
     broker.integer("max-refusing", out.maxRefusing, 1, 1000000);
     broker.integer("refuse-timeout-ms", out.refuseTimeoutMs, 100, 300000);
+    broker.integer("listen-backlog", out.listenBacklog, 16, 1000000000);
     broker.integer("receive-maximum", out.receiveMaximum, 1, 65535);
     broker.integer("topic-alias-maximum", out.topicAliasMaximum, 0, MQTT_MAX_ALIASES);
     broker.integer("max-sessions", out.maxSessions, 0, 100000000);

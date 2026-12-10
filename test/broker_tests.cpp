@@ -35,12 +35,13 @@ struct Bench {
     std::vector<std::function<void()>> others;
     bool started = false;
 
-    explicit Bench(bool logins = false) {
+    explicit Bench(bool logins = false, const std::function<void(MqttBrokerConfig&)>& tune = nullptr) {
         config.maxConnections = 32;
         config.maxSessions = 64;
         config.receiveBufferSize = 300000;
         config.transmitBufferSize = 300000;
         config.maximumPacketSize = 300000;
+        if (tune) tune(config);
         listener.configure("127.0.0.1", 0, config.maxConnections);
         started = listener.begin();
         broker.begin(config);
@@ -428,6 +429,87 @@ void malformed() {
     ok(clients.connected(*fine), "and goes on serving others");
 }
 
+// --- A clock that moves on every reading ---
+//
+// A pass reads the clock once, as `now`, and what it does next stamps with a
+// fresh reading. On this clock every reading is later than the one before, so
+// each of those stamps is ahead of the `now` it is then compared with - the
+// case a real clock meets whenever a pass takes a millisecond or more.
+mq_time_t g_steppingAt = 0;
+mq_time_t g_steppingBy = 1;
+mq_time_t steppingMillis() { return g_steppingAt += g_steppingBy; }
+
+struct SteppingClock {
+    SteppingClock() {
+        g_steppingAt = 100000;
+        g_steppingBy = 1;
+        mq_setClockSource(&steppingMillis, nullptr);
+    }
+    ~SteppingClock() { mq_resetClockSource(); }
+};
+
+// The broker as the server runs it: event-driven, from a persistent set.
+// False where the platform has none.
+bool eventDriven(Bench& bench, MqttPollSet& set) {
+    if (!set.beginPersistent()) return false;
+    bench.broker.useReadiness(set);
+    return true;
+}
+
+void stampsAfterNow() {
+    section("regression: a stamp taken during a pass is not read as 49 days old");
+    // Readings go by hundreds a second on this clock; an hour's connect
+    // timeout is what keeps it out of the way.
+    const auto patient = [](MqttBrokerConfig& c) { c.connectTimeoutMs = 3600000u; };
+    {
+        SteppingClock clock;
+        MqttPollSet set;
+        Bench bench(false, patient);
+        if (!eventDriven(bench, set)) {
+            ok(true, "  (no persistent readiness set on this platform: skipped)");
+            return;
+        }
+        Raw raw(bench);
+        Raw::Packet ack;
+        ok(raw.open(), "a connection is accepted and has not sent its CONNECT yet");
+        ok(!raw.closed(300), "  the sweeps that follow leave it open");
+        ok(raw.connect("early", true, 0, 0, ack) && ack.reasonCode == 0, "  its CONNECT is answered with a CONNACK");
+    }
+    {
+        SteppingClock clock;
+        MqttPollSet set;
+        Bench bench(false, patient);
+        if (!eventDriven(bench, set)) return;
+        Raw keeper(bench);
+        Raw::Packet ack;
+        keeper.open();
+        ok(keeper.connect("keeper", true, 0, 0, ack), "a publisher connects");
+        // A second per reading: the housekeeping that sweeps retained
+        // messages runs on every pass, the one that stores this among them.
+        g_steppingBy = 1000;
+        const std::string topic = "plant/setpoint", payload = "42";
+        MqttPacket p;
+        p.header.type = MQ_PKT_PUBLISH;
+        p.publish.topic = span(topic);
+        p.publish.payload = span(payload);
+        p.publish.qos = MQ_QOS_1;
+        p.publish.retain = true;
+        p.publish.packetId = 7;
+        MQ_PROPERTIES(p, p.publish).messageExpiryInterval = 30u * 86400u;
+        MQ_PROPERTIES(p, p.publish).markPresent(MQ_PROP_MESSAGE_EXPIRY_INTERVAL);
+        Raw::Packet puback;
+        ok(keeper.send(p) && keeper.next(MQ_PKT_PUBACK, puback) && puback.reasonCode < 0x80,
+           "  it stores a retained message that expires in 30 days");
+        g_steppingBy = 1;
+        Raw late(bench);
+        late.open();
+        Raw::Packet got;
+        ok(late.connect("late", true, 0, 0, ack) && late.subscribe("plant/#", MQ_QOS_1, 1) &&
+               late.next(MQ_PKT_PUBLISH, got) && got.payload == payload,
+           "  a subscriber that comes later still gets it");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -442,5 +524,6 @@ int main() {
     noMatchingSubscribers();
     keepAlive();
     malformed();
+    stampsAfterNow();
     return check::report("broker_tests");
 }

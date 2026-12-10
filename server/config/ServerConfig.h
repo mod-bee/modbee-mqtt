@@ -109,6 +109,14 @@ struct BrokerSection {
     // it is closed: a client slow to sign in never holds up the answers to
     // the rest. Never more than connect-timeout.
     long long refuseTimeoutMs = 2000;
+    // THE LISTEN BACKLOG: connections the kernel holds completed for each
+    // listening socket until the server accepts them - the rest of a
+    // connection storm waits there while the server answers those before it.
+    // Past it the kernel drops new ones, and the clients see a slow connect
+    // or a reset, never a reason. The kernel cuts it to its own limit (Linux
+    // net.core.somaxconn), and a value it cuts is said at the start. Auto
+    // (-1): every connection the server may hold.
+    long long listenBacklog = -1;
     // QoS 1 and 2 PUBLISHes a client may have unacknowledged towards us, stated
     // in CONNACK and enforced (0x93). 1024: on a server of several shards an
     // acknowledgement waits for the others, so a client pipelining a burst

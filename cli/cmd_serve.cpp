@@ -135,6 +135,7 @@ const std::vector<ArgSpec>& serveSpecs() {
         {"max-connecting", 0, true, "connections taken but not yet answered at once - TLS, CONNECT, an authority's answer; the rest wait (default auto: 256 a CPU)"},
         {"max-refusing", 0, true, "connections told the server is full (0x89) at once, while it is full (default auto: 32 a CPU)"},
         {"refuse-timeout-ms", 0, true, "milliseconds a connection arriving while the server is full has to send its CONNECT and be told so (default 2000)"},
+        {"listen-backlog", 0, true, "connections the kernel holds for each listener until the server takes them; past it the kernel drops them (default auto: every connection the server may hold, cut to the kernel's net.core.somaxconn)"},
         {"max-connect-rate", 0, true, "a fixed cap on new connections a second as well, whole server; the rest wait (default 0: none, paced by load)"},
         {"receive-maximum", 0, true, "QoS 1/2 publishes a client may have unacknowledged (default 1024)"},
         {"topic-alias-maximum", 0, true, "topic aliases a client may use, 0 none (default 64, at most 256)"},
@@ -372,6 +373,13 @@ void renderMetrics(void* context, std::string& out) {
     MetricsSources& sources = *static_cast<MetricsSources*>(context);
     renderBrokerMetrics(sources.server->status(), out);
     renderMemoryMetrics(sources, out);
+    unsigned long long listenDrops = 0;
+    if (server_os::kernelListenDrops(listenDrops)) {
+        family(out, "modbee_kernel_listen_drops_total", "counter",
+               "Connections the kernel dropped before they were taken, a listen backlog full (every listener in "
+               "this network namespace; listen-backlog, net.core.somaxconn).");
+        sample(out, "modbee_kernel_listen_drops_total", listenDrops);
+    }
 #if defined(MODBEE_HAVE_APP_API)
     if (sources.connections) renderConnectionMetrics(*sources.connections, out);
     if (sources.hub) {
@@ -524,6 +532,30 @@ static bool sizeFromMachine(ServerConfig& file, Sized& z, std::string& error) {
     const bool autoRefusing = b.maxRefusing < 0;
     if (autoRefusing) b.maxRefusing = clamp(32ull * z.cpus, 32, 4096);
     note("refused at once", std::to_string(b.maxRefusing), autoRefusing);
+    // WAITING TO BE TAKEN, in the kernel: a storm past what the server answers
+    // at once waits there, completed, rather than being dropped - every
+    // connection the server may hold, as many as the kernel allows. Cut to
+    // the kernel's limit without a word otherwise, so said here: a backlog of
+    // 128 (a C library's constant once cut it) dropped hundreds of thousands
+    // of SYNs and handshakes in one storm, and reset clients mid-CONNECT.
+    const bool autoBacklog = b.listenBacklog < 0;
+    if (autoBacklog) {
+        b.listenBacklog = clamp((unsigned long long)b.maxConnections + (unsigned long long)b.maxListenerConnections +
+                                    (unsigned long long)b.maxRefusing, 16, 1000000000);
+    }
+    const unsigned long long kernelBacklog = server_os::kernelListenBacklogLimit();
+    if (kernelBacklog != 0 && (unsigned long long)b.listenBacklog > kernelBacklog) {
+        if (!autoBacklog) {
+            z.warnings.push_back("listen-backlog " + std::to_string(b.listenBacklog) + ": the kernel holds at most " +
+                                 std::to_string(kernelBacklog) +
+                                 " waiting connections a listener (net.core.somaxconn) - raise it "
+                                 "(sysctl net.core.somaxconn, --sysctl in Docker) to have more");
+        }
+        note("waiting to be taken", std::to_string(kernelBacklog) + " a listener (the kernel's net.core.somaxconn)",
+             autoBacklog);
+    } else {
+        note("waiting to be taken", std::to_string(b.listenBacklog) + " a listener", autoBacklog);
+    }
     if (b.maxConnectRate > 0) note("connect rate", std::to_string(b.maxConnectRate) + "/s", false);
     // Retained: every shard holds every slot (216 bytes each), plus the message.
     const bool autoRetained = b.maxRetained < 0;
@@ -772,6 +804,7 @@ int cmdServe(int argc, char** argv) {
         !flag("max-connecting", 0, 1, 10000000, b.maxConnecting) ||
         !flag("max-refusing", 0, 1, 1000000, b.maxRefusing) ||
         !flag("refuse-timeout-ms", 2000, 100, 300000, b.refuseTimeoutMs) ||
+        !flag("listen-backlog", 0, 16, 1000000000, b.listenBacklog) ||
         !flag("receive-maximum", 1024, 1, 65535, b.receiveMaximum) ||
         !flag("topic-alias-maximum", 64, 0, MQTT_MAX_ALIASES, b.topicAliasMaximum) ||
         !flag("max-sessions", 0, 0, 100000000, b.maxSessions) ||
@@ -1005,6 +1038,7 @@ int cmdServe(int argc, char** argv) {
     config.broker.connectTimeoutMs = (mq_time_t)(b.connectTimeout * 1000);
     config.broker.refuseSlots = (size_t)((b.maxRefusing + (long long)count - 1) / (long long)count);
     config.broker.refuseConnectTimeoutMs = (mq_time_t)b.refuseTimeoutMs;
+    config.listenBacklog = (size_t)b.listenBacklog;
     config.broker.serverKeepAliveMaximum = (uint16_t)b.maxKeepAlive;
     config.broker.maxRetained = b.maxRetained;
     config.broker.reserveUpFront = args.has("reserve-up-front");
@@ -1568,6 +1602,18 @@ int cmdServe(int argc, char** argv) {
     mq_time_t lastGuardTrim = started - 5000;
 #endif
     uint64_t refusedBefore = 0;
+    // CONNECTIONS THE KERNEL DROPPED, never seen by the server: a listen
+    // backlog full. Their clients see a slow connect or a reset and no
+    // reason, so the server says it - the first at once, then at most a line
+    // a minute while it goes on.
+    unsigned long long dropsSeen = 0, dropsSaid = 0;
+    const bool dropsKnown = server_os::kernelListenDrops(dropsSeen);
+    const unsigned long long backlogHeld =
+        server_os::kernelListenBacklogLimit() != 0 &&
+                (unsigned long long)b.listenBacklog > server_os::kernelListenBacklogLimit()
+            ? server_os::kernelListenBacklogLimit() : (unsigned long long)b.listenBacklog;
+    dropsSaid = dropsSeen;
+    mq_time_t dropsCheckedAt = started, dropsSaidAt = started - 60000;
     while (!cliStopRequested()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         if (guardSettings.percent != 0) {
@@ -1642,6 +1688,20 @@ int cmdServe(int argc, char** argv) {
             if (mallinfo2().fordblks > ((size_t)64 << 20)) malloc_trim(0);
         }
 #endif
+        if (dropsKnown && mq_millis() - dropsCheckedAt >= 1000) {
+            dropsCheckedAt = mq_millis();
+            if (server_os::kernelListenDrops(dropsSeen) && dropsSeen > dropsSaid &&
+                mq_millis() - dropsSaidAt >= 60000) {
+                diagnostics::warning("server", "modbee-mqtt serve: the kernel dropped %llu connections before they were taken (a listen "
+                                     "backlog full - %llu a listener here; counted for every listener on this host "
+                                     "or container) - their clients saw a slow connect or a reset, not an answer. Raise "
+                                     "listen-backlog (and the kernel's net.core.somaxconn), or max-refusing to answer "
+                                     "more at once\n",
+                                     dropsSeen - dropsSaid, backlogHeld);
+                dropsSaid = dropsSeen;
+                dropsSaidAt = mq_millis();
+            }
+        }
         if (every > 0 && mq_millis() - lastStatus >= (mq_time_t)every * 1000) {
             lastStatus = mq_millis();
             const ShardedBrokerStatus s = server.status();

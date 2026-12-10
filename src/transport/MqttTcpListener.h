@@ -103,6 +103,12 @@ public:
     // begin() on the port simply fails, and says so.
     void setReusePort(bool reuse) { _reusePort = reuse; }
 
+    // The kernel's backlog for this socket: connections it holds completed
+    // until they are accepted; past it the kernel drops them. Set before
+    // begin(). 0: as many as the pool may hold. The kernel cuts it to its own
+    // limit (Linux net.core.somaxconn).
+    void setBacklog(size_t backlog) { _backlog = backlog; }
+
     bool begin() override;
     void end() override;
 
@@ -140,6 +146,7 @@ private:
     uint16_t _boundPort = 0;
     bool _reusePort = false;
     size_t _servingCapacity = 0;
+    size_t _backlog = 0;
     int _socket = -1;
     int _spare = -1;            // given up to refuse a connection when descriptors run out
     std::string _lastError;

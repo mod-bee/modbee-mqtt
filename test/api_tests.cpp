@@ -23,6 +23,10 @@
 #include "transport/MqttTlsTransport.h"
 #include "modbee/app/v1/app.grpc.pb.h"
 #include "modbee/sparkplug/v1/wire.pb.h"
+#include "sqlite3.h"
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 #include <zlib.h>
 #if defined(__GLIBC__)
@@ -2724,9 +2728,245 @@ void spillMemoryFlat() {
     fs::remove_all(dir, ignored);
 }
 
+// The consumer groups' writer thread: its CPU time (utime + stime, in clock
+// ticks) and how many times it went to sleep (voluntary context switches).
+// False where the system does not say.
+struct WriterWork {
+    long long ticks = 0, sleeps = 0;
+};
+
+bool writerWork(WriterWork& out) {
+#if defined(__linux__)
+    namespace fs = std::filesystem;
+    std::error_code error;
+    for (const fs::directory_entry& task : fs::directory_iterator("/proc/self/task", error)) {
+        std::FILE* f = std::fopen((task.path() / "comm").string().c_str(), "r");
+        if (f == nullptr) continue;
+        char comm[32] = {0};
+        const bool named = std::fgets(comm, sizeof comm, f) != nullptr && std::strncmp(comm, "mb-groups", 9) == 0;
+        std::fclose(f);
+        if (!named) continue;
+        f = std::fopen((task.path() / "stat").string().c_str(), "r");
+        if (f == nullptr) return false;
+        char line[1024] = {0};
+        const size_t n = std::fread(line, 1, sizeof line - 1, f);
+        std::fclose(f);
+        line[n] = 0;
+        const char* at = std::strrchr(line, ')');
+        if (at == nullptr) return false;
+        // After the name: state (field 3) ... utime (14), stime (15).
+        unsigned long long user = 0, system = 0;
+        if (std::sscanf(at + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &user, &system) != 2) {
+            return false;
+        }
+        out.ticks = (long long)(user + system);
+        f = std::fopen((task.path() / "status").string().c_str(), "r");
+        if (f == nullptr) return false;
+        char row[256];
+        out.sleeps = -1;
+        while (std::fgets(row, sizeof row, f) != nullptr) {
+            long long v = 0;
+            if (std::sscanf(row, "voluntary_ctxt_switches: %lld", &v) == 1) out.sleeps = v;
+        }
+        std::fclose(f);
+        return out.sleeps >= 0;
+    }
+#else
+    (void)out;
+#endif
+    return false;
+}
+
+// A MEMBER HOLDING MESSAGES IT NEVER ACKNOWLEDGES DOES NOT GROW THE FILE. A
+// Sparkplug host's alias table was written again every 16,384 messages of
+// its group and went only once the group's oldest message was older than
+// it: the 100 a hung member held kept every table written after them, and
+// the disk allowance did not count tables - the file grew 4 MB a minute at
+// 4,000 messages a second, for ever. A table now goes with the last message
+// that names it and counts against the allowance. And the writer is woken
+// for a commit, not for every message: it was, to look over everything
+// waiting each time - twice the CPU it had before.
+void spillBoundedWhileHeld() {
+    section("a group full on disk, its member holding 100 unacknowledged: the file stays within its allowance, "
+            "each alias table goes with the last message that names it");
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() /
+                         ("modbee-api-tests-held-" +
+                          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    const fs::path file = dir / "groups.db";
+    const auto tables = [&file](const char* sql) {
+        sqlite3* db = nullptr;
+        long long out = -1;
+        if (sqlite3_open_v2(file.string().c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+            sqlite3_busy_timeout(db, 5000);
+            sqlite3_stmt* s = nullptr;
+            if (sqlite3_prepare_v2(db, sql, -1, &s, nullptr) == SQLITE_OK && sqlite3_step(s) == SQLITE_ROW) {
+                out = sqlite3_column_int64(s, 0);
+            }
+            sqlite3_finalize(s);
+        }
+        sqlite3_close(db);
+        return out;
+    };
+    AppHubConfig config;
+    config.directory = dir.string();
+    // In memory 200 at most (written too after a while, for a restart);
+    // on disk past that, 4 MB.
+    config.maxQueued = 200;
+    config.maxHeldBytes = 4ull << 20;
+    config.maxDiskBytes = 4ull << 20;
+    const uint64_t allowance = config.maxDiskBytes;
+    // 40,000 messages at 4,000 a second (about 1.4 MB a second of rows, the
+    // allowance about 3 seconds of them) from 200 devices, each born again
+    // every 4,000.
+    const int kDevices = 200, kBirths = 10, kEach = 4000, kRate = 4000;
+    uint64_t fullAt = 0, largest = 0, atHalf = 0, diskBytes = 0, diskLimit = 0, dropped = 0, held = 0;
+    // Tables in the file no message there names.
+    const char* const kOrphans =
+        "SELECT count(*) FROM names WHERE id NOT IN (SELECT names FROM kept WHERE names IS NOT NULL)";
+    long long names = -1, orphans = -1, namesAfter = -1;
+    WriterWork before, after;
+    bool measured = false;
+    {
+        AppHub hub(config);
+        std::string error;
+        if (!hub.begin(1, error)) {
+            ok(false, "a hub keeping its groups on disk starts: " + error);
+            return;
+        }
+        struct Holder : AppConsumer {
+            std::atomic<uint64_t> got{0};
+            std::mutex lock;
+            std::vector<uint64_t> ids;
+            void deliver(uint64_t id, const AppMessage&, bool, bool) override {
+                got++;
+                std::lock_guard<std::mutex> guard(lock);
+                ids.push_back(id);
+            }
+        } holder;
+        AppConsumeOptions o;
+        o.group = "held";
+        o.filters = {"spBv1.0/#"};
+        o.connection = "link";
+        o.maxInFlight = 100;
+        AppHub::Member* member = hub.open(o, &holder, error, nullptr, nullptr);
+        if (member == nullptr) {
+            ok(false, "the member opens: " + error);
+            return;
+        }
+        std::vector<std::shared_ptr<const AppSparkplugNames>> table(kDevices);
+        // The writer names its thread as it starts.
+        for (int i = 0; i < 100 && !(measured = writerWork(before)); i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const auto start = std::chrono::steady_clock::now();
+        for (int n = 0; n < kBirths * kEach; n++) {
+            const int d = n % kDevices;
+            if (n % kEach == d) {
+                // A birth: the device's aliases, a table of its own from now.
+                std::shared_ptr<AppSparkplugNames> names(new AppSparkplugNames());
+                for (int k = 0; k < 20; k++) {
+                    AppSparkplugName one;
+                    one.alias = (uint64_t)k;
+                    one.name = "Line " + std::to_string(d) + "/Motor " + std::to_string(k) + "/Speed";
+                    one.datatype = 9;
+                    names->push_back(one);
+                }
+                table[(size_t)d] = names;
+            }
+            std::shared_ptr<AppMessage> m(new AppMessage());
+            m->topic = "spBv1.0/plant/DDATA/node-" + std::to_string(d / 10) + "/dev-" + std::to_string(d % 10);
+            m->payload = std::to_string(n) + std::string(200, 'x');
+            m->qos = 1;
+            m->sparkplugNames = table[(size_t)d];
+            hub.connectionMessage("link", m);
+            if (n % 40 == 39) {
+                std::this_thread::sleep_until(start + std::chrono::microseconds((long long)(n + 1) * 1000000 / kRate));
+            }
+            if (n % 10000 == 9999) {
+                for (const AppGroupInfo& g : hub.groups()) {
+                    if (g.group == "held" && g.droppedOldest > 0 && fullAt == 0) fullAt = (uint64_t)n;
+                }
+                std::error_code ignored;
+                if (fullAt != 0) largest = std::max<uint64_t>(largest, (uint64_t)fs::file_size(file, ignored));
+                if (n + 1 == kBirths * kEach / 2) atHalf = largest;
+            }
+        }
+        hub.flushStore(30000);
+        measured = measured && writerWork(after);
+        std::error_code ignored;
+        largest = std::max<uint64_t>(largest, (uint64_t)fs::file_size(file, ignored));
+        for (const AppGroupInfo& g : hub.groups()) {
+            if (g.group == "held") {
+                diskBytes = g.diskBytes;
+                diskLimit = g.diskLimit;
+                dropped = g.droppedOldest;
+            }
+        }
+        held = holder.got.load();
+        names = tables("SELECT count(*) FROM names");
+        orphans = tables(kOrphans);
+        // The member acknowledges what it held, and goes: the tables only
+        // those named stay - none of an earlier birth.
+        std::vector<uint64_t> ids;
+        {
+            std::lock_guard<std::mutex> guard(holder.lock);
+            ids.swap(holder.ids);
+        }
+        hub.ack(member, ids);
+        hub.close(member);
+        hub.flushStore(30000);
+        namesAfter = tables(kOrphans);
+    }
+    const double seconds = (double)(kBirths * kEach) / kRate;
+    std::printf("  %d messages of %d devices, %d births each; %llu held by the member, %llu oldest dropped\n",
+                kBirths * kEach, kDevices, kBirths, (unsigned long long)held, (unsigned long long)dropped);
+    std::printf("  file %.2f MB halfway, at most %.2f MB for an allowance of %.2f MB; the group counts %.2f MB of %.2f; %lld alias "
+                "tables in the file, %lld named by no message\n",
+                atHalf / 1048576.0, largest / 1048576.0, allowance / 1048576.0, diskBytes / 1048576.0, diskLimit / 1048576.0, names, orphans);
+    ok(fullAt != 0 && held == 100, "  full past its allowance, the member holding 100 it never acknowledges");
+    ok(fullAt != 0 && fullAt < (uint64_t)(kBirths * kEach / 2) && largest <= atHalf + allowance / 32,
+       "  full, the file grows no more (before: by every table written while the member held its messages)");
+    // What a commit adds before the next one drops as much: a second of
+    // messages here (write-batch-ms), about 300 bytes each on disk - two
+    // under a sanitizer, whose writer is several times slower.
+#if defined(MODBEE_TEST_ASAN)
+    const uint64_t kCommits = 2;
+#else
+    const uint64_t kCommits = 1;
+#endif
+    ok(largest <= allowance + kCommits * (uint64_t)kRate * 300,
+       "  and stays within its allowance and about a commit's worth of messages");
+    ok(diskBytes <= diskLimit, "  what the group counts on disk, its alias tables too, within its allowance");
+    ok(names > 0 && orphans == 0,
+       "  only the tables messages still name, the 100 held ones' among them (before: every table written since "
+       "them)");
+    ok(namesAfter == 0, "  acknowledged, the held ones' tables go with them");
+    if (measured && before.sleeps >= 0) {
+        const long long sleeps = after.sleeps - before.sleeps;
+#if defined(__linux__)
+        const long long tick = sysconf(_SC_CLK_TCK);
+#else
+        const long long tick = 100;    // not reached: writerWork() says nothing elsewhere
+#endif
+        std::printf("  the writer: %.1f%% of a core, %.2f microseconds a message; %lld sleeps (%.0f a second)\n",
+                    100.0 * (double)(after.ticks - before.ticks) / (double)tick / seconds,
+                    1e6 * (double)(after.ticks - before.ticks) / (double)tick / (kBirths * kEach), sleeps,
+                    (double)sleeps / seconds);
+        ok(sleeps <= (long long)(kBirths * kEach) / 20,
+           "  the writer woken for its commits, not for every message (before: about once a message)");
+    } else {
+        std::printf("  (the writer's work not measured: this system does not say)\n");
+    }
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
 int main() {
     spillWritesWhatItKeeps();
     spillMemoryFlat();
+    spillBoundedWhileHeld();
     Server server;
     helloAndToken(server);
     if (server.started) consumeAndPublish(server);

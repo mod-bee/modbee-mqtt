@@ -603,12 +603,17 @@ bool MqttTlsListener::begin() {
     // The pool is the right size because it is exactly how many this broker is
     // willing to serve; anything the pool cannot hold is refused deliberately,
     // in MQTT, with a reason - which is a different and far better thing than
-    // a TCP connection the kernel dropped. SOMAXCONN caps it, and the kernel
-    // clamps silently anyway, so asking for more than it allows is harmless.
-    const size_t pool = _servingCapacity + 1 > _pool.size() ? _servingCapacity + 1 : _pool.size();
+    // a TCP connection the kernel dropped. The kernel clamps it to what it
+    // allows, so asking for more is harmless. SOMAXCONN caps it except on
+    // Linux, where it is only the C library's constant (128 in musl) and the
+    // kernel's own limit (net.core.somaxconn) is the one that holds.
+    size_t pool = _servingCapacity + 1 > _pool.size() ? _servingCapacity + 1 : _pool.size();
+#if defined(MQTT_PLATFORM_HOST)
+    if (_backlog != 0) pool = _backlog;
+#endif
     int backlog = pool > 0x7FFFFFFF ? 0x7FFFFFFF : (int)pool;
     if (backlog < 16) backlog = 16;
-#if defined(SOMAXCONN)
+#if defined(SOMAXCONN) && !defined(__linux__)
     if (backlog > SOMAXCONN) backlog = SOMAXCONN;
 #endif
     if (::listen(_socket, backlog) != 0) {

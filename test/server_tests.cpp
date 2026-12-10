@@ -21,6 +21,19 @@
 #include "transport/MqttIdentity.h"
 #include "transport/MqttTlsTransport.h"
 
+#include "ServerOs.h"
+#include "transport/MqttSocketSupport.h"
+#if defined(__linux__)
+#include <dirent.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
+#endif
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -514,6 +527,95 @@ static void refusalsNeverWaitBehindASilentOne() {
     broker.stop();
 }
 
+#if defined(__linux__)
+// The backlog the kernel gave each listening socket of this process on
+// `port`: on a listener, TCP_INFO's tcpi_sacked is its limit.
+static std::vector<unsigned> listenBacklogsOn(uint16_t port) {
+    std::vector<unsigned> out;
+    DIR* dir = opendir("/proc/self/fd");
+    if (dir == nullptr) return out;
+    while (struct dirent* entry = readdir(dir)) {
+        const int fd = std::atoi(entry->d_name);
+        if (fd <= 2) continue;
+        int listening = 0;
+        socklen_t length = sizeof listening;
+        if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &length) != 0 || !listening) continue;
+        struct sockaddr_in address;
+        socklen_t addressLength = sizeof address;
+        if (getsockname(fd, (struct sockaddr*)&address, &addressLength) != 0 || address.sin_family != AF_INET ||
+            ntohs(address.sin_port) != port) {
+            continue;
+        }
+        struct tcp_info info;
+        socklen_t infoLength = sizeof info;
+        if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &infoLength) == 0) out.push_back(info.tcpi_sacked);
+    }
+    closedir(dir);
+    return out;
+}
+
+// A CONNECTION STORM WAITS IN THE KERNEL'S BACKLOG while the server answers
+// those before it. That backlog was cut to the C library's SOMAXCONN - 128 in
+// the static musl release build, on a kernel that allows 4096 - and past it
+// the kernel dropped handshakes: in a storm of 80,000 against a cap of
+// 30,840, hundreds of thousands, and clients that had sent their CONNECT were
+// reset without an answer, the server never having seen them. Now it is as
+// asked (listen-backlog), cut only by the kernel's own limit, and what the
+// kernel drops is counted.
+static void listenBacklogAsAsked() {
+    section("the listen backlog: as asked, cut only by the kernel's limit; the kernel's drops counted");
+    const unsigned long long kernel = server_os::kernelListenBacklogLimit();
+    ok(kernel != 0, "the kernel's limit is read (net.core.somaxconn)");
+    const auto expect = [&](unsigned asked) { return kernel != 0 && asked > kernel ? (unsigned)kernel : asked; };
+    uint16_t bound = 0;
+    std::string error;
+    const int socket = mq_socket::openListeningSocket("127.0.0.1", 0, false, 1000, bound, error);
+    ok(socket >= 0, "  a listening socket asking for 1000");
+    std::vector<unsigned> got = listenBacklogsOn(bound);
+    ok(got.size() == 1 && got[0] == expect(1000), "  it holds 1000 (the kernel's limit if that is less), not 128");
+    if (socket >= 0) MQ_CLOSE(socket);
+
+    ShardedBroker broker;
+    ShardedBrokerConfig c;
+    c.address = "127.0.0.1";
+    c.port = 0;
+    c.shards = 2;
+    c.broker.maxConnections = 64;
+    c.broker.maxSessions = 64;
+    c.listenBacklog = 300;
+    ok(broker.start(c), "two shards, listen-backlog 300");
+    got = listenBacklogsOn(broker.port());
+    ok(got.size() == 2 && got[0] == expect(300) && got[1] == expect(300), "  each shard's listener holds 300");
+    broker.stop();
+
+    // Never silent: a listener that takes nothing, a backlog of 16, and 64
+    // connections at it - the kernel drops what does not fit, and says so.
+    unsigned long long before = 0, after = 0;
+    ok(server_os::kernelListenDrops(before), "the kernel's listen drops are read");
+    const int small = mq_socket::openListeningSocket("127.0.0.1", 0, false, 16, bound, error);
+    std::vector<int> clients;
+    struct sockaddr_in to;
+    std::memset(&to, 0, sizeof to);
+    to.sin_family = AF_INET;
+    to.sin_port = htons(bound);
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    for (int n = 0; small >= 0 && n < 64; n++) {
+        const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        if (fd < 0) break;
+        (void)::connect(fd, (struct sockaddr*)&to, sizeof to);
+        clients.push_back(fd);
+    }
+    bool counted = false;
+    for (int waited = 0; waited < 3000 && !counted; waited += 50) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        counted = server_os::kernelListenDrops(after) && after > before;
+    }
+    ok(counted, "  connections past a full backlog are counted as the kernel's drops");
+    for (int fd : clients) ::close(fd);
+    if (small >= 0) MQ_CLOSE(small);
+}
+#endif
+
 // OVER THE MEMORY GUARD, A NEW CONNECTION IS ANSWERED: it waited in the
 // kernel's backlog for as long as the guard held - a timeout and no reason,
 // and an admin locked out with everyone else. 0x97 Quota exceeded at 5.0,
@@ -751,6 +853,9 @@ int main() {
     adminSetBeside();
     serverWideCap();
     refusalsNeverWaitBehindASilentOne();
+#if defined(__linux__)
+    listenBacklogAsAsked();
+#endif
     refusedWhileOverloaded();
     operatorRecoversWhileOverloaded();
     memoryGuardLetsGoOfHeldMemory();

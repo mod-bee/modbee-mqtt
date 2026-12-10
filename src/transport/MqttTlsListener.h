@@ -223,6 +223,10 @@ public:
     // Several listeners on the same port, one per broker of a multi-core
     // server - see MqttTcpListener::setReusePort(). Set before begin().
     void setReusePort(bool reuse) { _reusePort = reuse; }
+#if defined(MQTT_PLATFORM_HOST)
+    // The kernel's backlog for this socket - see MqttTcpListener::setBacklog().
+    void setBacklog(size_t backlog) { _backlog = backlog; }
+#endif
 
     // Serve with `primary`'s certificate, key and client CA, and - where the
     // engine allows it (OpenSSL) - its very TLS context, so a session ticket
@@ -265,6 +269,9 @@ private:
     uint16_t _boundPort = 0;
     bool _reusePort = false;
     size_t _servingCapacity = 0;
+#if defined(MQTT_PLATFORM_HOST)
+    size_t _backlog = 0;
+#endif
     int _socket = -1;
     int _spare = -1;            // given up to refuse a connection when descriptors run out
     std::string _lastError;

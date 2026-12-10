@@ -23,6 +23,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <iterator>
 #include <set>
 #include <thread>
 
@@ -103,6 +104,14 @@ const mq_time_t kHeldProbeMs = 30000;
 const mq_time_t kStaleNoteMs = 10000;
 // The health event ($modbee/events/health), at least this often.
 const mq_time_t kHealthEveryMs = 10000;
+
+// How long ago `at` was, on a pass's clock (`now`, read as the pass began). A
+// stamp read later in the same pass - by a delivery report it served - is no
+// time ago: a plain mq_elapsed() makes it 49 days, and a wait that should
+// have begun (to try an unreachable Kafka again) was already over.
+mq_time_t ageAt(mq_time_t at, mq_time_t now) {
+    return mq_isFuture(now, at) ? 0 : mq_elapsed(at, now);
+}
 
 // A delivery that failed for a reason that passes - Kafka down or slow, a
 // partition between leaders, a timeout waiting for any of it - and that
@@ -300,10 +309,11 @@ rd_kafka_conf_t* producerConf(const KafkaClusterConfig& cluster, bool allAcks, c
         // The Java client's partitioner, so a key lands on the same partition
         // whether modbee or a Java producer wrote it.
         kafkaSet(conf, "partitioner", "murmur2_random", error) &&
-        // How long one attempt waits for Kafka. A record that times out while
-        // Kafka is down is not given up on: it comes back here and is kept
-        // (Shard::Hold) and sent again - so this is how soon the pipe sees an
-        // outage, and how soon a refused login or certificate fails a record.
+        // How long a record waits for Kafka while Kafka takes none of its
+        // topic's records. A record that times out while Kafka is down is not
+        // given up on: it comes back here and is kept (Shard::Hold) and sent
+        // again - so this is how soon the pipe sees an outage, and how soon a
+        // refused login or certificate fails a record.
         // librdkafka's default is five minutes. The file can change it. The
         // pipe keeps it, not librdkafka (topicConf(), Shard::expire()).
         kafkaSet(conf, "message.timeout.ms", "30000", error) &&
@@ -673,9 +683,10 @@ struct KafkaPipe::Shard {
     //     could, after its outage, gives up on the older records of a
     //     partition and still delivers the newer ones, and the older ones,
     //     sent again, land behind them. The pipe keeps the timeout instead
-    //     (expire()): when a record has waited that long, everything the
-    //     producer has not yet sent comes back at once (rd_kafka_purge) - the
-    //     newest of each partition, all of them, never some.
+    //     (expire()): when a record has waited that long while Kafka took
+    //     none of its topic's records, everything the producer has not yet
+    //     sent comes back at once (rd_kafka_purge) - the newest of each
+    //     partition, all of them, never some.
     //   - once one comes back, the cluster is `fenced`: new records join the
     //     hold, and nothing is sent again until the producers have none of
     //     the cluster's left (`queued` 0) - what is still on its way to Kafka
@@ -701,7 +712,11 @@ struct KafkaPipe::Shard {
     };
     struct Hold {
         std::deque<Held> records;          // by order
-        size_t bytes = 0;                  // payload and key, of records
+        // Records that came back older than the last kept: put in their
+        // places once a pass (settle()). One at a time, each into the middle
+        // of a long hold, a purge of 60,000 held the shard for seconds.
+        std::vector<Held> returned;
+        size_t bytes = 0;                  // payload and key, of records and returned
         size_t queued = 0, queuedBytes = 0;   // the cluster's records in the producers now
         uint64_t nextOrder = 1;            // the next record's place
         // A record came back, or the producers were told to give back what
@@ -712,15 +727,29 @@ struct KafkaPipe::Shard {
         bool told = false;                 // the log has said these are sent again (until a delivery succeeds)
         mq_time_t triedAt = 0;             // sending last began, or a record last came back
         size_t maxRecords = 100000, maxBytes = (size_t)65536 * 1024;   // the producer's, made
+        size_t count() const { return records.size() + returned.size(); }
         bool room(size_t more) const {
-            return records.size() + queued < maxRecords && bytes + queuedBytes + more <= maxBytes;
+            return count() + queued < maxRecords && bytes + queuedBytes + more <= maxBytes;
         }
-        // In its place: after every record older than it.
+        // In its place: after every record older than it - at once when it
+        // is the newest, else at the next settle().
         void insert(Held&& record) {
-            const uint64_t order = record.order;
-            auto at = std::upper_bound(records.begin(), records.end(), order,
-                                       [](uint64_t o, const Held& h) { return o < h.order; });
-            records.insert(at, std::move(record));
+            if (records.empty() || records.back().order < record.order) {
+                records.push_back(std::move(record));
+            } else {
+                returned.push_back(std::move(record));
+            }
+        }
+        void settle() {
+            if (returned.empty()) return;
+            const auto older = [](const Held& a, const Held& b) { return a.order < b.order; };
+            std::stable_sort(returned.begin(), returned.end(), older);
+            std::deque<Held> merged;
+            std::merge(std::make_move_iterator(records.begin()), std::make_move_iterator(records.end()),
+                       std::make_move_iterator(returned.begin()), std::make_move_iterator(returned.end()),
+                       std::back_inserter(merged), older);
+            records.swap(merged);
+            returned.clear();
         }
     };
     std::map<std::string, Hold> holds;     // by cluster id; never erased (a Topic points at one)
@@ -737,6 +766,11 @@ struct KafkaPipe::Shard {
         // message.timeout.ms, as the file set it for this topic: kept by the
         // pipe (expire()), not librdkafka. 0: never.
         mq_time_t timeoutMs = 30000;
+        // When Kafka last took one of its records (a delivery that
+        // succeeded). A record waits its timeout from when it was handed
+        // over or from then, whichever is later (expire()).
+        mq_time_t tookAt = 0;
+        bool took = false;
         // ITS RECORDS IN THE PRODUCER, in the order they went in: each one's
         // place, its held acknowledgement and when it went. A delivery
         // report finds its own by the message's opaque (a deque keeps an
@@ -769,7 +803,8 @@ struct KafkaPipe::Shard {
         std::string refused;
         // What it has not yet sent is asked back (expire()): at once, after a
         // record came back for a reason of its own (purgeNow), or when one has
-        // waited its topic's timeout - then at most once a timeout.
+        // waited its topic's timeout while Kafka took none of the topic's
+        // records - then at most once a timeout.
         bool purgeNow = false;
         bool purged = false;
         mq_time_t purgedAt = 0;
@@ -926,6 +961,7 @@ struct KafkaPipe::Shard {
             rd_kafka_destroy(producer->handle);
         }
         for (auto& hold : holds) {
+            hold.second.settle();
             for (Held& r : hold.second.records) if (r.headers) rd_kafka_headers_destroy(r.headers);
         }
         wake.close();
@@ -1158,6 +1194,8 @@ void KafkaPipe::Shard::onDelivery(rd_kafka_t* handle, const rd_kafka_message_t* 
         return;
     }
     if (message->err == RD_KAFKA_RESP_ERR_NO_ERROR) {
+        topic.tookAt = mq_millis();
+        topic.took = true;
         if (producer != nullptr) {
             producer->down = false;
             producer->refused.clear();
@@ -1716,7 +1754,7 @@ uint32_t KafkaPipe::offer(uint32_t shardIndex, MqttBroker& broker, const MqttBro
         // any still coming back (fenced).
         Shard::Hold& hold = *shard.route[m]->hold;
         const size_t bytes = message.payload.length + (keyed ? key.size() : 0);
-        if (!hold.records.empty() || hold.fenced) {
+        if (hold.count() != 0 || hold.fenced) {
             if (!hold.room(bytes)) {
                 // As a full producer queue: refused at once, never silent.
                 to.counters->noteFailure(to.config.id, "no room to keep it while Kafka cannot take the records before "
@@ -2151,7 +2189,7 @@ void KafkaPipe::Shard::offerWaiting(Consumer& consumer, mq_time_t now) {
     bool tried = false;
     for (auto at = consumer.waiting.begin(); at != consumer.waiting.end();) {
         Consumer::Waiting& w = at->second;
-        if (mq_elapsed(w.triedAt, now) < kWaitRetryMs) { ++at; continue; }
+        if (ageAt(w.triedAt, now) < kWaitRetryMs) { ++at; continue; }
         w.triedAt = now;
         if (!tried) {
             tried = true;
@@ -2225,7 +2263,7 @@ void KafkaPipe::Shard::noteStale(Watchdog& dog, const FromKafka& from, const rd_
 }
 
 void KafkaPipe::Shard::sayStale(Watchdog& dog, const FromKafka& from, mq_time_t now, bool force) {
-    if (dog.staleUnsaid == 0 || (!force && mq_elapsed(dog.staleSaidAt, now) < kStaleNoteMs)) return;
+    if (dog.staleUnsaid == 0 || (!force && ageAt(dog.staleSaidAt, now) < kStaleNoteMs)) return;
     diagnostics::warning("kafka",
                          "kafka-to-mqtt %s: dropped %llu record(s) older than max-age %u s, never published: "
                          "%s [%d] %lld..%lld, the oldest %s old\n",
@@ -2422,7 +2460,12 @@ void KafkaPipe::Shard::watch(Consumer& consumer, mq_time_t now) {
         const bool settled = mq_elapsed(progress.assignedAt, now) >= kAssignGraceMs;
         auto read = consumer.readAt.find(row.first);
         if (read != consumer.readAt.end()) {
-            if (mq_elapsed(progress.movedAt, read->second) < 0x80000000u) progress.movedAt = read->second;
+            // Read during this pass, after `now` was taken: it moved now. Kept
+            // as read, its age wrapped to 49 days and a partition that was
+            // reading was taken for stalled, sought back and read again.
+            if (mq_elapsed(progress.movedAt, read->second) < 0x80000000u) {
+                progress.movedAt = mq_isFuture(now, read->second) ? now : read->second;
+            }
             consumer.readAt.erase(read);
         }
         // WAITING: records past where it is. Not when it stands at the last
@@ -2489,7 +2532,7 @@ void KafkaPipe::Shard::watch(Consumer& consumer, mq_time_t now) {
     std::string verdict;
     if (downStall || !stuck.empty() || unassignedStall) {
         verdict = "stalled";
-    } else if (!consumer.everAssigned && dog.level == 0 && mq_elapsed(consumer.createdAt, now) < joinMs) {
+    } else if (!consumer.everAssigned && dog.level == 0 && ageAt(consumer.createdAt, now) < joinMs) {
         verdict = "starting";
         reasons.clear();
     } else if (waitingAny || dog.unassignedSince != 0 || !reachable) {
@@ -2645,6 +2688,7 @@ void KafkaPipe::Shard::letGoHeld(Held& record, const char* why) {
 void KafkaPipe::Shard::sendHeld(mq_time_t now) {
     for (auto& entry : holds) {
         Hold& hold = entry.second;
+        hold.settle();
         if (hold.records.empty()) {
             // All that was asked back was delivered after all: nothing waits.
             if (hold.fenced && hold.queued == 0) hold.fenced = false;
@@ -2657,7 +2701,7 @@ void KafkaPipe::Shard::sendHeld(mq_time_t now) {
             bool down = false;
             for (std::unique_ptr<Producer>& p : producers) down = down || (p->clusterId == entry.first && p->down);
             if ((down || (pipe->_watch && !pipe->_watch->reachable(entry.first))) &&
-                mq_elapsed(hold.triedAt, now) < kHeldProbeMs) {
+                ageAt(hold.triedAt, now) < kHeldProbeMs) {
                 continue;
             }
             hold.sending = true;
@@ -2745,9 +2789,10 @@ void KafkaPipe::Shard::sendHeld(mq_time_t now) {
 }
 
 // THE PIPE'S OWN message.timeout.ms (Hold): a producer that has had a record
-// that long, or that gave one back for a reason of its own, is asked for
-// everything it has not yet sent - which comes back to the hold, each record
-// to its place, and the cluster's new records wait behind it. What it has
+// that long while Kafka took none of that topic's records, or that gave one
+// back for a reason of its own, is asked for everything it has not yet sent -
+// which comes back to the hold, each record to its place, and the cluster's
+// new records wait behind it. What it has
 // already sent is older than all of that: it lands, or comes back, first.
 // Not blocking: librdkafka's own threads give back what they hold a moment
 // later, and the fence keeps everything newer out of the producer until then.
@@ -2758,7 +2803,15 @@ void KafkaPipe::Shard::expire(mq_time_t now) {
         for (size_t t = 0; t < p->topics.size() && !purge; t++) {
             const Topic& topic = *p->topics[t];
             if (topic.timeoutMs == 0 || topic.out.empty()) continue;
-            if (mq_elapsed(topic.out.front().at, now) < topic.timeoutMs) continue;
+            // Timed from when it was handed over - or, while Kafka takes the
+            // topic's records, from the last it took. A record behind a
+            // backlog Kafka is taking (a long outage's, sent again all at
+            // once) waits its turn: timed from its hand-off alone, it ran out
+            // while Kafka took the records before it, and the whole backlog
+            // came back, went again and came back again.
+            mq_time_t waited = ageAt(topic.out.front().at, now);
+            if (topic.took) waited = std::min(waited, ageAt(topic.tookAt, now));
+            if (waited < topic.timeoutMs) continue;
             // Once a timeout: what it had sent when last asked waits for
             // Kafka's answer, and asking again would not give it back.
             if (p->purged && mq_elapsed(p->purgedAt, now) < topic.timeoutMs) continue;
@@ -2864,6 +2917,7 @@ void KafkaPipe::stop(uint32_t shardIndex, MqttBroker& broker) {
     // is going. Counted and said, never silent.
     for (auto& entry : shard.holds) {
         Shard::Hold& hold = entry.second;
+        hold.settle();
         if (hold.records.empty()) continue;
         diagnostics::warning("kafka", "mqtt-to-kafka: stopping with %zu records still kept for Kafka cluster %s "
                                       "(shard %u) - not sent\n",

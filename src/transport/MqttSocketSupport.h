@@ -253,7 +253,12 @@ inline int openListeningSocket(const std::string& address, uint16_t port, bool r
         MQ_CLOSE(handle);
         return -1;
     }
-#if defined(SOMAXCONN)
+    // NOT THE C LIBRARY'S SOMAXCONN on Linux: it is a constant of its
+    // headers, not the kernel's limit - 128 in a static musl build, which held
+    // a connection storm to 128 waiting a listener on a kernel that allows
+    // 4096, and the kernel dropped the rest. Linux cuts a backlog to its own
+    // net.core.somaxconn itself.
+#if defined(SOMAXCONN) && !defined(__linux__)
     if (backlog > SOMAXCONN) backlog = SOMAXCONN;
 #endif
     if (backlog < 16) backlog = 16;

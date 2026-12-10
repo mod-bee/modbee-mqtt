@@ -766,7 +766,7 @@ void MqttBroker::releaseHeld(mq_time_t now) {
     _heldCongestion = _congestedSessions;
     _heldPaused = _ingressPaused;
     if (_held.empty()) return;
-    if (!freed && mq_elapsed(_heldAt, now) < kHeldRetryMs) return;
+    if (!freed && mq_age(_heldAt, now) < kHeldRetryMs) return;
     std::vector<uint32_t> held;
     held.swap(_held);
     for (uint32_t slot : held) {
@@ -861,7 +861,7 @@ void MqttBroker::pollEvents(mq_time_t now) {
 // milliseconds than a 32-bit clock can hold.
 static uint64_t remainingMs(uint32_t intervalSeconds, mq_time_t since, mq_time_t now) {
     const uint64_t total = (uint64_t)intervalSeconds * 1000u;
-    const uint64_t elapsed = mq_elapsed(since, now);
+    const uint64_t elapsed = mq_age(since, now);
     return elapsed >= total ? 0 : total - elapsed;
 }
 
@@ -953,7 +953,7 @@ bool MqttBroker::roomFor(const MqttSpan& topic) {
     for (size_t candidate = 0; candidate < _routeCandidates.size(); candidate++) {
         const MqttBrokerSession& session = _sessions[_routeCandidates[candidate]];
         if (!session.inUse() || !session.congested() || !session.connected) continue;
-        if (mq_elapsed(session.lastSentAt, now) >= kSlowConsumerMs) continue;
+        if (mq_age(session.lastSentAt, now) >= kSlowConsumerMs) continue;
         for (size_t index = 0; index < session.subscriptionCount(); index++) {
             const MqttBrokerSubscription* subscription = session.subscriptionAt(index);
             if (subscription == nullptr || !subscription->inUse() || subscription->shared()) continue;
@@ -1134,7 +1134,7 @@ void MqttBroker::handOff(MqttBrokerConnection& connection, int target) {
 uint64_t MqttBroker::lastPacketMs(const MqttBrokerConnection& connection) const {
     const uint64_t utc = mq_epochMillis();
     if (utc == 0) return 0;
-    const mq_time_t idle = mq_elapsed(connection.lastPacketAt, mq_millis());
+    const mq_time_t idle = mq_age(connection.lastPacketAt, mq_millis());
     return utc > idle ? utc - idle : 0;
 }
 
@@ -1160,7 +1160,7 @@ void MqttBroker::describeSessions(MqttBrokerSessionVisitFn visit, void* context,
         if (session.connected && session.connectionSlot < _connections.size()) {
             const MqttBrokerConnection& connection = _connections[session.connectionSlot];
             if (connection.transport) summary.address = connection.transport->peerName();
-            summary.connectedForMs = (uint32_t)mq_elapsed(connection.openedAt, now);
+            summary.connectedForMs = (uint32_t)mq_age(connection.openedAt, now);
             summary.bytesIn += connection.link.bytesReceived() - connection.bytesInBefore;
             summary.bytesOut += connection.link.bytesSent() - connection.bytesOutBefore;
             summary.lastActivityMs = lastPacketMs(connection);
@@ -1429,7 +1429,7 @@ void MqttBroker::onTimer(void* context, MqttTimer& timer, mq_time_t now) {
 
     if (timer.kind == kWillTimer) {
         if (!session.will.scheduled) return;
-        if ((mq_elapsed(session.will.scheduledAt, now) / 1000u) >= session.will.delayInterval) {
+        if ((mq_age(session.will.scheduledAt, now) / 1000u) >= session.will.delayInterval) {
             broker.publishWill(session);
         } else {
             broker.armWill(session, now);
@@ -2088,7 +2088,7 @@ bool MqttBroker::checkDeadlines(MqttBrokerConnection& connection, mq_time_t now)
     // wanted for the next to be told (MqttBrokerConfig::refuseConnectTimeoutMs).
     const mq_time_t connectBy = connection.refuseOnly && _config.refuseConnectTimeoutMs < _config.connectTimeoutMs
                                     ? _config.refuseConnectTimeoutMs : _config.connectTimeoutMs;
-    if (!connection.connectSeen && mq_elapsed(connection.openedAt, now) > connectBy) {
+    if (!connection.connectSeen && mq_age(connection.openedAt, now) > connectBy) {
         closeConnection(connection, MQ_REASON_MAXIMUM_CONNECT_TIME, false, false);
         return true;
     }
@@ -2102,7 +2102,7 @@ bool MqttBroker::checkDeadlines(MqttBrokerConnection& connection, mq_time_t now)
     // published, because this is exactly the case the Will exists for.
     if (connection.keepAliveSeconds != 0) {
         const mq_time_t limit = (mq_time_t)connection.keepAliveSeconds * 1500u;
-        if (mq_elapsed(connection.lastPacketAt, now) > limit) {
+        if (mq_age(connection.lastPacketAt, now) > limit) {
             _status.keepAliveTimeouts++;
             closeConnection(connection, MQ_REASON_KEEP_ALIVE_TIMEOUT, true, true);
             return true;
@@ -2603,7 +2603,7 @@ void MqttBroker::serviceWills(mq_time_t now) {
         // Will the instant its connection dropped and then never published one
         // again, which looked exactly like a broker that ignores Will Delay -
         // and which the delay test caught on its first run.
-        if ((mq_elapsed(session.will.scheduledAt, now) / 1000u)
+        if ((mq_age(session.will.scheduledAt, now) / 1000u)
                 >= session.will.delayInterval) {
             publishWill(session);
         }
@@ -3730,7 +3730,7 @@ size_t MqttBroker::route(const MqttSpan& topic, const MqttSpan& payload,
         // Shared-group cursors are still pruned when groups may have gone,
         // which the rebuild used to do as a side effect.
         if (!_shareCursors.empty() && _subscriptionRevision != _sharePrunedRevision &&
-            mq_elapsed(_sharePrunedAt, now) >= 1000) {
+            mq_age(_sharePrunedAt, now) >= 1000) {
             pruneShareCursors();
         }
     } else if (_indexBuiltAt != _subscriptionRevision) {
@@ -4027,7 +4027,7 @@ void MqttBroker::deliverQueued(MqttBrokerConnection& connection) {
         // not delivered at all. Delivering it would hand a control system a
         // setpoint its own publisher had already declared stale.
         if (next->properties.hasExpiry) {
-            const uint32_t waited = (uint32_t)(mq_elapsed(next->queuedAt, now) / 1000u);
+            const uint32_t waited = (uint32_t)(mq_age(next->queuedAt, now) / 1000u);
             if (waited >= next->properties.expiryInterval) {
                 session->discard(*next);
                 _status.dropped++;
@@ -4085,7 +4085,7 @@ void MqttBroker::deliverQueued(MqttBrokerConnection& connection) {
 
             if (next->properties.hasExpiry) {
                 const uint32_t waited =
-                    (uint32_t)(mq_elapsed(next->queuedAt, now) / 1000u);
+                    (uint32_t)(mq_age(next->queuedAt, now) / 1000u);
                 MQ_PROPERTIES(packet, packet.publish).messageExpiryInterval =
                     next->properties.expiryInterval - waited;
                 MQ_PROPERTIES(packet, packet.publish).markPresent(MQ_PROP_MESSAGE_EXPIRY_INTERVAL);

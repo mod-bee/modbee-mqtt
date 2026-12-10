@@ -156,7 +156,7 @@ bool MqttBrokerSession::hasExpired(mq_time_t now) const {
     // divided down rather than the interval multiplied up, because the latter
     // overflows a 32-bit millisecond count at 49.7 days and a plant's session
     // expiry is very often a week.
-    return (mq_elapsed(offlineSince, now) / 1000u) >= expiryInterval;
+    return (mq_age(offlineSince, now) / 1000u) >= expiryInterval;
 }
 
 // =============================================================================

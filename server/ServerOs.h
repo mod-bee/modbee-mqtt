@@ -93,6 +93,17 @@ unsigned long long stateFilesWritten();
 // drivers was killed while its own share was a quarter of it.
 bool containerMemory(unsigned long long& used, unsigned long long& limit);
 
+// THE KERNEL'S LISTEN BACKLOG: the most connections it holds completed for
+// a listener before the server accepts them (Linux net.core.somaxconn; a
+// larger listen() backlog is cut to it without a word). 0: not known.
+unsigned long long kernelListenBacklogLimit();
+
+// CONNECTIONS THE KERNEL DROPPED BEFORE ANY LISTENER TOOK THEM - its listen
+// backlog was full (Linux TcpExt ListenDrops: every listener in this network
+// namespace, so this server's own in a container). False where it cannot be
+// read (not Linux).
+bool kernelListenDrops(unsigned long long& drops);
+
 // HOW MANY FILES THIS PROCESS MAY HOLD OPEN - every connection is one. Its
 // soft limit is raised to the hard one first (what a server is allowed,
 // rather than the 1024 a login shell often starts with), and the result

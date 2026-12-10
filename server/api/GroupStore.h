@@ -33,9 +33,15 @@
 // SMALL ON DISK. Each message is one row: its group by number, not by name,
 // and its fields with varint lengths. What a Sparkplug host knew of its
 // aliases - the same table for every message of a device until its next
-// birth - is written once, in `names`, and each message names the row.
-// Each commit deletes before it adds, so the pages a dropped message frees
-// are filled again in the same commit, and journaled once.
+// birth - is written once, in `names`, and each message names the row. The
+// row counts the messages that name it and goes with the last of them,
+// whatever else the group still holds; what the tables take counts against
+// the group's disk allowance beside its messages (namesBytes). Each commit
+// deletes before it adds, so the pages a dropped message frees are filled
+// again in the same commit, and journaled once.
+//
+// A FILE FROM AN EARLIER VERSION is converted when it is opened, and the
+// space the old rows took is given back once the server runs (compact()).
 //
 // WHAT IS NOT KEPT: which member held a message. After a restart every message
 // waits for the group again, marked `replay` and `redelivered` - the server
@@ -151,6 +157,15 @@ public:
                      std::vector<std::pair<uint64_t, uint64_t>>& out);
     // What a message takes in the file, about: its row, its index entry.
     static uint64_t diskCostOf(const AppMessage& message);
+    // What an alias table takes in the file, about: its row and its count.
+    static uint64_t namesCostOf(const AppSparkplugNames& names);
+    // WHAT A GROUP'S ALIAS TABLES TAKE in the file - each once, while a
+    // message names it, or a message on its way to the file - in `group`, and
+    // every group's in `all`. With `adding`, a message about to be put: the
+    // table it brings too, if the group has none of it yet. AppHub counts
+    // them against the disk allowances beside the messages. From any thread.
+    void namesBytes(const std::string& name, const std::string& connection, const AppMessage* adding,
+                    uint64_t& group, uint64_t& all) const;
 
     // Every change up to this number is on disk.
     uint64_t committed() const { return _committed.load(); }
@@ -177,6 +192,7 @@ public:
         std::string message;          // encoded - as it is written
         std::shared_ptr<const AppMessage> pending;    // PutMessage: until then
         std::shared_ptr<const AppSparkplugNames> names;   // PutMessage: written once, named by its row
+        uint64_t namesRow = 0;        // PutMessage with names: that row (namesRowFor)
         size_t bytes = 0;             // PutMessage: its payload, for behind()
         uint64_t diskBytes = 0;       // PutMessage: diskCostOf
         bool now = false;             // PutMessage: no writeAfterMs wait (putMessage's `now`)
@@ -214,29 +230,63 @@ private:
     std::chrono::steady_clock::time_point _lastCommit{};
     std::atomic<uint64_t> _commits{0}, _changes{0}, _failures{0};
 
+    // WHAT THE WRITER WAITS FOR, under _lock, so that queue() wakes it only
+    // when a change can end the wait: a group spilling 8,000 messages a
+    // second woke it for each, to find its commit not yet due - and it looked
+    // over the whole queue every time.
+    enum class Waiting : uint8_t { No, Changes, Batch, Front };
+    Waiting _waiting = Waiting::No;
+    // Looked at for what is due up to here (absolute), the puts' bytes in
+    // that: the next look goes on from there, not from the front again.
+    uint64_t _dueEnd = 0;
+    size_t _dueBytes = 0;
+
     // Each group's number in the file, by (connection, name); under _lock.
     std::map<std::pair<std::string, std::string>, int64_t> _keys;
     int64_t _nextKey = 1;
     int64_t keyOf(const std::string& name, const std::string& connection);   // under _lock: made if new
 
-    // The writer's: each alias table a group wrote lately, by the group and
-    // the table, and the row it is in (the id of the message that wrote it).
-    // A message names a row its group wrote fewer than kNamesSpan ids before
-    // it, so a row older than that by the group's oldest message still kept
-    // is named by none and goes.
+    // EACH ALIAS TABLE A GROUP PUT, while the table is in memory, under
+    // _lock: by the group and the table, the row it is (or is to be) in - the
+    // id of the message that brought it - and how many puts on their way name
+    // it. Gone from memory, a table is its row alone: in the file, with how
+    // many messages name it (`names_refs`), deleted with the last of them.
     struct NamesRow {
         std::weak_ptr<const AppSparkplugNames> names;
         uint64_t row = 0;
+        uint64_t bytes = 0;             // namesCostOf
+        uint64_t pending = 0;           // puts not yet written that name it
+        bool inFile = false;
     };
     std::map<std::pair<int64_t, const AppSparkplugNames*>, NamesRow> _namesRows;
-    std::map<int64_t, uint64_t> _namesFloor;   // by group: every names row of it below this is gone
+    std::unordered_map<uint64_t, std::pair<int64_t, const AppSparkplugNames*>> _namesByRow;
+    // What each group's tables take (namesBytes), and every group's.
+    std::map<int64_t, uint64_t> _namesBytes;
+    uint64_t _namesBytesAll = 0;
+    uint64_t namesRowFor(int64_t key, const std::shared_ptr<const AppSparkplugNames>& names, uint64_t id);
+    void chargeNames(int64_t key, int64_t bytes);
+    void namesPutDone(int64_t key, const AppSparkplugNames* names, uint64_t row);
+    // What a commit did to the tables, for the counts above: rows added,
+    // rows gone (group, bytes), groups dropped.
+    struct NamesDone {
+        std::vector<uint64_t> added;
+        std::vector<std::pair<uint64_t, std::pair<int64_t, uint64_t>>> gone;
+        std::vector<int64_t> groupsGone;
+    };
+    void namesCommitted(const std::vector<Change>& batch, const NamesDone& done);
+
+    // The writer's statements, made once (a commit made them every time).
+    struct Statements;
+    std::unique_ptr<Statements> _statements;
+    bool _compact = false;              // a converted file's space to give back (compact())
+    bool _compacting = false;           // compact() running, under _lock
 
     uint64_t queue(Change change);
     void write();
-    bool apply(std::vector<Change>& batch);
+    bool apply(std::vector<Change>& batch, NamesDone& done);
+    bool openFile(sqlite3*& db, int flags, std::string& error);
     bool load(std::vector<StoredGroup>& groups, uint64_t& nextId, std::string& error, uint64_t memoryBytes,
               size_t maxMessages);
     bool migrate(const std::map<std::pair<std::string, std::string>, int64_t>& keys, std::string& error);
-    uint64_t namesRowFor(const Change& change, sqlite3_stmt* putNames, bool& ok);
-    bool forgetNames(int64_t key);
+    void compact();
 };

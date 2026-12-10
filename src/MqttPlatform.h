@@ -109,6 +109,19 @@ inline mq_time_t mq_elapsed(mq_time_t since, mq_time_t now) {
     return (mq_time_t)(now - since);
 }
 
+// How old a stamp is at `now`, when the stamp may have been taken a moment
+// AFTER `now` was read: a pass reads the clock once, and the work it does
+// next (accepting a connection, queueing a message, reading a packet) stamps
+// with a fresh reading. mq_elapsed() reads such a stamp as 49 days old - a
+// connection accepted a millisecond after the pass began was closed for not
+// sending its CONNECT in time. A stamp up to a minute ahead of `now` is that,
+// and is no age at all; every other age reads as mq_elapsed() gives it.
+static const mq_time_t MQ_AHEAD_SLACK_MS = 60000u;
+inline mq_time_t mq_age(mq_time_t stamp, mq_time_t now) {
+    const mq_time_t elapsed = mq_elapsed(stamp, now);
+    return elapsed > (mq_time_t)(0u - MQ_AHEAD_SLACK_MS) ? 0 : elapsed;
+}
+
 // Whether a deadline is still ahead of us.
 //
 // Half the range is treated as the future and half as the past, which is the

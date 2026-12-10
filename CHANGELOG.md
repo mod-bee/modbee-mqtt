@@ -13,13 +13,48 @@ minor version may change the API or the configuration, and says how here.
 
 ### Fixed
 
+- **A consumer group keeping its messages on disk stays within its disk allowance, and its writer costs a fraction
+  of the CPU**: a member that held messages it never acknowledged - an application hung with messages in flight, or
+  one acknowledgement lost - kept every Sparkplug alias table the group wrote after them, and the group's disk
+  allowance (`api.group-disk-mb`) did not count the tables: with a 100 MB allowance at 4,000 messages a second the
+  file grew 4 MB a minute, for as long as the member held them (from 74 to 150 MB in 20 minutes). Each table is now
+  counted by the messages that name it and goes with the last of them, and the tables count against the allowance
+  and in the group's `disk_bytes`; the same test held at 70 MB for the whole 20 minutes. The file stays within the
+  allowance plus about what one write adds (a second of messages at the default `sessions.write-batch-ms`). The
+  group's writer was also woken for every message to find its next write not yet due, and each message it wrote
+  made and freed a 64 kB scratch copy of the pages it touched: it took 31 % of a core at 8,000 messages a second, and
+  now takes 6 %.
+- **In a connection storm every client turned away is told so, none reset by the kernel first**: the connections
+  the kernel holds for the server until it takes them (the listen backlog) were cut to a constant of the C library -
+  128 in the Linux release binary, on a kernel that allows 4096. Past it the kernel dropped handshakes: in a storm of
+  80,000 clients against a server holding 30,840 it dropped over 300,000, and 73 to 766 clients a run that had
+  already sent their CONNECT were reset or closed with no answer - most by the kernel, never seen by the server, the
+  rest so late that their 2 s to be refused ran out. The backlog is now every connection the server may hold, cut
+  only by the kernel's own limit (`net.core.somaxconn`), and can be set (`--listen-backlog`,
+  `broker.listen-backlog`); `serve` says at the start how many it holds. What the kernel still drops is no longer
+  silent: `modbee_kernel_listen_drops_total`, and a warning at most once a minute. In the same storm no client was
+  left without an answer, every connection the server took was answered, and the cap still held exactly.
 - **Records kept through a Kafka outage reach Kafka in the order they were published**: when Kafka came back between
   the moments its waiting records timed out, the older records of a key were kept to be sent again while the newer
   ones still waiting were delivered first, so a consumer read that key out of order (the outage test caught it once
   in eleven runs; a test that starts Kafka again at that moment did it every time). The server now keeps
-  `message.timeout.ms` itself: when a record has waited that long, every record not yet sent is kept with it, each in
-  its place, and all are sent again in publish order. Nothing accepted is lost, a QoS 1 publish is still acknowledged
-  only once Kafka has it, and the timeout means what it did.
+  `message.timeout.ms` itself: when a record has waited that long while Kafka took none of its topic's records, every
+  record not yet sent is kept with it, each in its place, and all are sent again in publish order. Nothing accepted is
+  lost, and a QoS 1 publish is still acknowledged only once Kafka has it.
+- **A backlog kept through a Kafka outage drains once, while Kafka takes it**: once Kafka was back, every record kept
+  through the outage went to the producer at once and was timed from that moment, so a backlog bigger than Kafka takes
+  within `message.timeout.ms` timed out again while Kafka was taking it - taken back, sent again and taken back again.
+  The log alternated "Kafka could not take records" with "Kafka takes records again, after 0 s" (35 times in 45 s in
+  one test run), and a 15-second outage test counted 18,000 to 25,500 records retried. A record now times out only
+  when it has waited that long while Kafka took none of its topic's records, so the backlog drains once, in order, and
+  the log says once that Kafka stopped taking records and once that it takes them again. Two smaller faults fed the
+  loop and are fixed too: records taken back were sometimes sent again at once rather than at the next 30-second try
+  of a Kafka that could not be reached, and putting a backlog taken back into order took time that grew with the
+  square of its size, holding up that shard's MQTT clients meanwhile. The same outage test now counts 1,233 to 1,271
+  retried.
+- **A Kafka consumer no longer thinks it is stalled and re-reads records it already delivered**: a partition that
+  had just read records could be judged "not moved for 4294967 s", sought back and read again, so records reached MQTT
+  twice (12,000 to 113,000 times in a 15,000-message-a-second test).
 - **A gateway's edge node costs a fraction of the CPU it did**: every pass of the managed connections' loop - up to
   200 a second, busy or idle - asked each of an edge node's points whether a host had written to it, walked every
   slot of each connection's send queue whether anything was in it or not, and opened a transaction on the outbox
@@ -68,7 +103,8 @@ minor version may change the API or the configuration, and says how here.
   now kept with varint lengths, its alias table once for every message that shares it, and the pages a commit frees
   are filled again in the same commit; commits come once a second, not five times (`--write-batch-ms`,
   `sessions.write-batch-ms`). The same full group writes 2.8 times the bytes it is given, and one filling its
-  allowance 1.3 times (4 times before). A groups file from an earlier version is converted when the server starts.
+  allowance 1.3 times (4 times before). A groups file from an earlier version is converted when the server starts,
+  said in the log as it begins and ends, and the space the old rows took is given back once the server runs.
 - **Deleting retained messages through the API no longer kills a server held by its memory guard**:
   `Admin.DeleteRetained` (`modbee-mqtt retained delete`, `DELETE /v1/retained`) listed every matching topic and
   queued a deletion for each at once. A server held by its memory guard for its retained messages - just when an
@@ -115,6 +151,10 @@ minor version may change the API or the configuration, and says how here.
 - **A gateway restarted after an outage answers at once**: an edge node read everything it had kept - a million
   values after a long outage - in one go as the server started, every API call waiting behind it. It now reads
   them back a page at a time between other work, and is born once they are read.
+- **A retained message with an expiry is no longer dropped the moment it is stored**: one stored while the server
+  was busy could be read as 49 days old by the same pass and deleted at once, so a later subscriber never got it.
+  The same holds for a queued message's expiry and for every connection and session timer measured from a moment
+  inside a pass (a client's CONNECT deadline, its keep alive, a session's expiry).
 
 ## [0.1.25]
 
