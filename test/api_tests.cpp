@@ -2930,8 +2930,10 @@ void spillBoundedWhileHeld() {
        "  full, the file grows no more (before: by every table written while the member held its messages)");
     // What a commit adds before the next one drops as much: a second of
     // messages here (write-batch-ms), about 300 bytes each on disk - two
-    // under a sanitizer, whose writer is several times slower.
-#if defined(MODBEE_TEST_ASAN)
+    // under a sanitizer, whose writer is several times slower, and on
+    // Windows, whose flush to the disk is: a slower writer's commit carries
+    // more before the oldest go (5.40 MB here on a CI machine, for 5.14).
+#if defined(MODBEE_TEST_ASAN) || defined(_WIN32)
     const uint64_t kCommits = 2;
 #else
     const uint64_t kCommits = 1;
