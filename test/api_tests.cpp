@@ -25,6 +25,9 @@
 #include "modbee/sparkplug/v1/wire.pb.h"
 #include "sqlite3.h"
 #if defined(__linux__)
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -3949,6 +3952,113 @@ void liveOnlyValues() {
     fleet.until([] { return false; }, 100);
     broker.stop();
 }
+
+// The server's CPU time so far, every thread of it (this process), in ms.
+static double processCpuMs() {
+    struct rusage u;
+    getrusage(RUSAGE_SELF, &u);
+    return (u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000.0 + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1000.0;
+}
+
+void offlineDeviceHistoryWaits() {
+    section("history of a device offline waits for it, without reading it again every pass, and goes once it is back");
+    const uint16_t port = killrig::freePort();
+    ShardedBroker broker;
+    ShardedBrokerConfig c;
+    c.address = "127.0.0.1";
+    c.port = port;
+    c.shards = 2;
+    if (!ok(broker.start(c), "a broker up")) return;
+    Fleet fleet(port);
+    Client& watcher = fleet.make("off-watcher");
+    watcher.subscribe("spBv1.0/planto/#", MQ_QOS_1);
+    Client& host = fleet.make("scadao-host");
+    ok(fleet.connected(watcher) && fleet.connected(host) && fleet.until([&] { return watcher.subscribed >= 1; }),
+       "a watcher on the group");
+    AppSparkplugEdgeNodeSpec spec;
+    spec.id = "gwo";
+    spec.connection = "upo";
+    spec.group = "planto";
+    spec.node = "gw-o";
+    spec.primaryHostId = "scadao";             // offline: not born until its STATE says so
+    spec.devices = {"plc"};
+    AppSparkplugMetricDeclaration m;
+    m.device = "plc";
+    m.name = "m0";
+    m.datatype = 10;
+    spec.metrics.push_back(m);
+    auto historical = [&] {
+        size_t n = 0;
+        for (const check::Got& g : watcher.got) {
+            if (g.topic != "spBv1.0/planto/DDATA/gw-o/plc") continue;
+            modbee::sparkplug::v1::Payload p;
+            if (!p.ParseFromString(g.payload)) continue;
+            for (const auto& one : p.metrics()) n += one.is_historical() ? 1 : 0;
+        }
+        return n;
+    };
+    {
+        AppHub hub{AppHubConfig()};
+        AppConnections connections(hub, std::string());
+        std::string error;
+        AppConnectionSpec link;
+        link.id = "upo";
+        link.servers.push_back(AppEndpoint{"127.0.0.1", port});
+        link.clientId = "gw-o-link";
+        link.keepaliveSeconds = 5;
+        ok(connections.start(error) && connections.put(link, nullptr, error) &&
+               connections.putEdgeNode(spec, nullptr, error),
+           "a node with one device, not born");
+        std::vector<std::string> unknown, refused;
+        for (int i = 0; i < 2000; i++) {
+            std::vector<AppSparkplugSet> sets(1);
+            sets[0].name = "m0";
+            sets[0].value = mq_spDouble(i);
+            uint32_t sent = 0, kept = 0;
+            connections.setValues("gwo", "plc", sets, sent, kept, unknown, refused, error);
+        }
+        ok(connections.deviceState("gwo", "plc", false, error), "  2,000 values kept, then its PLC gone: offline");
+        host.publish("spBv1.0/STATE/scadao", "{\"online\":true,\"timestamp\":1793000000000}", MQ_QOS_1, true);
+        AppSparkplugEdgeNodeInfo info;
+        ok(fleet.until([&] {
+               info = AppSparkplugEdgeNodeInfo();
+               connections.getEdgeNode("gwo", info);
+               return info.born;
+           }, 10000),
+           "its host online: the node born");
+        fleet.until([] { return false; }, 500);
+        // Two seconds born with its history waiting on the device: no work.
+        // (Read again every pass, it took a fifth of a core here.)
+        const double cpu0 = processCpuMs();
+        fleet.until([] { return false; }, 2000);
+        const double cpu = processCpuMs() - cpu0;
+        connections.getEdgeNode("gwo", info);
+        ok(info.history == 2000 && historical() == 0, "  its 2,000 wait for the device (" +
+               std::to_string(info.history) + " kept, " + std::to_string(historical()) + " sent)");
+        ok(connections.deviceState("gwo", "plc", true, error), "  the PLC back: online");
+        ok(fleet.until([&] { return historical() >= 2000; }, 10000) && historical() == 2000,
+           "  all 2,000 sent as history (" + std::to_string(historical()) + ")");
+        ok(fleet.until([&] {
+               info = AppSparkplugEdgeNodeInfo();
+               connections.getEdgeNode("gwo", info);
+               return info.history == 0;
+           }, 10000) && info.historyLost == 0,
+           "  none kept now, none lost");
+        // The same two seconds with nothing waiting: what this process costs
+        // idle, broker and clients included. Waiting on a device costs no
+        // more than that (read again every pass, it cost about twice as much).
+        fleet.until([] { return false; }, 500);
+        const double idle0 = processCpuMs();
+        fleet.until([] { return false; }, 2000);
+        const double idle = processCpuMs() - idle0;
+        ok(cpu < idle + 50, "  waiting on the device cost " + std::to_string((int)cpu) + " ms of CPU in 2 s, idle " +
+                                std::to_string((int)idle) + " ms (within 50 of it)");
+        connections.stop();
+    }
+    host.publish("spBv1.0/STATE/scadao", "", MQ_QOS_1, true);
+    fleet.until([] { return false; }, 100);
+    broker.stop();
+}
 #endif
 
 
@@ -3962,6 +4072,7 @@ int main() {
     edgeHistoryThroughKill(1000, false, 2);
     edgeHistoryReallyUndeclared();
     liveOnlyValues();
+    offlineDeviceHistoryWaits();
 #endif
     declarationWrittenOnlyWhenChanged();
     liveOnlyNotSaved();

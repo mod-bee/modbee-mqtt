@@ -676,9 +676,10 @@ struct AppConnections::EdgeNode {
     uint32_t commandsSeen = 0;   // the node's commandsApplied() its writes were last let go at
     uint64_t sentUpTo[2] = {0, 0};   // by class: history_first's, then the rest
     // What it kept next is of a device or metric it does not know, and the
-    // application has not declared the node since this start: held, in its
-    // place, and not looked at again until something changes - a declaration
-    // (applyEdgeNode), a new session or birth, or the oldest let go.
+    // application has not declared the node since this start, or of a device
+    // offline: held, in its place, and not looked at again until something
+    // changes - a declaration (applyEdgeNode), a device online (deviceState),
+    // a new session or birth, or the oldest let go.
     bool held = false;
     uint32_t birthsSeen = 0;     // the node's nodeBirthCount() the sent history went out under
     // history_rate: values it may send now, filled as time passes.
@@ -2129,6 +2130,16 @@ void AppConnections::sendHistory(Connection& c) {
         if (at < 0 || node.pointAt((size_t)at)->type != sets[i].value.type) {
             lose(kept[i], LOST_UNDECLARED);
             continue;
+        }
+        // Of a device offline (SetDeviceState): Sparkplug sends a device's
+        // data only while it is born, so it waits for the device, in its
+        // place - and is not read again every pass meanwhile (it was: a
+        // fifth of a core for as long as a PLC stayed dead). Looked at again
+        // when a device comes online, a declaration or a birth.
+        if (records.empty() && !kept[i].message.clientId.empty() &&
+            !node.deviceIsOnline(kept[i].message.clientId.c_str())) {
+            e.held = true;
+            break;
         }
         device = kept[i].message.clientId;
         MqttSparkplugRecord r;
@@ -4517,6 +4528,7 @@ bool AppConnections::deviceState(const std::string& id, const std::string& devic
         }
         if (online) e.devicesOff.erase(device);
         else e.devicesOff.insert(device);
+        if (online) e.held = false;          // what it held for this device: looked at again
     });
     return done;
 }

@@ -22,6 +22,10 @@ minor version may change the API or the configuration, and says how here.
 
 ### Fixed
 
+- **History waiting for a device that is offline costs no CPU**: Sparkplug sends a device's data only while it is
+  born, so values kept for a device taken offline (`SetDeviceState`) wait for it - but the sender read the same values
+  from the store again on every pass, about a fifth of a core for as long as a PLC stayed dead. They now wait without
+  being looked at until the device comes online, a declaration or a birth.
 - **A gateway's broker comes back in seconds after it is killed, however its core asks**: a core that polled
   `ListEdgeNodes` while it put its two edge nodes of 12,000 points again could have ten or more of those replies,
   each of every declaration, built at once on a single CPU. Each was tens of thousands of small allocations, all
