@@ -11,6 +11,14 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.27]
+
+A gateway killed while its link was down loses none of what it kept: its whole declaration is saved as it changes,
+and kept values wait for the application to declare their devices again instead of being dropped. Every value its
+store and forward does lose is said in the log with its cause. Live-only devices keep screen-only values off the
+disk. A gateway restarting under a client that polls its edge nodes stays fast, and history waiting for a device
+that is offline costs no CPU.
+
 ### Added
 
 - **Live-only devices, for what is only watched while a screen is open**: `PutDevice` with `live_only`, or a device
@@ -1756,7 +1764,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.26...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.27...HEAD
+[0.1.27]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.26...v0.1.27
 [0.1.26]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.25...v0.1.26
 [0.1.25]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.24...v0.1.25
 [0.1.24]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.23...v0.1.24
