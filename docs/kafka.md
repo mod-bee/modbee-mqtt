@@ -1046,9 +1046,12 @@ is not born goes to `outbox.db` in batches - one commit a `SetValues`, not
 one a value - and is read back a page at a time as the server starts, so a
 gateway that kept a million values through an outage answers its API at once
 and is born when they are read. An edge node's state is written
-when it must be: its bdSeq as it moves (a few bytes, once a session), its own
-declaration when `PutEdgeNode` changes it (the same again is not written),
-and its devices and current values at a clean stop - never on every change.
+when it must be: its bdSeq as it moves (a few bytes, once a session), its
+whole declaration, devices and their metrics included, `write-after-ms` after
+it changes - once for a burst of `PutDevice` calls, and not at all when the
+same declaration is put again, as a gateway's application does on every
+reconnect, so a server killed comes back with it complete - and its current
+values at a clean stop - never on every change.
 The diagnostics log keeps comings and goings in memory, and writes what is
 wrong backed off and in batches ([diagnostics.md](diagnostics.md)). A
 gateway-shaped load - 50,000 metrics, 45 devices, 10,000 values a second -

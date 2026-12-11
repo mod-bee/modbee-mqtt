@@ -3104,6 +3104,7 @@ void edgeInfoTo(const AppSparkplugEdgeNodeInfo& info, v1::SparkplugEdgeNodeInfo&
     s->set_node(info.spec.node);
     s->set_primary_host_id(info.spec.primaryHostId);
     for (const std::string& d : info.spec.devices) s->add_devices(d);
+    for (const std::string& d : info.spec.liveOnlyDevices) s->add_live_only_devices(d);
     s->set_history_max(info.spec.historyMax);
     if (info.spec.replayWindow) s->set_replay_window(info.spec.replayWindow);
     s->set_history_max_bytes(info.spec.historyMaxBytes);
@@ -3250,6 +3251,7 @@ public:
         spec.node = request->node();
         spec.primaryHostId = request->primary_host_id();
         spec.devices.assign(request->devices().begin(), request->devices().end());
+        spec.liveOnlyDevices.insert(request->live_only_devices().begin(), request->live_only_devices().end());
         if (request->has_history_max()) spec.historyMax = request->history_max();
         if (request->has_history_max_bytes()) spec.historyMaxBytes = request->history_max_bytes();
         if (request->has_history_max_age_ms()) spec.historyMaxAgeMs = request->history_max_age_ms();
@@ -3489,8 +3491,8 @@ public:
         if (error.empty()) templatesOf(request->templates(), templates, error);
         bool online = false, notFound = false;
         if (error.empty() &&
-            _connections->putDevice(request->edge_node(), request->device(), metrics, templates, online, notFound,
-                                    error)) {
+            _connections->putDevice(request->edge_node(), request->device(), metrics, templates,
+                                    request->live_only(), online, notFound, error)) {
             reply->set_edge_node(request->edge_node());
             reply->set_device(request->device());
             reply->set_online(online);

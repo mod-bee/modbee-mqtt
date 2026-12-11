@@ -600,6 +600,9 @@ message SparkplugEdgeNodeSpec {
   // (default: the server's sparkplug replay-window-max). It starts at twice its metrics (at least 4096) and grows
   // as values flow; past this the oldest is let go, counted in replay_lost.
   optional uint32 replay_window = 14;
+  // Which of `devices` are live only (see SparkplugDeviceSpec.live_only): said in full on every PutEdgeNode, the rest
+  // kept. A name not in `devices` is INVALID_ARGUMENT.
+  repeated string live_only_devices = 15;
 }
 // A Template definition the edge node publishes in its NBIRTH: the type of a PLC struct or UDT - its members (name,
 // datatype, default value; a member may itself be a Template instance, an array or a DataSet) and its parameters.
@@ -687,7 +690,7 @@ message SparkplugValuesRequest {
 }
 message SparkplugValuesReply {
   uint32 sent = 1;                 // published: each value given, in order, that was news (deadbands, or no change, hold some back)
-  uint32 kept = 2;                 // not born: kept, sent as history once it is
+  uint32 kept = 2;                 // not born: kept, sent as history once it is (a live-only device's never are)
   repeated string unknown = 3;     // names it never declared
   repeated string refused = 4;     // "name: why" - a value its metric cannot take (a template_ref it does not declare)
 }
@@ -701,6 +704,12 @@ message SparkplugDeviceSpec {
   string device = 2;               // a Sparkplug id; added to the node's devices if it is not one
   repeated SparkplugMetricDeclaration metrics = 3;   // all of its metrics (their `device` is this one)
   repeated SparkplugTemplateDefinition templates = 4; // definitions they use: added to the node's, or replacing one
+  // Its values are live only: while the node is not born they are not kept (neither sent nor kept in the reply), so
+  // nothing of them is written to the disk and none counts in history_lost - for what is only watched while a screen
+  // is open. Nor are it and its metrics saved with the node's declaration: after a restart it is back once the
+  // application puts it again. Said on every call: a PutDevice without it makes the device an ordinary one again, and
+  // the reverse - neither a birth. What is published while born is the same either way.
+  bool live_only = 5;
 }
 message SparkplugDeviceRef {
   string edge_node = 1;

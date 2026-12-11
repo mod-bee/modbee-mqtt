@@ -26,6 +26,12 @@
 #include "sqlite3.h"
 #if defined(__linux__)
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #endif
 
 #include <zlib.h>
@@ -53,7 +59,11 @@ extern "C" size_t __sanitizer_get_current_allocated_bytes(void);
 #include <set>
 #include <mutex>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <regex>
+#include <sstream>
 #include <thread>
 
 using check::Client;
@@ -3091,7 +3101,870 @@ void largeCallsAtOnce() {
        "Admin.Stats large_calls_refused counts them");
 }
 
+// AN EDGE NODE'S DECLARATION ON THE DISK: every device and metric, written
+// once for a burst of changes, and not at all when the same declaration is
+// put again - a gateway's core puts its whole declaration on every reconnect,
+// and these gateways run on SD cards and eMMC.
+void declarationWrittenOnlyWhenChanged() {
+    section("an edge node's declaration on the disk: whole, once for a burst, never for the same again");
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() /
+                         ("modbee-api-tests-decl-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    const fs::path file = dir / "sparkplug-nodes.json";
+    const long long windowMs = 1500;           // write-after-ms
+    AppSparkplugEdgeNodeSpec spec;
+    spec.id = "gwd";
+    spec.connection = "upd";
+    spec.group = "plantd";
+    spec.node = "gw-d";
+    for (int d = 0; d < 12; d++) {
+        const std::string device = "dev" + std::to_string(d);
+        spec.devices.push_back(device);
+        for (int m = 0; m < 1000; m++) {
+            AppSparkplugMetricDeclaration one;
+            one.name = "m" + std::to_string(m);
+            one.device = device;
+            one.datatype = 10;
+            spec.metrics.push_back(one);
+        }
+    }
+    auto text = [&] {
+        std::ifstream in(file, std::ios::binary);
+        std::stringstream all;
+        all << in.rdbuf();
+        return all.str();
+    };
+    auto stamp = [&] {
+        std::error_code ignored;
+        return fs::last_write_time(file, ignored);
+    };
+    // Every change of the file seen, looked at every 10 ms for `ms`.
+    auto writesFor = [&](int ms) {
+        int writes = 0;
+        fs::file_time_type was = stamp();
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const fs::file_time_type now = stamp();
+            if (now != was) writes++;
+            was = now;
+        }
+        return writes;
+    };
+    AppSparkplugEdgeNodeSpec last;
+    {
+        AppHub hub{AppHubConfig()};
+        AppConnections connections(hub, dir.string());
+        connections.journalAfterMs(windowMs);
+        std::string error;
+        ok(connections.start(error), "started");
+        ok(connections.putEdgeNode(spec, nullptr, error), "a node of 12 devices, 12,000 metrics, put");
+        ok(!fs::exists(file), "  not written at once: write-after-ms gathers what follows");
+        ok(check::until([&] { return text().find("\"device\":\"dev11\"") != std::string::npos; },
+                        [] { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }, (int)windowMs + 3000),
+           "  then written, every device and metric with it");
+        std::printf("    %zu bytes\n", text().size());
+        for (int i = 0; i < 20; i++) connections.putEdgeNode(spec, nullptr, error);
+        ok(writesFor((int)windowMs + 1000) == 0, "  the same declaration put 20 times more: not written");
+        // A burst: a section's metrics as screens open it, 20 changes.
+        for (int i = 1; i <= 20; i++) {
+            std::vector<AppSparkplugMetricDeclaration> metrics;
+            for (int m = 0; m < i; m++) {
+                AppSparkplugMetricDeclaration one;
+                one.name = "s" + std::to_string(m);
+                one.datatype = 10;
+                metrics.push_back(one);
+            }
+            bool online = false, notFound = false;
+            connections.putDevice("gwd", "section", metrics, {}, false, online, notFound, error);
+        }
+        ok(writesFor((int)windowMs + 1000) == 1, "  20 PutDevice calls at once: written once");
+        ok(text().find("\"name\":\"s19\",\"device\":\"section\"") != std::string::npos, "  with the last of them");
+        AppSparkplugEdgeNodeInfo info;
+        connections.getEdgeNode("gwd", info);
+        last = info.spec;
+        const fs::file_time_type before = stamp();
+        connections.stop();
+        ok(stamp() == before, "  a clean stop: nothing changed, not written");
+    }
+    {
+        AppHub hub{AppHubConfig()};
+        AppConnections connections(hub, dir.string());
+        connections.journalAfterMs(windowMs);
+        std::string error;
+        ok(connections.start(error), "started again on the same directory");
+        AppSparkplugEdgeNodeInfo info;
+        ok(connections.getEdgeNode("gwd", info) && info.spec.devices.size() == 13 && info.spec.metrics.size() == 12020,
+           "  its whole declaration back: 13 devices, 12,020 metrics");
+        for (int i = 0; i < 20; i++) connections.putEdgeNode(last, nullptr, error);
+        ok(writesFor((int)windowMs + 1000) == 0, "  the same declaration put 20 times after a restart: not written");
+        connections.stop();
+    }
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+// A LIVE-ONLY DEVICE IS NOT SAVED: a screen's section, put and deleted many
+// times an hour, rewrote the whole declaration on a gateway's flash each time.
+// Through PutDevice or PutEdgeNode it changes nothing on the disk; an ordinary
+// device does, once, after write-after-ms.
+void liveOnlyNotSaved() {
+    section("a live-only device: not saved with its node's declaration, so its put and delete write nothing");
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() /
+                         ("modbee-api-tests-live-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    const fs::path file = dir / "sparkplug-nodes.json";
+    const long long windowMs = 500;            // write-after-ms
+    auto metric = [](const std::string& device, const std::string& name) {
+        AppSparkplugMetricDeclaration m;
+        m.device = device;
+        m.name = name;
+        m.datatype = 10;
+        return m;
+    };
+    AppSparkplugEdgeNodeSpec spec;
+    spec.id = "gwl";
+    spec.connection = "upl";
+    spec.group = "plantl";
+    spec.node = "gw-l";
+    spec.devices = {"dev0", "dev1"};
+    spec.metrics.push_back(metric("", "Uptime"));
+    for (const char* d : {"dev0", "dev1"}) {
+        for (int m = 0; m < 50; m++) spec.metrics.push_back(metric(d, "m" + std::to_string(m)));
+    }
+    auto withSection = [&](const AppSparkplugEdgeNodeSpec& base, const std::string& name) {
+        AppSparkplugEdgeNodeSpec s = base;
+        s.devices.push_back(name);
+        for (int m = 0; m < 20; m++) s.metrics.push_back(metric(name, "s" + std::to_string(m)));
+        s.liveOnlyDevices.insert(name);
+        return s;
+    };
+    std::vector<AppSparkplugMetricDeclaration> sectionMetrics;
+    for (int m = 0; m < 20; m++) sectionMetrics.push_back(metric("", "s" + std::to_string(m)));
+    auto text = [&] {
+        std::ifstream in(file, std::ios::binary);
+        std::stringstream all;
+        all << in.rdbuf();
+        return all.str();
+    };
+    auto stamp = [&] {
+        std::error_code ignored;
+        return fs::last_write_time(file, ignored);
+    };
+    auto writesFor = [&](int ms) {
+        int writes = 0;
+        fs::file_time_type was = stamp();
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const fs::file_time_type now = stamp();
+            if (now != was) writes++;
+            was = now;
+        }
+        return writes;
+    };
+    {
+        AppHub hub{AppHubConfig()};
+        AppConnections connections(hub, dir.string());
+        connections.journalAfterMs(windowMs);
+        std::string error;
+        ok(connections.start(error), "started");
+        ok(connections.putEdgeNode(spec, nullptr, error), "a node of 2 devices put");
+        ok(check::until([&] { return text().find("\"device\":\"dev1\"") != std::string::npos; },
+                        [] { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }, (int)windowMs + 3000),
+           "  written after write-after-ms");
+        const std::string saved = text();
+        bool online = false, notFound = false, each = true;
+        for (int i = 0; i < 10; i++) {
+            each = connections.putDevice("gwl", "section", sectionMetrics, {}, true, online, notFound, error) &&
+                   connections.removeDevice("gwl", "section", notFound, error) && each;
+        }
+        ok(each, "a live-only section put and deleted, 10 times");
+        ok(connections.putDevice("gwl", "section", sectionMetrics, {}, true, online, notFound, error),
+           "  and put once more, left there");
+        AppSparkplugEdgeNodeInfo info;
+        ok(connections.getEdgeNode("gwl", info) && info.spec.liveOnlyDevices.count("section") &&
+               std::find(info.spec.devices.begin(), info.spec.devices.end(), "section") != info.spec.devices.end(),
+           "  GetEdgeNode names it, among its devices and as live only");
+        ok(writesFor((int)windowMs + 700) == 0 && text() == saved, "  nothing written: the file is as it was");
+        ok(connections.putDevice("gwl", "dev2", sectionMetrics, {}, false, online, notFound, error),
+           "an ordinary device put");
+        ok(writesFor((int)windowMs / 2) == 0, "  not written at once");
+        ok(writesFor((int)windowMs + 700) == 1 && text().find("\"device\":\"dev2\"") != std::string::npos &&
+               text().find("section") == std::string::npos,
+           "  then written once, with it and without the live-only section");
+        ok(connections.removeDevice("gwl", "dev2", notFound, error) && connections.removeDevice("gwl", "section", notFound, error),
+           "  both deleted");
+        ok(writesFor((int)windowMs + 700) == 1 && text() == saved, "  written once, as it was before them");
+
+        // Through PutEdgeNode: live_only_devices, said in full on every call.
+        ok(connections.putEdgeNode(withSection(spec, "section"), nullptr, error), "PutEdgeNode with a live-only section");
+        ok(connections.putEdgeNode(spec, nullptr, error), "  the same without it");
+        ok(connections.putEdgeNode(withSection(spec, "other"), nullptr, error), "  the same with another section");
+        ok(writesFor((int)windowMs + 700) == 0 && text() == saved, "  nothing written for the three");
+        AppSparkplugEdgeNodeSpec edited = withSection(spec, "other");
+        edited.metrics.push_back(metric("dev0", "added"));
+        ok(connections.putEdgeNode(edited, nullptr, error), "a tag added while the section is named");
+        ok(writesFor((int)windowMs + 700) == 1 && text().find("\"name\":\"added\"") != std::string::npos &&
+               text().find("other") == std::string::npos,
+           "  written once, without the section");
+        ok(connections.getEdgeNode("gwl", info) && info.spec.liveOnlyDevices.size() == 1 &&
+               info.spec.liveOnlyDevices.count("other"),
+           "  the section still live only");
+        // A PutDevice without the flag: an ordinary device, saved.
+        ok(connections.putDevice("gwl", "other", sectionMetrics, {}, false, online, notFound, error) &&
+               connections.getEdgeNode("gwl", info) && info.spec.liveOnlyDevices.empty(),
+           "PutDevice without live_only: the section an ordinary device");
+        ok(writesFor((int)windowMs + 700) == 1 && text().find("\"device\":\"other\"") != std::string::npos,
+           "  written once, with it");
+        AppSparkplugEdgeNodeSpec wrong = spec;
+        wrong.liveOnlyDevices.insert("nowhere");
+        const bool refusedWrong = !connections.putEdgeNode(wrong, nullptr, error);
+        ok(refusedWrong && error.find("not in devices") != std::string::npos,
+           "a live-only device not in devices: refused (" + error + ")");
+        ok(connections.putEdgeNode(withSection(edited, "section"), nullptr, error), "the section put live only again");
+        connections.stop();
+    }
+    {
+        AppHub hub{AppHubConfig()};
+        AppConnections connections(hub, dir.string());
+        std::string error;
+        ok(connections.start(error), "started again on the same directory");
+        AppSparkplugEdgeNodeInfo info;
+        bool any = false;
+        if (connections.getEdgeNode("gwl", info)) {
+            for (const AppSparkplugMetricDeclaration& m : info.spec.metrics) any = any || m.device == "section";
+        }
+        ok(info.spec.devices.size() == 2 && !any && info.spec.liveOnlyDevices.empty(),
+           "  its declaration back without the live-only section, nor its metrics");
+        connections.stop();
+    }
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+#if defined(__linux__)
+// WHAT AN EDGE NODE KEPT, THROUGH A KILL: the server killed while its node
+// kept values (its link down), started again on the same directory with its
+// primary host online, and the application's PutEdgeNode - every device and
+// metric, as a gateway's core sends it once its stream is back - arriving a
+// moment after the node is born. Every kept value is sent; none counted lost.
+// `withoutDevices`: the declaration on the disk has the node's own metrics
+// only - one an earlier release wrote, or a kill before a change was saved -
+// so what was kept for the devices waits for the application's declaration.
+// `liveOnly`: a live-only section given values too in the first life (1:
+// put by PutDevice, 2: named in PutEdgeNode) and not declared in the second,
+// as an application holding no screens after a restart does: nothing of it
+// kept, so nothing of it counted lost or said.
+namespace killrig {
+AppSparkplugEdgeNodeSpec nodeSpec(int devices, int metrics, uint32_t historyRate) {
+    AppSparkplugEdgeNodeSpec spec;
+    spec.id = "gwk";
+    spec.connection = "upk";
+    spec.group = "plantk";
+    spec.node = "gw-k";
+    spec.primaryHostId = "scadak";
+    spec.historyRate = historyRate;
+    AppSparkplugMetricDeclaration uptime;
+    uptime.name = "Uptime";
+    uptime.datatype = 10;                  // Double
+    spec.metrics.push_back(uptime);
+    for (int d = 0; d < devices; d++) {
+        const std::string device = "dev" + std::to_string(d);
+        spec.devices.push_back(device);
+        for (int m = 0; m < metrics; m++) {
+            AppSparkplugMetricDeclaration one;
+            one.name = "m" + std::to_string(m);
+            one.device = device;
+            one.datatype = 10;
+            spec.metrics.push_back(one);
+        }
+    }
+    return spec;
+}
+uint16_t freePort() {
+    const int s = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+    ::bind(s, (sockaddr*)&a, sizeof a);
+    socklen_t n = sizeof a;
+    ::getsockname(s, (sockaddr*)&a, &n);
+    const uint16_t port = ntohs(a.sin_port);
+    ::close(s);
+    return port;
+}
+} // namespace killrig
+
+void edgeHistoryThroughKill(uint32_t historyRate, bool withoutDevices, int liveOnly = 0) {
+    const std::string title = "an edge node's kept values through a kill, history_rate " + std::to_string(historyRate) +
+                              (withoutDevices ? ", its devices not on the disk" : "") +
+                              (liveOnly == 1   ? ", a live-only section put by PutDevice"
+                               : liveOnly == 2 ? ", a live-only section named in PutEdgeNode"
+                                               : "") +
+                              ": the declaration back a moment after the birth, none lost";
+    section(title.c_str());
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() /
+                         ("modbee-api-tests-kill-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    const uint16_t port = killrig::freePort();
+    const int devices = 7, metrics = 10, rounds = 50;
+    const AppSparkplugEdgeNodeSpec spec = killrig::nodeSpec(devices, metrics, historyRate);
+    const uint64_t total = (uint64_t)rounds * (uint64_t)(devices * metrics + 1);
+    int ready[2];
+    if (::pipe(ready) != 0) return;
+    const pid_t child = ::fork();
+    if (child == 0) {
+        // The first life: its link's broker not there, so the node is never born and keeps everything.
+        ::close(ready[0]);
+        AppHub hub{AppHubConfig()};
+        AppConnections connections(hub, dir.string());
+        connections.journalAfterMs(0);     // on the disk at once, as after write-after-ms
+        std::string error;
+        if (!connections.start(error)) ::_exit(2);
+        AppConnectionSpec link;
+        link.id = "upk";
+        link.servers.push_back(AppEndpoint{"127.0.0.1", port});
+        link.clientId = "gw-k-link";
+        link.keepaliveSeconds = 5;
+        if (!connections.put(link, nullptr, error)) ::_exit(3);
+        std::vector<AppSparkplugMetricDeclaration> section;
+        for (int m = 0; m < 3; m++) {
+            AppSparkplugMetricDeclaration one;
+            one.name = "s" + std::to_string(m);
+            one.datatype = 10;
+            section.push_back(one);
+        }
+        AppSparkplugEdgeNodeSpec first = spec;
+        if (liveOnly == 2) {
+            first.devices.push_back("section");
+            for (AppSparkplugMetricDeclaration one : section) {
+                one.device = "section";
+                first.metrics.push_back(one);
+            }
+            first.liveOnlyDevices.insert("section");
+        }
+        if (!connections.putEdgeNode(first, nullptr, error)) ::_exit(4);
+        bool online = false, notFound = false;
+        if (liveOnly == 1 && !connections.putDevice("gwk", "section", section, {}, true, online, notFound, error)) {
+            ::_exit(6);
+        }
+        uint64_t kept = 0;
+        for (int r = 0; r < rounds; r++) {
+            if (liveOnly) {
+                std::vector<AppSparkplugSet> sets;
+                for (int m = 0; m < 3; m++) {
+                    AppSparkplugSet s;
+                    s.name = "s" + std::to_string(m);
+                    s.value = mq_spDouble(5000000.0 + r * 10 + m);
+                    s.timestamp = 1793000000000ull + (uint64_t)r;
+                    sets.push_back(s);
+                }
+                uint32_t sent = 0, k = 0;
+                std::vector<std::string> unknown, refused;
+                connections.setValues("gwk", "section", sets, sent, k, unknown, refused, error);
+                kept += k;                 // none: `total` is the ordinary values alone
+            }
+            for (int d = -1; d < devices; d++) {
+                std::vector<AppSparkplugSet> sets;
+                for (int m = 0; m < (d < 0 ? 1 : metrics); m++) {
+                    AppSparkplugSet s;
+                    s.name = d < 0 ? "Uptime" : "m" + std::to_string(m);
+                    s.value = mq_spDouble(d < 0 ? 900000.0 + r : (double)(d * 100000 + r * 100 + m));
+                    s.timestamp = 1793000000000ull + (uint64_t)r;
+                    sets.push_back(s);
+                }
+                uint32_t sent = 0, k = 0;
+                std::vector<std::string> unknown, refused;
+                connections.setValues("gwk", d < 0 ? "" : "dev" + std::to_string(d), sets, sent, k, unknown, refused,
+                                      error);
+                kept += k;
+            }
+        }
+        AppSparkplugEdgeNodeInfo info;
+        connections.getEdgeNode("gwk", info);
+        const char yes = kept == total && info.history == total ? 1 : 0;
+        if (::write(ready[1], &yes, 1) != 1) ::_exit(5);
+        for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));    // killed here
+    }
+    ::close(ready[1]);
+    char yes = 0;
+    const bool told = ::read(ready[0], &yes, 1) == 1;
+    ::close(ready[0]);
+    ::kill(child, SIGKILL);
+    ::waitpid(child, nullptr, 0);
+    if (!ok(told && yes == 1, "the first life keeps " + std::to_string(total) + " values, its link down; then SIGKILL"))
+        return;
+    {
+        std::ifstream in(dir / "sparkplug-nodes.json");
+        std::stringstream text;
+        text << in.rdbuf();
+        std::string saved = text.str();
+        ok(saved.find("\"device\":\"dev6\"") != std::string::npos,
+           "  its declaration on the disk with every device and metric, though it never stopped cleanly");
+        if (liveOnly) ok(saved.find("section") == std::string::npos, "  and without the live-only section");
+        if (withoutDevices) {
+            // The node's own metric first, its devices' after it.
+            saved = std::regex_replace(saved, std::regex(",\\{\"name\":\"[^\"]*\",\"device\":\"[^\"]+\"[^{}]*\\}"), "");
+            saved = std::regex_replace(saved, std::regex("\"devices\":\\[[^\\]]*\\]"), "\"devices\":[]");
+            std::ofstream(dir / "sparkplug-nodes.json", std::ios::binary | std::ios::trunc) << saved;
+            ok(saved.find("dev0") == std::string::npos && saved.find("Uptime") != std::string::npos,
+               "  written again without its devices");
+        }
+    }
+
+    // The second life: the link's broker there, the primary host online.
+    ShardedBroker broker;
+    ShardedBrokerConfig c;
+    c.address = "127.0.0.1";
+    c.port = port;
+    c.shards = 2;
+    if (!ok(broker.start(c), "its link's broker up")) return;
+    Fleet fleet(port);
+    Client& watcher = fleet.make("kill-watcher");
+    watcher.subscribe("spBv1.0/plantk/#", MQ_QOS_1);
+    Client& host = fleet.make("scadak-host");
+    ok(fleet.connected(watcher) && fleet.connected(host) && fleet.until([&] { return watcher.subscribed >= 1; }),
+       "a watcher on the group");
+    host.publish("spBv1.0/STATE/scadak", "{\"online\":true,\"timestamp\":1793000000000}", MQ_QOS_1, true);
+    fleet.until([] { return false; }, 200);
+    // Its stderr, which the server's log lines go to, read back below.
+    const fs::path said = dir / "stderr.txt";
+    std::fflush(stderr);
+    const int stderrWas = ::dup(2);
+    const int into = ::open(said.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    ::dup2(into, 2);
+    ::close(into);
+    {
+        AppHub hub{AppHubConfig()};
+        AppConnections connections(hub, dir.string());
+        std::string error;
+        ok(connections.start(error), "started again on the same directory");
+        AppSparkplugEdgeNodeInfo info;
+        ok(fleet.until([&] {
+               info = AppSparkplugEdgeNodeInfo();
+               connections.getEdgeNode("gwk", info);
+               return info.born;
+           }, 10000),
+           "  born from its restored spec");
+        size_t restoredDeviceMetrics = 0;
+        for (const AppSparkplugMetricDeclaration& m : info.spec.metrics) restoredDeviceMetrics += !m.device.empty();
+        std::printf("    restored spec at the birth: %zu devices, %zu device metrics; history %llu, lost %llu\n",
+                    info.spec.devices.size(), restoredDeviceMetrics, (unsigned long long)info.history,
+                    (unsigned long long)info.historyLost);
+        // The core's stream back: its one PutEdgeNode, every device and metric.
+        fleet.until([] { return false; }, 50);
+        ok(connections.putEdgeNode(spec, nullptr, error), "  the application's PutEdgeNode, a moment later");
+        ok(fleet.until([&] {
+               info = AppSparkplugEdgeNodeInfo();
+               connections.getEdgeNode("gwk", info);
+               return info.history == 0;
+           }, 30000),
+           "  what it kept is sent and proven");
+        // The last of it on its way to the watcher still: waited for.
+        std::set<double> historical;
+        size_t decoded = 0;
+        fleet.until([&] {
+            for (; decoded < watcher.got.size(); decoded++) {
+                const check::Got& g = watcher.got[decoded];
+                if (g.topic.find("DATA") == std::string::npos) continue;
+                modbee::sparkplug::v1::Payload p;
+                if (!p.ParseFromString(g.payload)) continue;
+                for (const auto& m : p.metrics()) {
+                    if (m.is_historical()) historical.insert(m.double_value());
+                }
+            }
+            return historical.size() + info.historyLost >= total;
+        }, 3000);
+        if (!ok(info.historyLost == 0 && historical.size() == total,
+                "  none counted lost, every kept value arrives is_historical")) {
+            std::printf("    history_lost %llu; %zu of %llu arrived is_historical\n",
+                        (unsigned long long)info.historyLost, historical.size(), (unsigned long long)total);
+        }
+        ok(!info.historyDropping, "  history_dropping never set");
+        connections.stop();
+    }
+    std::fflush(stderr);
+    ::dup2(stderrWas, 2);
+    ::close(stderrWas);
+    {
+        std::ifstream in(said);
+        size_t lossLines = 0;
+        for (std::string line; std::getline(in, line);) {
+            std::fprintf(stderr, "%s\n", line.c_str());          // as it would have been
+            if (line.find("\"gwk\"") != std::string::npos &&
+                (line.find(" lost") != std::string::npos || line.find("let go") != std::string::npos)) {
+                lossLines++;
+            }
+        }
+        ok(lossLines == 0, "  no loss said in the log (" + std::to_string(lossLines) + " lines)");
+    }
+    host.publish("spBv1.0/STATE/scadak", "", MQ_QOS_1, true);
+    fleet.until([] { return false; }, 100);
+    broker.stop();
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+// AND WHAT IS REALLY UNDECLARED: once the application has declared the node
+// in this process, a kept value of a device it removed, or of a metric it gave
+// another datatype, is dropped and counted - said once for the cause, and
+// with the total once what it kept is empty - never held for ever.
+void edgeHistoryReallyUndeclared() {
+    section("an edge node's kept values of a device removed, a metric retyped, by the application: dropped, counted, said once");
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() /
+                         ("modbee-api-tests-undecl-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    const uint16_t port = killrig::freePort();
+    ShardedBroker broker;
+    ShardedBrokerConfig c;
+    c.address = "127.0.0.1";
+    c.port = port;
+    c.shards = 2;
+    if (!ok(broker.start(c), "a broker up")) return;
+    Fleet fleet(port);
+    Client& watcher = fleet.make("undecl-watcher");
+    watcher.subscribe("spBv1.0/plantu/#", MQ_QOS_1);
+    Client& host = fleet.make("scadau-host");
+    ok(fleet.connected(watcher) && fleet.connected(host) && fleet.until([&] { return watcher.subscribed >= 1; }),
+       "a watcher on the group");
+    auto metric = [](const std::string& device, const std::string& name, uint32_t datatype) {
+        AppSparkplugMetricDeclaration m;
+        m.device = device;
+        m.name = name;
+        m.datatype = datatype;
+        return m;
+    };
+    AppSparkplugEdgeNodeSpec spec;
+    spec.id = "gwu";
+    spec.connection = "upu";
+    spec.group = "plantu";
+    spec.node = "gw-u";
+    spec.primaryHostId = "scadau";             // offline: never born, so it keeps what it is given
+    spec.devices = {"dev0", "dev1"};
+    spec.metrics.push_back(metric("", "Uptime", 10));
+    spec.metrics.push_back(metric("dev0", "m0", 10));
+    spec.metrics.push_back(metric("dev0", "m1", 10));
+    spec.metrics.push_back(metric("dev1", "m0", 10));
+    // Its stderr, which the server's log lines go to, read back below.
+    const fs::path said = dir / "stderr.txt";
+    std::fflush(stderr);
+    const int stderrWas = ::dup(2);
+    const int into = ::open(said.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    ::dup2(into, 2);
+    ::close(into);
+    {
+        AppHub hub{AppHubConfig()};
+        AppConnections connections(hub, (dir / "state").string());
+        std::string error;
+        ok(connections.start(error), "started");
+        AppConnectionSpec link;
+        link.id = "upu";
+        link.servers.push_back(AppEndpoint{"127.0.0.1", port});
+        link.clientId = "gw-u-link";
+        link.keepaliveSeconds = 5;
+        ok(connections.put(link, nullptr, error) && connections.putEdgeNode(spec, nullptr, error),
+           "a node of two devices, its primary host offline");
+        // Each round: Uptime; dev0's m0 and m1; dev1's m0 - every value its own.
+        uint64_t kept = 0;
+        for (int r = 0; r < 10; r++) {
+            for (int d = -1; d < 2; d++) {
+                std::vector<AppSparkplugSet> sets;
+                const std::vector<std::string> names =
+                    d < 0 ? std::vector<std::string>{"Uptime"}
+                          : d == 0 ? std::vector<std::string>{"m0", "m1"} : std::vector<std::string>{"m0"};
+                for (const std::string& name : names) {
+                    AppSparkplugSet one;
+                    one.name = name;
+                    one.value = mq_spDouble(1000.0 * r + 100.0 * (d + 1) + (double)sets.size());
+                    one.timestamp = 1793000000000ull + (uint64_t)r;
+                    sets.push_back(one);
+                }
+                uint32_t sent = 0, k = 0;
+                std::vector<std::string> unknown, refused;
+                connections.setValues("gwu", d < 0 ? "" : "dev" + std::to_string(d), sets, sent, k, unknown, refused,
+                                      error);
+                kept += k;
+            }
+        }
+        ok(kept == 40, "  40 values kept, not born (" + std::to_string(kept) + ")");
+        // Declared again by the application: dev1 gone, dev0's m0 an Int64 now.
+        AppSparkplugEdgeNodeSpec next = spec;
+        next.devices = {"dev0"};
+        next.metrics = AppSparkplugEdgeNodeSpec().metrics;
+        next.metrics.push_back(metric("", "Uptime", 10));
+        next.metrics.push_back(metric("dev0", "m0", 4));
+        next.metrics.push_back(metric("dev0", "m1", 10));
+        ok(connections.putEdgeNode(next, nullptr, error), "  declared again: a device removed, a metric retyped");
+        host.publish("spBv1.0/STATE/scadau", "{\"online\":true,\"timestamp\":1793000000000}", MQ_QOS_1, true);
+        AppSparkplugEdgeNodeInfo info;
+        ok(fleet.until([&] {
+               info = AppSparkplugEdgeNodeInfo();
+               connections.getEdgeNode("gwu", info);
+               return info.born && info.history == 0;
+           }, 10000),
+           "  born, and what it kept is empty: nothing held for ever");
+        ok(info.historyLost == 20,
+           "  the 20 of dev1 and of the retyped m0 counted lost (" + std::to_string(info.historyLost) + ")");
+        std::set<double> historical;
+        size_t decoded = 0;
+        fleet.until([&] {
+            for (; decoded < watcher.got.size(); decoded++) {
+                const check::Got& g = watcher.got[decoded];
+                if (g.topic.find("DATA") == std::string::npos) continue;
+                modbee::sparkplug::v1::Payload p;
+                if (!p.ParseFromString(g.payload)) continue;
+                for (const auto& m : p.metrics()) {
+                    if (m.is_historical()) historical.insert(m.double_value());
+                }
+            }
+            return historical.size() >= 20;
+        }, 3000);
+        ok(historical.size() == 20, "  the other 20 sent, is_historical (" + std::to_string(historical.size()) + ")");
+        connections.stop();
+    }
+    {
+        // A loss that goes on - full, a value dropped every 100 ms for 1.5 s -
+        // said again as it goes, not only at its first and once it is empty.
+        AppHub hub{AppHubConfig()};
+        AppConnections connections(hub, (dir / "state-full").string());
+        std::string error;
+        AppConnectionSpec link;
+        link.id = "upf";
+        link.servers.push_back(AppEndpoint{"127.0.0.1", port});
+        link.clientId = "gw-f-link";
+        link.keepaliveSeconds = 5;
+        AppSparkplugEdgeNodeSpec full;
+        full.id = "gwf";
+        full.connection = "upf";
+        full.group = "plantu";
+        full.node = "gw-f";
+        full.primaryHostId = "nobody";
+        full.historyMax = 5;
+        full.metrics.push_back(metric("", "Uptime", 10));
+        ok(connections.start(error) && connections.put(link, nullptr, error) &&
+               connections.putEdgeNode(full, nullptr, error),
+           "a node keeping at most 5, never born");
+        for (int i = 0; i < 16; i++) {
+            AppSparkplugSet one;
+            one.name = "Uptime";
+            one.value = mq_spDouble((double)i);
+            uint32_t sent = 0, k = 0;
+            std::vector<std::string> unknown, refused;
+            std::vector<AppSparkplugSet> sets(1, one);
+            connections.setValues("gwf", "", sets, sent, k, unknown, refused, error);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        // Past the back-off - a second after the first line, then two - the rest said.
+        std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+        AppSparkplugEdgeNodeInfo info;
+        connections.getEdgeNode("gwf", info);
+        ok(info.historyLost == 11, "  11 dropped (" + std::to_string(info.historyLost) + ")");
+        connections.stop();
+    }
+    std::fflush(stderr);
+    ::dup2(stderrWas, 2);
+    ::close(stderrWas);
+    std::ifstream in(said);
+    size_t cause = 0, closing = 0, fullFirst = 0, fullSoFar = 0, fullLost = 0;
+    for (std::string line; std::getline(in, line);) {
+        std::fprintf(stderr, "%s\n", line.c_str());          // as it would have been
+        if (line.find("\"gwf\"") != std::string::npos) {
+            fullFirst += line.find("what it keeps is full") != std::string::npos;
+            const size_t at = line.find(" more of the values it kept lost since last said (");
+            if (at != std::string::npos) {
+                fullSoFar++;
+                fullLost = std::strtoull(line.c_str() + at + std::strlen(" more of the values it kept lost since last said ("),
+                                         nullptr, 10);
+            }
+        }
+        if (line.find("\"gwu\"") == std::string::npos) continue;
+        if (line.find("no longer has, or now gives another datatype") != std::string::npos) cause++;
+        if (line.find("empty again; 20 of its values were lost") != std::string::npos) closing++;
+    }
+    ok(cause == 1, "  the cause said once in the log (" + std::to_string(cause) + ")");
+    ok(closing == 1, "  and the total once it is empty");
+    ok(fullFirst == 1 && fullSoFar >= 1 && fullSoFar <= 3 && fullLost == 11,
+       "  a loss that goes on: said at its first, then how many so far, backed off (" +
+           std::to_string(fullSoFar) + " lines, the last saying " + std::to_string(fullLost) + ")");
+    host.publish("spBv1.0/STATE/scadau", "", MQ_QOS_1, true);
+    fleet.until([] { return false; }, 100);
+    broker.stop();
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+// A LIVE-ONLY DEVICE'S VALUES, NOT BORN AND BORN: while the node is not born
+// they are neither sent nor kept - nothing on the disk, nothing counted lost -
+// where an ordinary device's are kept; what was kept of it before it was made
+// live only is let go uncounted; live values while born go out as ever, and
+// moving a device between live only and kept is no birth.
+void liveOnlyValues() {
+    section("a live-only device's values: not kept while not born, live while born, never a birth to change");
+    const uint16_t port = killrig::freePort();
+    ShardedBroker broker;
+    ShardedBrokerConfig c;
+    c.address = "127.0.0.1";
+    c.port = port;
+    c.shards = 2;
+    if (!ok(broker.start(c), "a broker up")) return;
+    Fleet fleet(port);
+    Client& watcher = fleet.make("live-watcher");
+    watcher.subscribe("spBv1.0/plantv/#", MQ_QOS_1);
+    Client& host = fleet.make("scadav-host");
+    ok(fleet.connected(watcher) && fleet.connected(host) && fleet.until([&] { return watcher.subscribed >= 1; }),
+       "a watcher on the group");
+    auto metric = [](const std::string& device, const std::string& name) {
+        AppSparkplugMetricDeclaration m;
+        m.device = device;
+        m.name = name;
+        m.datatype = 10;
+        return m;
+    };
+    AppSparkplugEdgeNodeSpec spec;
+    spec.id = "gwv";
+    spec.connection = "upv";
+    spec.group = "plantv";
+    spec.node = "gw-v";
+    spec.primaryHostId = "scadav";             // offline: not born until its STATE says so
+    spec.devices = {"dev0"};
+    spec.metrics.push_back(metric("", "Uptime"));
+    spec.metrics.push_back(metric("dev0", "m0"));
+    spec.metrics.push_back(metric("dev0", "m1"));
+    const std::vector<AppSparkplugMetricDeclaration> section = {metric("", "s0"), metric("", "s1")};
+    auto values = [](const char* a, const char* b, double v) {
+        std::vector<AppSparkplugSet> sets(2);
+        sets[0].name = a;
+        sets[1].name = b;
+        sets[0].value = mq_spDouble(v);
+        sets[1].value = mq_spDouble(v + 1);
+        return sets;
+    };
+    // Messages of this kind ("DBIRTH", "DDATA") for this device ("": the node's) the watcher has.
+    auto count = [&](const std::string& kind, const std::string& device, bool historicalOnly = false) {
+        const std::string topic = "spBv1.0/plantv/" + kind + "/gw-v" + (device.empty() ? "" : "/" + device);
+        size_t n = 0;
+        for (const check::Got& g : watcher.got) {
+            if (g.topic != topic) continue;
+            if (!historicalOnly) {
+                n++;
+                continue;
+            }
+            modbee::sparkplug::v1::Payload p;
+            if (!p.ParseFromString(g.payload)) continue;
+            for (const auto& m : p.metrics()) n += m.is_historical() ? 1 : 0;
+        }
+        return n;
+    };
+    {
+        AppHub hub{AppHubConfig()};
+        AppConnections connections(hub, std::string());
+        std::string error;
+        AppConnectionSpec link;
+        link.id = "upv";
+        link.servers.push_back(AppEndpoint{"127.0.0.1", port});
+        link.clientId = "gw-v-link";
+        link.keepaliveSeconds = 5;
+        bool online = false, notFound = false;
+        ok(connections.start(error) && connections.put(link, nullptr, error) &&
+               connections.putEdgeNode(spec, nullptr, error) &&
+               connections.putDevice("gwv", "section", section, {}, true, online, notFound, error),
+           "a node with an ordinary device and a live-only section, not born");
+        uint32_t sent = 0, kept = 0, sectionSent = 0, sectionKept = 0;
+        std::vector<std::string> unknown, refused;
+        for (int i = 0; i < 5; i++) {
+            std::vector<AppSparkplugSet> sets = values("m0", "m1", 100.0 + 10 * i);
+            uint32_t s = 0, k = 0;
+            connections.setValues("gwv", "dev0", sets, s, k, unknown, refused, error);
+            sent += s;
+            kept += k;
+            sets = values("s0", "s1", 200.0 + 10 * i);
+            connections.setValues("gwv", "section", sets, s, k, unknown, refused, error);
+            sectionSent += s;
+            sectionKept += k;
+        }
+        AppSparkplugEdgeNodeInfo info;
+        connections.getEdgeNode("gwv", info);
+        ok(kept == 10 && sent == 0, "  the ordinary device's 10 values kept (" + std::to_string(kept) + ")");
+        ok(sectionKept == 0 && sectionSent == 0 && unknown.empty() && refused.empty(),
+           "  the section's 10: neither sent nor kept (kept " + std::to_string(sectionKept) + ")");
+        ok(info.history == 10 && info.historyLost == 0 && !info.historyDropping,
+           "  history 10, none lost, not dropping (" + std::to_string(info.history) + ", " +
+               std::to_string(info.historyLost) + ")");
+        // Kept while ordinary, then made live only: let go uncounted once born.
+        connections.putDevice("gwv", "section", section, {}, false, online, notFound, error);
+        std::vector<AppSparkplugSet> sets = values("s0", "s1", 300.0);
+        connections.setValues("gwv", "section", sets, sectionSent, sectionKept, unknown, refused, error);
+        ok(sectionKept == 2, "  made ordinary, the section's values are kept");
+        connections.putDevice("gwv", "section", section, {}, true, online, notFound, error);
+        connections.getEdgeNode("gwv", info);
+        ok(info.history == 12, "  and stay kept once it is live only again (" + std::to_string(info.history) + ")");
+
+        host.publish("spBv1.0/STATE/scadav", "{\"online\":true,\"timestamp\":1793000000000}", MQ_QOS_1, true);
+        ok(fleet.until([&] {
+               info = AppSparkplugEdgeNodeInfo();
+               connections.getEdgeNode("gwv", info);
+               return info.born && info.history == 0;
+           }, 10000),
+           "its host online: born, and what it kept gone");
+        fleet.until([&] { return count("DDATA", "dev0", true) >= 10; }, 3000);
+        ok(info.historyLost == 0 && !info.historyDropping, "  none counted lost");
+        ok(count("DDATA", "dev0", true) == 10 && count("DDATA", "section", true) == 0,
+           "  the ordinary device's 10 sent as history, none of the section's (" +
+               std::to_string(count("DDATA", "section", true)) + ")");
+
+        const size_t nbirths = count("NBIRTH", ""), dev0Births = count("DBIRTH", "dev0"),
+                     sectionBirths = count("DBIRTH", "section");
+        ok(nbirths == 1 && dev0Births == 1 && sectionBirths == 1, "  born once, each device once");
+        sets = values("s0", "s1", 400.0);
+        connections.setValues("gwv", "section", sets, sectionSent, sectionKept, unknown, refused, error);
+        ok(sectionSent == 2 && sectionKept == 0 &&
+               fleet.until([&] { return count("DDATA", "section") >= 1; }, 3000),
+           "  born: the section's values go out live");
+        connections.putDevice("gwv", "section", section, {}, false, online, notFound, error);
+        connections.putDevice("gwv", "section", section, {}, true, online, notFound, error);
+        AppSparkplugEdgeNodeSpec edited = spec;
+        edited.metrics.push_back(metric("dev0", "added"));
+        edited.devices.push_back("section");
+        edited.metrics.push_back(metric("section", "s0"));
+        edited.metrics.push_back(metric("section", "s1"));
+        edited.liveOnlyDevices.insert("section");
+        ok(connections.putEdgeNode(edited, nullptr, error), "  made ordinary, live only again, then a tag added to dev0");
+        fleet.until([&] { return count("DBIRTH", "dev0") > dev0Births; }, 3000);
+        fleet.until([] { return false; }, 300);
+        ok(count("NBIRTH", "") == nbirths && count("DBIRTH", "section") == sectionBirths &&
+               count("DBIRTH", "dev0") == dev0Births + 1,
+           "  dev0 born again for its tag; the node and the section not (" +
+               std::to_string(count("DBIRTH", "section") - sectionBirths) + " section births)");
+        ok(connections.getEdgeNode("gwv", info) && info.spec.liveOnlyDevices.count("section") == 1,
+           "  the section still live only");
+        connections.stop();
+    }
+    host.publish("spBv1.0/STATE/scadav", "", MQ_QOS_1, true);
+    fleet.until([] { return false; }, 100);
+    broker.stop();
+}
+#endif
+
+
 int main() {
+#if defined(__linux__)
+    // First, while no thread runs yet: each forks the life it kills.
+    edgeHistoryThroughKill(1000, false);
+    edgeHistoryThroughKill(0, false);
+    edgeHistoryThroughKill(1000, true);
+    edgeHistoryThroughKill(1000, false, 1);
+    edgeHistoryThroughKill(1000, false, 2);
+    edgeHistoryReallyUndeclared();
+    liveOnlyValues();
+#endif
+    declarationWrittenOnlyWhenChanged();
+    liveOnlyNotSaved();
     largeCallsAtOnce();
     spillWritesWhatItKeeps();
     spillMemoryFlat();

@@ -11,6 +11,15 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Added
+
+- **Live-only devices, for what is only watched while a screen is open**: `PutDevice` with `live_only`, or a device
+  named in `PutEdgeNode`'s `live_only_devices` (`--live-only`, `--live-only-devices` on the command line). Its values
+  are not kept while the node is not born, so nothing of them is written to the disk and none counts in
+  `history_lost`, and it is not saved with the node's declaration: a section put and deleted many times an hour no
+  longer rewrites the whole declaration on a gateway's flash each time, and its values after a restart are no longer
+  reported lost. Moving a device between live only and kept is no birth; `GetEdgeNode` says which are.
+
 ### Fixed
 
 - **A gateway's broker comes back in seconds after it is killed, however its core asks**: a core that polled
@@ -28,7 +37,16 @@ minor version may change the API or the configuration, and says how here.
   `history_max_age_ms`, values that would not read back after a kill or a power cut, and values of a metric a later
   declaration removed or retyped were counted in `history_lost` and nothing else, so a loss could not be traced from
   the log. Each cause is now said once in the log, naming it, and sets `history_dropping`, until what it kept is
-  empty again; the closing line gives how many were lost.
+  empty again; the closing line gives how many were lost. While the loss goes on, how many so far is said again at
+  most once a second, so a server killed before what it kept emptied has still said what it lost.
+- **What a gateway kept while its link was down survives the broker being killed**: an edge node's devices and their
+  metrics were written to the disk only at a clean stop. Killed and started again, the node came back with its own
+  metrics only and was born from that at once, so the values it had kept for its devices were dropped as undeclared,
+  and counted in `history_lost`, in the moment before its application declared the node again - thousands at one
+  kill. The whole declaration is now written `write-after-ms` after it changes, once for a burst of `PutDevice` calls
+  and not at all when the same declaration is put again, so it survives a kill; and a kept value of a device or
+  metric the node does not know yet waits for the application's declaration instead of being dropped. Nothing is
+  lost.
 
 ## [0.1.26]
 

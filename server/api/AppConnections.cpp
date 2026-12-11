@@ -675,6 +675,11 @@ struct AppConnections::EdgeNode {
     uint32_t walksSeen = 0;      // the node's serverWalks() last acted on
     uint32_t commandsSeen = 0;   // the node's commandsApplied() its writes were last let go at
     uint64_t sentUpTo[2] = {0, 0};   // by class: history_first's, then the rest
+    // What it kept next is of a device or metric it does not know, and the
+    // application has not declared the node since this start: held, in its
+    // place, and not looked at again until something changes - a declaration
+    // (applyEdgeNode), a new session or birth, or the oldest let go.
+    bool held = false;
     uint32_t birthsSeen = 0;     // the node's nodeBirthCount() the sent history went out under
     // history_rate: values it may send now, filled as time passes.
     double tokens = 0;
@@ -685,6 +690,10 @@ struct AppConnections::EdgeNode {
     bool dropping = false;
     uint8_t droppingWhy = 0;     // the causes said (LOST_*)
     uint64_t droppedSince = 0;
+    // And while it goes on, how many so far again, backed off: the line that
+    // closes it comes only once what it kept is empty, and a server killed
+    // before then had said only the first of what it lost.
+    SaidSince lossSaid;
     Clock::time_point expiredAt;
     // Devices the application took offline (SetDeviceState): a declaration
     // changed does not bring one back.
@@ -738,6 +747,9 @@ struct AppConnections::EdgeNode {
                 const MqttSparkplugPoint* point = e.library->pointAt(change.point);
                 if (point == nullptr) return;
                 const char* device = e.library->deviceOf(change.point);
+                // A live-only device's values are never written to the disk:
+                // its release then finds nothing to take off (writeJournal).
+                if (device && !e.spec.liveOnlyDevices.empty() && e.spec.liveOnlyDevices.count(device)) return;
                 c.kind = ConnectionOutbox::ReplayChange::Held;
                 c.value.device = device ? device : "";
                 c.value.name = point->name.c_str();
@@ -1407,7 +1419,7 @@ void AppConnections::stop() {
     _signal.signal();
     if (_thread.joinable()) _thread.join();
     _hub.attachConnections(nullptr);
-    saveHosts(Save::Everything);             // devices with them, as they are now: a clean stop keeps them
+    saveHosts();                             // a declaration changed and not yet written (saveHostsSoon), now
     for (auto& one : _connections) close(*one.second);
 }
 
@@ -1462,6 +1474,7 @@ void AppConnections::run() {
         _signal.drain();     // before the work: a post after this wakes the wait below
         for (std::function<void()>& command : commands) command();
         _outbox.writeDue();  // what has waited write-after-ms unacknowledged, to the file
+        if (_hostsPending && Clock::now() >= _hostsDueAt) saveHosts();   // declarations changed (saveHostsSoon)
         bool more = false;
         for (auto& one : _connections) {
             service(*one.second);
@@ -1706,10 +1719,12 @@ static void stopCounting(AppConnections::EdgeNode& e, const std::vector<Connecti
 
 // WHAT AN EDGE NODE KEEPS, LOST: n values gone for one cause, counted in
 // history_lost by the caller. Each cause is said once in the log, and to
-// watchers (history_dropping), until what it kept is empty again - no value
-// is lost unsaid.
+// watchers (history_dropping), until what it kept is empty again; while it
+// goes on, how many so far, backed off (SaidSince) - no value is lost unsaid,
+// a server killed mid-loss included.
 enum : uint8_t { LOST_FULL = 1, LOST_AGE = 2, LOST_UNREADABLE = 4, LOST_UNDECLARED = 8 };
 static void sayLost(AppConnections::EdgeNode& e, uint8_t why, uint64_t n);
+static void sayLostSoFar(AppConnections::EdgeNode& e, Clock::time_point now);
 
 void AppConnections::startEdgeNode(Connection& c) {
     if (c.edge) {
@@ -1869,6 +1884,7 @@ void AppConnections::serviceEdgeNode(Connection& c) {
     }
     expireHistory(e);
     sendHistory(c);
+    sayLostSoFar(e, Clock::now());           // what a burst lost, said a second on, without a later loss to carry it
     if (e.dropping && e.history == 0) {
         diagnostics::warning("connections", "sparkplug edge node \"%s\": what it kept is empty again; %llu of its values were "
                              "lost meanwhile (history_lost counts every one)\n",
@@ -1876,6 +1892,7 @@ void AppConnections::serviceEdgeNode(Connection& c) {
         e.dropping = false;
         e.droppingWhy = 0;
         e.droppedSince = 0;
+        e.lossSaid = SaidSince();            // in that total: the next loss starts afresh
     }
     // What waited write-after-ms unproven, under either sync setting: sync
     // full is for what a client handed the server (a QoS 1/2 publish, a
@@ -2026,6 +2043,7 @@ void AppConnections::sendHistory(Connection& c) {
         // The session ended before what was sent could be trusted to have arrived.
         e.sentHistory.clear();
         e.sentUpTo[0] = e.sentUpTo[1] = 0;
+        e.held = false;
         e.tokens = 0;
         e.tokensAt = Clock::now();
         return;
@@ -2038,11 +2056,13 @@ void AppConnections::sendHistory(Connection& c) {
         e.birthsSeen = node.nodeBirthCount();
         e.sentHistory.clear();
         e.sentUpTo[0] = e.sentUpTo[1] = 0;
+        e.held = false;
     }
     const Clock::time_point now = Clock::now();
     // What went since the last probe: one now (none on its way already).
     if (!e.sentHistory.empty() && (int32_t)(node.probesSent() - e.sentHistory.back().probe) <= 0) node.proveNow();
     if (e.history <= e.sentHistory.size() || e.sentHistory.size() >= 65536) return;
+    if (e.held) return;                      // waiting for its declaration: not read again every pass
     size_t batch = 64;
     if (e.spec.historyRate != 0) {
         const double rate = e.spec.historyRate;
@@ -2071,21 +2091,41 @@ void AppConnections::sendHistory(Connection& c) {
     std::string device;
     // Let go: unreadable, or of a metric a later declaration removed or gave
     // another datatype - counted lost. (Gone from the outbox, so the next look
-    // does not meet it again.)
+    // does not meet it again.) A device or metric it does not know, while the
+    // application has not declared the node since this start, is not that:
+    // the node runs on the declaration it saved, and the application's -
+    // milliseconds after a restart, or after a kill before a change was
+    // written - may have it. Held then, and everything after it, in order.
+    const bool declared = _declaredHere.count(e.spec.id) != 0;
+    // Said for the batch, not value by value: the first line gives how many.
+    uint64_t unreadable = 0, undeclared = 0;
     auto lose = [&](const ConnectionOutbox::Kept& k, uint8_t why) {
         _outbox.drop(k.id);
         e.history -= std::min<uint64_t>(e.history, 1);
         e.historyBytes -= std::min<uint64_t>(e.historyBytes, k.bytes);
         e.historyLost++;
-        sayLost(e, why, 1);
+        (why == LOST_UNREADABLE ? unreadable : undeclared)++;
     };
     for (size_t i = 0; i < kept.size(); i++) {
+        // Of a device live only now - kept before it was made so, or by a
+        // version that kept every device's: let go, and not counted lost.
+        // Nobody was promised it.
+        if (!e.spec.liveOnlyDevices.empty() && e.spec.liveOnlyDevices.count(kept[i].message.clientId)) {
+            _outbox.drop(kept[i].id);
+            e.history -= std::min<uint64_t>(e.history, 1);
+            e.historyBytes -= std::min<uint64_t>(e.historyBytes, kept[i].bytes);
+            continue;
+        }
         if (!valueOfKept(kept[i].message, sets[i])) {
             lose(kept[i], LOST_UNREADABLE);
             continue;
         }
         if (!records.empty() && kept[i].message.clientId != device) break;
         const int at = node.indexOf(e.device(kept[i].message.clientId), sets[i].name.c_str());
+        if (at < 0 && !declared) {
+            e.held = true;
+            break;
+        }
         if (at < 0 || node.pointAt((size_t)at)->type != sets[i].value.type) {
             lose(kept[i], LOST_UNDECLARED);
             continue;
@@ -2099,6 +2139,8 @@ void AppConnections::sendHistory(Connection& c) {
         records.push_back(r);
         sent.push_back(EdgeNode::Sent{kept[i].id, now, kept[i].bytes, node.probesSent()});
     }
+    sayLost(e, LOST_UNREADABLE, unreadable);
+    sayLost(e, LOST_UNDECLARED, undeclared);
     if (records.empty() || !node.publishRecords(records.data(), records.size(), true)) return;
     for (const EdgeNode::Sent& one : sent) e.sentHistory.push_back(one);
     e.sentUpTo[which] = sent.back().id;
@@ -2123,6 +2165,7 @@ void AppConnections::makeRoom(EdgeNode& e, size_t bytes) {
         stopCounting(e, lost);
         if (!made) break;
         if (dropped.id == 0) continue;      // only rows that would not read; counted
+        e.held = false;                     // perhaps what it held: looked at again
         e.history -= std::min<uint64_t>(e.history, 1);
         e.historyBytes -= std::min<uint64_t>(e.historyBytes, dropped.bytes);
         e.historyLost++;
@@ -2154,6 +2197,7 @@ void AppConnections::expireHistory(EdgeNode& e) {
                 gone++;
             }
             sayLost(e, LOST_AGE, gone);
+            if (gone) e.held = false;           // perhaps what it held: looked at again
             if (gone < page.size() || page.empty()) break;
         }
     }
@@ -2175,6 +2219,7 @@ void AppConnections::saveEdgeState(EdgeNode& e, bool now) {
     std::string values = "[";
     bool first = true;
     for (const AppSparkplugMetricDeclaration& m : e.spec.metrics) {
+        if (!m.device.empty() && e.spec.liveOnlyDevices.count(m.device)) continue;   // not declared after a restart
         const int index = node.indexOf(e.device(m.device), m.name.c_str());
         if (index < 0 || e.setAtMs[(size_t)index] == 0) continue;     // never set
         const MqttSparkplugValue v = node.valueAt((size_t)index);
@@ -3389,12 +3434,27 @@ static void stopCounting(AppConnections::EdgeNode& e, const std::vector<Connecti
     sayLost(e, LOST_UNREADABLE, lost.size());
 }
 
+// How many it lost since last said, and so far, while it goes on.
+static void sayLostSoFar(AppConnections::EdgeNode& e, Clock::time_point now) {
+    if (!e.lossSaid.due(now)) return;
+    diagnostics::warning("connections", "sparkplug edge node \"%s\": %llu more of the values it kept lost since last said "
+                         "(%llu lost so far; %llu values, %llu bytes kept)\n", e.spec.id.c_str(),
+                         (unsigned long long)e.lossSaid.unsaid, (unsigned long long)e.droppedSince,
+                         (unsigned long long)e.history, (unsigned long long)e.historyBytes);
+    e.lossSaid.said(now);
+}
+
 static void sayLost(AppConnections::EdgeNode& e, uint8_t why, uint64_t n) {
     if (n == 0) return;
     e.droppedSince += n;
     e.dropping = true;
-    if ((e.droppingWhy & why) != 0) return;
+    const Clock::time_point now = Clock::now();
+    if ((e.droppingWhy & why) != 0) {
+        if (e.lossSaid.add(n, now)) sayLostSoFar(e, now);
+        return;
+    }
     e.droppingWhy |= why;
+    e.lossSaid.said(now);                       // this line says them
     const char* what =
         why == LOST_FULL  ? "what it keeps is full (history_max or history_max_bytes): its oldest values are dropped from now on" :
         why == LOST_AGE   ? "values it kept passed history_max_age_ms and are dropped" :
@@ -3746,6 +3806,7 @@ AppSparkplugEdgeNodeInfo edgeInfoOf(const AppSparkplugEdgeNodeSpec& spec, const 
         info.spec.primaryHostId = spec.primaryHostId;
         info.spec.rebirthOnHostOnline = spec.rebirthOnHostOnline;
         info.spec.devices = spec.devices;
+        info.spec.liveOnlyDevices = spec.liveOnlyDevices;
         info.spec.historyMax = spec.historyMax;
         info.spec.historyMaxBytes = spec.historyMaxBytes;
         info.spec.historyMaxAgeMs = spec.historyMaxAgeMs;
@@ -3818,6 +3879,12 @@ bool checkEdgeSpec(const AppSparkplugEdgeNodeSpec& spec, std::string& error, con
         }
         if (!devices.insert(d).second) {
             error = "device \"" + d + "\" is named twice";
+            return false;
+        }
+    }
+    for (const std::string& d : spec.liveOnlyDevices) {
+        if (!devices.count(d)) {
+            error = "live-only device \"" + d + "\" is not in devices";
             return false;
         }
     }
@@ -4011,7 +4078,7 @@ void AppConnections::redeclare(Connection& c, const AppSparkplugEdgeNodeSpec& ne
     for (const std::string& d : added) node.deviceOnline(d.c_str());
 }
 
-bool AppConnections::applyEdgeNode(const AppSparkplugEdgeNodeSpec& spec, std::string& error, bool devicesOnly) {
+bool AppConnections::applyEdgeNode(const AppSparkplugEdgeNodeSpec& spec, std::string& error) {
     auto on = _connections.find(spec.connection);
     if (on != _connections.end() && on->second->spec.reconnectWhenAsked) {
         error = whenAskedRefusal(on->second->spec, "edge node");
@@ -4037,7 +4104,13 @@ bool AppConnections::applyEdgeNode(const AppSparkplugEdgeNodeSpec& spec, std::st
     auto had = _edgeNodes.find(spec.id);
     const std::string before = had == _edgeNodes.end() ? std::string() : had->second.connection;
     _edgeNodes[spec.id] = spec;
-    saveHosts(devicesOnly ? Save::DevicesChanged : Save::Runtime);
+    saveHostsSoon();
+    // The application's own declaration: what the node held for a device or
+    // metric it did not know is sent now, or, still unknown, really undeclared.
+    _declaredHere.insert(spec.id);
+    if (on != _connections.end() && on->second->edge && on->second->edge->spec.id == spec.id) {
+        on->second->edge->held = false;
+    }
     // Running, in the session it keeps: its declarations changed there.
     if (on != _connections.end() && on->second->edge && on->second->edge->spec.id == spec.id &&
         sameSession(on->second->edge->spec, spec)) {
@@ -4080,8 +4153,8 @@ bool AppConnections::putEdgeNode(const AppSparkplugEdgeNodeSpec& spec, AppSparkp
 
 bool AppConnections::putDevice(const std::string& id, const std::string& device,
                                const std::vector<AppSparkplugMetricDeclaration>& metrics,
-                               const std::vector<AppSparkplugTemplateDefinition>& templates, bool& online,
-                               bool& notFound, std::string& error) {
+                               const std::vector<AppSparkplugTemplateDefinition>& templates, bool liveOnly,
+                               bool& online, bool& notFound, std::string& error) {
     bool ok = false;
     notFound = false;
     online = false;
@@ -4099,13 +4172,16 @@ bool AppConnections::putDevice(const std::string& id, const std::string& device,
             next.devices.push_back(device);
         }
         next.metrics.replace(device, metrics);
+        // Said on every call: without it, an ordinary device again.
+        if (liveOnly) next.liveOnlyDevices.insert(device);
+        else next.liveOnlyDevices.erase(device);
         for (const AppSparkplugTemplateDefinition& t : templates) {
             auto same = std::find_if(next.templates.begin(), next.templates.end(),
                                      [&](const AppSparkplugTemplateDefinition& d) { return d.name == t.name; });
             if (same == next.templates.end()) next.templates.push_back(t);
             else *same = t;
         }
-        if (!checkEdgeSpec(next, error, &device) || !applyEdgeNode(next, error, true)) return;
+        if (!checkEdgeSpec(next, error, &device) || !applyEdgeNode(next, error)) return;
         auto at = _connections.find(next.connection);
         online = at != _connections.end() && at->second->edge && at->second->edge->library->deviceIsOnline(device.c_str());
         ok = true;
@@ -4127,8 +4203,9 @@ bool AppConnections::removeDevice(const std::string& id, const std::string& devi
         }
         AppSparkplugEdgeNodeSpec next = spec->second;
         next.devices.erase(std::remove(next.devices.begin(), next.devices.end(), device), next.devices.end());
+        next.liveOnlyDevices.erase(device);
         next.metrics.erase(device);
-        ok = applyEdgeNode(next, error, true);
+        ok = applyEdgeNode(next, error);
     });
     return ok;
 }
@@ -4179,6 +4256,7 @@ bool AppConnections::removeEdgeNode(const std::string& id) {
         _outbox.replayDropAll(id);
         if (!_directory.empty()) std::remove((_directory + "/" + edgeStateName(id)).c_str());
         _edgeNodes.erase(spec);
+        _declaredHere.erase(id);
         saveHosts();
         found = true;
         AppSparkplugEdgeNodeInfo gone;
@@ -4298,8 +4376,11 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
         // Kept, to go as history once it is born: every value while it is not,
         // and one that could not go live now (the replay window first, the link's
         // queue full) while it is.
+        // A live-only device's are not: neither sent nor kept, never on the
+        // disk, never counted lost - promised to no one.
+        const bool liveOnly = !device.empty() && e->spec.liveOnlyDevices.count(device) != 0;
         auto keep = [&](const AppSparkplugSet& set, size_t index, int32_t quality) {
-            if (e->spec.historyMax == 0) return;
+            if (e->spec.historyMax == 0 || liveOnly) return;
             const AppMessage message = keptValue(device, set, quality);
             makeRoom(*e, message.topic.size() + message.payload.size());
             uint64_t ignored = 0;
@@ -4581,10 +4662,17 @@ void AppConnections::announceEdgeInfo(const AppSparkplugEdgeNodeInfo& info) {
     for (auto& one : tell) one(info);
 }
 
-void AppConnections::saveHosts(Save what) {
+void AppConnections::saveHostsSoon() {
+    if (_hostsPending) return;                  // a burst of them: written once, at the first one's time
+    _hostsPending = true;
+    // write-after-ms under either sync setting, as the node's live values:
+    // what a burst of changes costs is one write of the whole file.
+    _hostsDueAt = Clock::now() + std::chrono::milliseconds(_journalAfterMs);
+}
+
+void AppConnections::saveHosts() {
+    _hostsPending = false;
     if (_directory.empty()) return;
-    if (what == Save::DevicesChanged) return;    // at the clean stop
-    const bool devicesToo = what == Save::Everything;
     std::string text = "[";
     bool first = true;
     for (const auto& one : _hosts) {
@@ -4613,11 +4701,19 @@ void AppConnections::saveHosts(Save what) {
         o.add("historyRate", (long long)n.historyRate);
         if (n.replayWindow) o.add("replayWindow", (long long)n.replayWindow);
         if (n.rebirthOnHostOnline) o.add("rebirthOnHostOnline", true);
-        o.raw("devices", json::array(devicesToo ? n.devices : std::vector<std::string>()));
+        // A live-only device is not saved, nor its metrics: a screen's section
+        // put and deleted many times an hour rewrote the whole file each time,
+        // on a gateway's flash, and after a restart the application puts it
+        // again if it still wants it.
+        std::vector<std::string> devices;
+        for (const std::string& d : n.devices) {
+            if (!n.liveOnlyDevices.count(d)) devices.push_back(d);
+        }
+        o.raw("devices", json::array(devices));
         std::string metrics = "[";
         bool firstMetric = true;
         for (const AppSparkplugMetricDeclaration& m : n.metrics) {
-            if (!devicesToo && !m.device.empty()) continue;
+            if (!m.device.empty() && n.liveOnlyDevices.count(m.device)) continue;
             json::Object d;
             d.add("name", m.name).add("device", m.device).add("datatype", (long long)m.datatype);
             d.add("writable", m.writable).add("units", m.units).add("hasRange", m.hasRange);
@@ -4639,10 +4735,18 @@ void AppConnections::saveHosts(Save what) {
         text += (first ? "\n" : ",\n") + o.str();
         first = false;
     }
-    // The same again - an application putting its node as it reconnects -
-    // is not written.
+    // The same again - an application putting its node as it reconnects,
+    // after a restart too (loadHosts) - is not written.
     const size_t hash = std::hash<std::string>()(text);
     if (hash != _nodesSaved && writePrivate(_directory + "/sparkplug-nodes.json", text + "\n]\n")) _nodesSaved = hash;
+}
+
+// The hash saveHosts() gives the text it wrote to `file`: the same text
+// again is not written after a restart either.
+static size_t savedHashOf(const std::string& file) {
+    static const std::string end = "\n]\n";
+    if (file.size() < end.size() || file.compare(file.size() - end.size(), end.size(), end) != 0) return 0;
+    return std::hash<std::string>()(file.substr(0, file.size() - end.size()));
 }
 
 bool AppConnections::loadHosts(std::string& error) {
@@ -4655,6 +4759,7 @@ bool AppConnections::loadHosts(std::string& error) {
             error = _directory + "/sparkplug-nodes.json: not JSON";
             return false;
         }
+        _nodesSaved = savedHashOf(text.str());
         for (const json::Value& v : all.items) {
             AppSparkplugEdgeNodeSpec n;
             n.id = v.str("id");
@@ -4703,6 +4808,7 @@ bool AppConnections::loadHosts(std::string& error) {
         error = _directory + "/sparkplug-hosts.json: not JSON";
         return false;
     }
+    _hostsSaved = savedHashOf(text.str());
     for (const json::Value& v : all.items) {
         AppSparkplugHostSpec h;
         h.id = v.str("id");

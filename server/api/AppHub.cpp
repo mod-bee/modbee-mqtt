@@ -750,18 +750,16 @@ void AppHub::promote(Group& group) {
 void AppHub::droppedOldest(Group& group, uint64_t n) {
     group.droppedOldest += n;
     _droppedOldest += n;
-    _droppedUnsaid += n;
     const Clock::time_point now = Clock::now();
-    if (now - _droppedSaidAt < std::chrono::seconds(1)) return;
-    _droppedSaidAt = now;
+    if (!_droppedSaid.add(n, now)) return;
     const std::string where = group.connection.empty() ? std::string() : " on connection \"" + group.connection + "\"";
     diagnostics::warning("messages",
                          "consumer group \"%s\"%s is full - its memory share%s: %llu of its oldest message(s) dropped "
                          "(%llu by every group since last said); its application is behind or gone\n",
                          group.name.empty() ? "(a stream of its own)" : group.name.c_str(), where.c_str(),
                          canSpill(group) ? " and its disk allowance" : "", (unsigned long long)n,
-                         (unsigned long long)_droppedUnsaid);
-    _droppedUnsaid = 0;
+                         (unsigned long long)_droppedSaid.unsaid);
+    _droppedSaid.said(now);
 }
 
 // READ BACK what was promoted, and READ AHEAD the ids of what comes after:

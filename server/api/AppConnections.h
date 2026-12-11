@@ -46,11 +46,13 @@
 #include "sparkplug/MqttSparkplugValue.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -388,6 +390,10 @@ struct AppSparkplugEdgeNodeSpec {
     bool rebirthOnHostOnline = false;      // born again for each host whose STATE comes online
     uint32_t replayWindow = 0;             // live values kept until proven delivered; 0: twice its metrics, at least 4096
     std::vector<std::string> devices;
+    // Those of `devices` whose values are live only: not kept while it is not
+    // born, and not saved with its declaration (sparkplug-nodes.json) - what
+    // a screen watches for a while, put and deleted many times an hour.
+    std::set<std::string> liveOnlyDevices;
     AppSparkplugDeclarations metrics;
     // What it keeps while not born - values, bytes, age; 0: no limit of that
     // kind. Past one, the oldest go (counted), samples before history_first's.
@@ -604,9 +610,10 @@ public:
     // born, and its DBIRTH, in the same session. A new or changed definition is
     // in the NBIRTH only, so the node is born again (same bdSeq). `online`:
     // whether it is born now. `notFound`: no such edge node (or device, to remove).
+    // `liveOnly`: its values are not kept, nor it saved (AppSparkplugEdgeNodeSpec).
     bool putDevice(const std::string& id, const std::string& device,
                    const std::vector<AppSparkplugMetricDeclaration>& metrics,
-                   const std::vector<AppSparkplugTemplateDefinition>& templates, bool& online,
+                   const std::vector<AppSparkplugTemplateDefinition>& templates, bool liveOnly, bool& online,
                    bool& notFound, std::string& error);
     // Its DDEATH, and gone - with its metrics, and what was kept of them.
     bool removeDevice(const std::string& id, const std::string& device, bool& notFound, std::string& error);
@@ -683,17 +690,27 @@ private:
     void regroupHost(Host& host, const AppSparkplugHostSpec& spec);   // its new groups, its session kept
     void serviceHost(Connection& connection);
     // Hosts and edge nodes to the state directory - what an operator or an
-    // application set, never what runs (online devices, seq, values). Only
-    // what changed: the same text again is not written.
-    //   Runtime: hosts, and each node with its own declarations only.
-    //   DevicesChanged: nothing now. A gateway's sections come and go as
-    //     screens watch them, and each PutDevice rewrote every declaration of
-    //     every node - 9.6 MB a time, 220 MB as a gateway put its 45.
-    //   Everything: devices too - at a clean stop (stop()). After a kill the
-    //     application declares its devices again as its stream reconnects.
-    enum class Save { Runtime, DevicesChanged, Everything };
-    void saveHosts(Save what = Save::Runtime);
+    // application set, never what runs (online devices, seq, values). The
+    // whole declaration, every device and metric: a server killed comes back
+    // with it complete, so what a node kept for its devices is theirs again
+    // before the application declares them, not dropped as undeclared. Only
+    // what changed: the same text again is not written - a gateway's core
+    // putting the same declaration as it reconnects writes nothing.
+    void saveHosts();
+    // A declaration changed (PutEdgeNode, PutDevice, RemoveDevice): saved
+    // write-after-ms from the first change, once for all of them. A gateway's
+    // sections come and go as screens watch them, and saved at each PutDevice
+    // that rewrote every declaration of every node - 9.6 MB a time, 220 MB as
+    // a gateway put its 45.
+    void saveHostsSoon();
     size_t _nodesSaved = 0, _hostsSaved = 0;   // hashes of what is on the disk
+    bool _hostsPending = false;                // saveHostsSoon() asked; written at _hostsDueAt
+    std::chrono::steady_clock::time_point _hostsDueAt;
+    // Edge nodes the application declared since this start (PutEdgeNode,
+    // PutDevice, RemoveDevice). Until it has, a kept value of a device or
+    // metric the node does not know is held, not dropped: the declaration the
+    // node started from may be older than the application's (sendHistory).
+    std::set<std::string> _declaredHere;
     bool loadHosts(std::string& error);
     void startEdgeNode(Connection& connection);
     void restoreSome(Connection& connection);   // what it kept, a page at a time, then it connects
@@ -713,7 +730,7 @@ private:
     // A spec stored and applied: where it runs, born anew when its session
     // must change (connection, group, node, primary host), else its
     // declarations changed in the session it has.
-    bool applyEdgeNode(const AppSparkplugEdgeNodeSpec& spec, std::string& error, bool devicesOnly = false);
+    bool applyEdgeNode(const AppSparkplugEdgeNodeSpec& spec, std::string& error);
     void redeclare(Connection& connection, const AppSparkplugEdgeNodeSpec& next);
     // Room for one more value of `bytes` in what it keeps, the oldest dropped
     // for it; and what is older than its age limit, dropped.

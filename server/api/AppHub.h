@@ -50,6 +50,32 @@
 #include <unordered_map>
 #include <vector>
 
+// A LOSS THAT GOES ON, SAID BACKED OFF: counted as it happens, and said with
+// everything since the last time folded in - a second after the first line,
+// then each gap twice the last, to a line a minute however long it goes on
+// (a gateway's log is on its flash), and a second again once it has stopped
+// for twice its gap. A process killed mid-loss has said all but its last gap
+// of it. Nothing is said while nothing is lost.
+struct SaidSince {
+    uint64_t unsaid = 0;                         // counted, not said yet
+    std::chrono::steady_clock::time_point at;    // when it was last said
+    std::chrono::seconds gap{1};                 // until it is said again
+    // `n` more lost; true when it is time to say what is unsaid (then said()).
+    bool add(uint64_t n, std::chrono::steady_clock::time_point now) {
+        if (unsaid == 0 && now - at >= 2 * gap) gap = std::chrono::seconds(1);
+        unsaid += n;
+        return due(now);
+    }
+    bool due(std::chrono::steady_clock::time_point now) const {
+        return unsaid != 0 && now - at >= gap;
+    }
+    void said(std::chrono::steady_clock::time_point now) {
+        if (unsaid != 0) gap = std::min<std::chrono::seconds>(gap * 2, std::chrono::seconds(60));
+        unsaid = 0;
+        at = now;
+    }
+};
+
 // A client event, from the server's own $modbee/events/... (BrokerEvents).
 struct AppClientEvent {
     enum Kind : uint8_t { Unknown, Connected, Disconnected, Subscribed, Unsubscribed, ServerStarted,
@@ -396,8 +422,7 @@ private:
     bool _refillWanted = false;                  // under _lock
     // Into memory, as every group holds a message it has room for.
     void hold(Group& group, const std::shared_ptr<const AppMessage>& message, uint64_t cost, uint64_t* change);
-    std::chrono::steady_clock::time_point _droppedSaidAt;
-    uint64_t _droppedUnsaid = 0;
+    SaidSince _droppedSaid;                      // what every group dropped, said backed off
 
     // `change`: the GroupStore change that keeps it, 0 when not kept.
     bool take(Group& group, const std::shared_ptr<const AppMessage>& message, uint64_t* change = nullptr);
