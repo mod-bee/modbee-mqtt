@@ -11,6 +11,11 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.28]
+
+A PLC that dies no longer holds back the history of the others on its gateway: each device's history goes in its own
+order, an offline device's waiting for it at no CPU cost while the rest goes on.
+
 ### Fixed
 
 - **One device offline no longer holds back the others' history**: what an edge node kept went out in one order
@@ -1772,7 +1777,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.27...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.28...HEAD
+[0.1.28]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.27...v0.1.28
 [0.1.27]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.26...v0.1.27
 [0.1.26]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.25...v0.1.26
 [0.1.25]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.24...v0.1.25
