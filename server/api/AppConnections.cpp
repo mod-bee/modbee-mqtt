@@ -29,6 +29,7 @@
 #include <mutex>
 #include <random>
 #include <sstream>
+#include <unordered_set>
 
 #include "ServerOs.h"
 #include "GroupStore.h"
@@ -672,15 +673,38 @@ struct AppConnections::EdgeNode {
         uint32_t probe;          // the node's probesSent() when it went: proven once a later probe is answered
     };
     std::vector<Sent> sentHistory;
+    std::unordered_set<uint64_t> inFlight;   // sentHistory's ids: passed over when read again
     uint32_t walksSeen = 0;      // the node's serverWalks() last acted on
     uint32_t commandsSeen = 0;   // the node's commandsApplied() its writes were last let go at
-    uint64_t sentUpTo[2] = {0, 0};   // by class: history_first's, then the rest
-    // What it kept next is of a device or metric it does not know, and the
-    // application has not declared the node since this start, or of a device
-    // offline: held, in its place, and not looked at again until something
-    // changes - a declaration (applyEdgeNode), a device online (deviceState),
-    // a new session or birth, or the oldest let go.
+    // EACH DEVICE'S HISTORY IN ITS OWN ORDER. What it kept is read in one id
+    // order, by class (history_first's, then the rest): at or before
+    // sentUpTo, every value is sent and on its way, or of a device waiting.
+    uint64_t sentUpTo[2] = {0, 0};
+    // A device offline: Sparkplug sends a device's data only while it is
+    // born, so its values are passed over where they are met, and wait - the
+    // other devices' go on. (They waited behind it: one PLC dead held back
+    // every device's history for as long as it stayed dead.) By class, each
+    // with the id before the first of it passed over. Born again
+    // (devicesBornSeen), it is read again from there, in its order, what went
+    // meanwhile passed over (inFlight).
+    std::map<std::string, uint64_t> waiting[2];
+    uint32_t devicesBornSeen = 0;    // the node's birthCount() waiting was last looked at under
+    // Nothing to send now: what it kept next is of a device or metric it does
+    // not know, and the application has not declared the node since this
+    // start (held, and all after it, in its place); or all that is left is
+    // on its way or of devices waiting. Not read again every pass until
+    // something changes - a declaration (applyEdgeNode), a device online
+    // (deviceState, a birth), a new session, a value kept, or the oldest let go.
     bool held = false;
+    // A new session, or a birth: what is not proven goes again, from the first.
+    void sendAgain() {
+        sentHistory.clear();
+        inFlight.clear();
+        sentUpTo[0] = sentUpTo[1] = 0;
+        waiting[0].clear();
+        waiting[1].clear();
+        held = false;
+    }
     uint32_t birthsSeen = 0;     // the node's nodeBirthCount() the sent history went out under
     // history_rate: values it may send now, filled as time passes.
     double tokens = 0;
@@ -2016,8 +2040,9 @@ void AppConnections::settleReplay(Connection& c) {
 }
 
 // Born again: what was kept goes, oldest first, history_first's before the
-// rest, a device at a time, at most history_rate values a second - live
-// values never wait for it (setValues() publishes them at once).
+// rest, a device at a time - each device's in its own order, one offline
+// waiting for it while the others' go on - at most history_rate values a
+// second. Live values never wait for it (setValues() publishes them at once).
 void AppConnections::sendHistory(Connection& c) {
     EdgeNode& e = *c.edge;
     MqttSparkplugNode& node = *e.library;
@@ -2034,6 +2059,7 @@ void AppConnections::sendHistory(Connection& c) {
         while (confirmed < e.sentHistory.size() &&
                (int32_t)(node.probesProven() - e.sentHistory[confirmed].probe) > 0) {
             _outbox.drop(e.sentHistory[confirmed].id);
+            e.inFlight.erase(e.sentHistory[confirmed].id);
             e.history -= std::min<uint64_t>(e.history, 1);
             e.historyBytes -= std::min<uint64_t>(e.historyBytes, e.sentHistory[confirmed].bytes);
             confirmed++;
@@ -2042,9 +2068,7 @@ void AppConnections::sendHistory(Connection& c) {
     }
     if (!node.isBorn() || !c.client.isConnected()) {
         // The session ended before what was sent could be trusted to have arrived.
-        e.sentHistory.clear();
-        e.sentUpTo[0] = e.sentUpTo[1] = 0;
-        e.held = false;
+        e.sendAgain();
         e.tokens = 0;
         e.tokensAt = Clock::now();
         return;
@@ -2055,15 +2079,30 @@ void AppConnections::sendHistory(Connection& c) {
     // its order, as after a session that ended: a value twice, never a gap.
     if (node.nodeBirthCount() != e.birthsSeen) {
         e.birthsSeen = node.nodeBirthCount();
-        e.sentHistory.clear();
-        e.sentUpTo[0] = e.sentUpTo[1] = 0;
-        e.held = false;
+        e.sendAgain();
+    }
+    // A DEVICE BORN AGAIN (SetDeviceState online, or a DBIRTH it owed): what
+    // it kept is read again from where it began to wait - or one no longer
+    // declared, to be let go. Looked at only when a birth went.
+    if (node.birthCount() != e.devicesBornSeen) {
+        e.devicesBornSeen = node.birthCount();
+        for (int which = 0; which < 2; which++) {
+            for (auto w = e.waiting[which].begin(); w != e.waiting[which].end();) {
+                if (!node.deviceIsOnline(w->first.c_str()) && node.deviceIndexOf(w->first.c_str()) >= 0) {
+                    ++w;
+                    continue;
+                }
+                e.sentUpTo[which] = std::min(e.sentUpTo[which], w->second);
+                e.held = false;
+                w = e.waiting[which].erase(w);
+            }
+        }
     }
     const Clock::time_point now = Clock::now();
     // What went since the last probe: one now (none on its way already).
     if (!e.sentHistory.empty() && (int32_t)(node.probesSent() - e.sentHistory.back().probe) <= 0) node.proveNow();
     if (e.history <= e.sentHistory.size() || e.sentHistory.size() >= 65536) return;
-    if (e.held) return;                      // waiting for its declaration: not read again every pass
+    if (e.held) return;                      // nothing to send until something changes: not read again every pass
     size_t batch = 64;
     if (e.spec.historyRate != 0) {
         const double rate = e.spec.historyRate;
@@ -2073,23 +2112,6 @@ void AppConnections::sendHistory(Connection& c) {
         if (e.tokens < 1) return;
         batch = std::min<size_t>(batch, (size_t)e.tokens);
     }
-    std::vector<ConnectionOutbox::Kept> kept;
-    int which = 0;
-    // history_first's first, and while any of it remains: a batch of it that
-    // would not read is looked at again, not taken to mean it is all sent -
-    // that sent ordinary history ahead of it.
-    while (which < 2) {
-        std::vector<ConnectionOutbox::Kept> lost;
-        kept = _outbox.next(which == 0 ? e.firstKey() : e.key(), e.sentUpTo[which], batch, &lost);
-        stopCounting(e, lost);
-        if (!kept.empty()) break;
-        if (lost.empty()) which++;
-    }
-    if (kept.empty()) return;
-    std::vector<AppSparkplugSet> sets(kept.size());
-    std::vector<MqttSparkplugRecord> records;
-    std::vector<EdgeNode::Sent> sent;
-    std::string device;
     // Let go: unreadable, or of a metric a later declaration removed or gave
     // another datatype - counted lost. (Gone from the outbox, so the next look
     // does not meet it again.) A device or metric it does not know, while the
@@ -2107,54 +2129,114 @@ void AppConnections::sendHistory(Connection& c) {
         e.historyLost++;
         (why == LOST_UNREADABLE ? unreadable : undeclared)++;
     };
-    for (size_t i = 0; i < kept.size(); i++) {
-        // Of a device live only now - kept before it was made so, or by a
-        // version that kept every device's: let go, and not counted lost.
-        // Nobody was promised it.
-        if (!e.spec.liveOnlyDevices.empty() && e.spec.liveOnlyDevices.count(kept[i].message.clientId)) {
-            _outbox.drop(kept[i].id);
-            e.history -= std::min<uint64_t>(e.history, 1);
-            e.historyBytes -= std::min<uint64_t>(e.historyBytes, kept[i].bytes);
+    std::vector<ConnectionOutbox::Kept> kept;
+    std::vector<AppSparkplugSet> sets;
+    std::vector<MqttSparkplugRecord> records;
+    std::vector<EdgeNode::Sent> sent;
+    std::string device;
+    int which = 0;
+    // The last read and done with (sent, let go or passed over), and where
+    // it was before the first sent: published, sentUpTo moves to the one;
+    // not, to the other - what was passed over after it is met again.
+    uint64_t upTo = 0, beforeFirst = 0;
+    // A page passed over whole - a device waiting, what is on its way - is
+    // not a batch: the next is read, larger, for a few milliseconds a pass
+    // at most.
+    const Clock::time_point until = now + std::chrono::milliseconds(5);
+    size_t page = batch;
+    // history_first's first, and while any of it remains: a batch of it that
+    // would not read is looked at again, not taken to mean it is all sent -
+    // that sent ordinary history ahead of it.
+    while (which < 2 && records.empty() && !e.held) {
+        std::vector<ConnectionOutbox::Kept> lost;
+        kept = _outbox.next(which == 0 ? e.firstKey() : e.key(), e.sentUpTo[which], page, &lost);
+        stopCounting(e, lost);
+        if (kept.empty()) {
+            if (lost.empty()) which++;
             continue;
         }
-        if (!valueOfKept(kept[i].message, sets[i])) {
-            lose(kept[i], LOST_UNREADABLE);
-            continue;
+        sets.assign(kept.size(), AppSparkplugSet());
+        upTo = e.sentUpTo[which];
+        for (size_t i = 0; i < kept.size(); i++) {
+            const std::string& of = kept[i].message.clientId;
+            // Sent, and on its way: met again once a device came back.
+            if (e.inFlight.count(kept[i].id)) {
+                upTo = kept[i].id;
+                continue;
+            }
+            // Of a device live only now - kept before it was made so, or by a
+            // version that kept every device's: let go, and not counted lost.
+            // Nobody was promised it.
+            if (!e.spec.liveOnlyDevices.empty() && e.spec.liveOnlyDevices.count(of)) {
+                _outbox.drop(kept[i].id);
+                e.history -= std::min<uint64_t>(e.history, 1);
+                e.historyBytes -= std::min<uint64_t>(e.historyBytes, kept[i].bytes);
+                upTo = kept[i].id;
+                continue;
+            }
+            // Of a device waiting: passed over, in its place.
+            if (!of.empty() && e.waiting[which].count(of)) {
+                upTo = kept[i].id;
+                continue;
+            }
+            if (!valueOfKept(kept[i].message, sets[i])) {
+                lose(kept[i], LOST_UNREADABLE);
+                upTo = kept[i].id;
+                continue;
+            }
+            if (!records.empty() && (of != device || records.size() >= batch)) break;
+            const int at = node.indexOf(e.device(of), sets[i].name.c_str());
+            if (at < 0 && !declared) {
+                e.held = true;
+                break;
+            }
+            if (at < 0 || node.pointAt((size_t)at)->type != sets[i].value.type) {
+                lose(kept[i], LOST_UNDECLARED);
+                upTo = kept[i].id;
+                continue;
+            }
+            // Of a device offline (SetDeviceState): it waits for the device,
+            // from here, and is passed over meanwhile - not read again every
+            // pass (it was: a fifth of a core for as long as a PLC stayed
+            // dead), and holding back no other device's. The node's own
+            // values never wait.
+            if (!of.empty() && !node.deviceIsOnline(of.c_str())) {
+                e.waiting[which].emplace(of, kept[i].id - 1);
+                upTo = kept[i].id;
+                continue;
+            }
+            if (records.empty()) beforeFirst = upTo;
+            device = of;
+            MqttSparkplugRecord r;
+            r.index = (size_t)at;
+            r.value = sets[i].value;
+            r.timestamp = sets[i].timestamp;
+            r.quality = sets[i].quality;
+            records.push_back(r);
+            sent.push_back(EdgeNode::Sent{kept[i].id, now, kept[i].bytes, node.probesSent()});
+            upTo = kept[i].id;
         }
-        if (!records.empty() && kept[i].message.clientId != device) break;
-        const int at = node.indexOf(e.device(kept[i].message.clientId), sets[i].name.c_str());
-        if (at < 0 && !declared) {
-            e.held = true;
-            break;
-        }
-        if (at < 0 || node.pointAt((size_t)at)->type != sets[i].value.type) {
-            lose(kept[i], LOST_UNDECLARED);
-            continue;
-        }
-        // Of a device offline (SetDeviceState): Sparkplug sends a device's
-        // data only while it is born, so it waits for the device, in its
-        // place - and is not read again every pass meanwhile (it was: a
-        // fifth of a core for as long as a PLC stayed dead). Looked at again
-        // when a device comes online, a declaration or a birth.
-        if (records.empty() && !kept[i].message.clientId.empty() &&
-            !node.deviceIsOnline(kept[i].message.clientId.c_str())) {
-            e.held = true;
-            break;
-        }
-        device = kept[i].message.clientId;
-        MqttSparkplugRecord r;
-        r.index = (size_t)at;
-        r.value = sets[i].value;
-        r.timestamp = sets[i].timestamp;
-        r.quality = sets[i].quality;
-        records.push_back(r);
-        sent.push_back(EdgeNode::Sent{kept[i].id, now, kept[i].bytes, node.probesSent()});
+        if (!records.empty()) break;
+        e.sentUpTo[which] = upTo;            // passed over or let go: not read again
+        if (Clock::now() >= until) break;
+        page = std::min<size_t>(page * 4, 1024);
     }
     sayLost(e, LOST_UNREADABLE, unreadable);
     sayLost(e, LOST_UNDECLARED, undeclared);
-    if (records.empty() || !node.publishRecords(records.data(), records.size(), true)) return;
-    for (const EdgeNode::Sent& one : sent) e.sentHistory.push_back(one);
-    e.sentUpTo[which] = sent.back().id;
+    if (records.empty()) {
+        // All read: what is left is on its way, or waits for its device.
+        if (which >= 2) e.held = true;
+        return;
+    }
+    if (!node.publishRecords(records.data(), records.size(), true)) {
+        e.sentUpTo[which] = beforeFirst;
+        return;
+    }
+    for (const EdgeNode::Sent& one : sent) {
+        e.sentHistory.push_back(one);
+        e.inFlight.insert(one.id);
+    }
+    e.sentUpTo[which] = upTo;
     node.proveNow();                         // behind it, now - none on its way already
     if (e.spec.historyRate != 0) e.tokens -= (double)records.size();
 }
@@ -2190,17 +2272,22 @@ void AppConnections::expireHistory(EdgeNode& e) {
     if (now - e.expiredAt < std::chrono::seconds(1)) return;
     e.expiredAt = now;
     const uint64_t cutoff = (uint64_t)utcNowMs() - std::min<uint64_t>(e.spec.historyMaxAgeMs, (uint64_t)utcNowMs());
-    // Oldest first, and not what is on its way (its id is past sentUpTo).
+    // Oldest first, and not what is on its way (inFlight). From the first it
+    // keeps: a device's that waits is before sentUpTo, where it was passed over.
     for (int which = 0; which < 2; which++) {
         const std::string key = which == 0 ? e.firstKey() : e.key();
+        uint64_t after = 0;
         for (;;) {
             std::vector<ConnectionOutbox::Kept> lost;
-            std::vector<ConnectionOutbox::Kept> page = _outbox.next(key, e.sentUpTo[which], 256, &lost);
+            std::vector<ConnectionOutbox::Kept> page = _outbox.next(key, after, 256, &lost);
             stopCounting(e, lost);
             if (page.empty() && !lost.empty()) continue;
-            size_t gone = 0;
+            size_t gone = 0, looked = 0;
             for (const ConnectionOutbox::Kept& k : page) {
                 if ((uint64_t)k.message.brokerTimeMs >= cutoff) break;
+                looked++;
+                after = k.id;
+                if (e.inFlight.count(k.id)) continue;
                 _outbox.drop(k.id);
                 e.history -= std::min<uint64_t>(e.history, 1);
                 e.historyBytes -= std::min<uint64_t>(e.historyBytes, k.bytes);
@@ -2209,7 +2296,7 @@ void AppConnections::expireHistory(EdgeNode& e) {
             }
             sayLost(e, LOST_AGE, gone);
             if (gone) e.held = false;           // perhaps what it held: looked at again
-            if (gone < page.size() || page.empty()) break;
+            if (looked < page.size() || page.empty()) break;
         }
     }
 }
@@ -4396,6 +4483,9 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
             makeRoom(*e, message.topic.size() + message.payload.size());
             uint64_t ignored = 0;
             if (_outbox.push(e->first[index] ? e->firstKey() : e->key(), message, ignored)) {
+                // Something to send, perhaps: looked at again - unless its
+                // device's history already waits for it.
+                if (!e->waiting[e->first[index] ? 0 : 1].count(device)) e->held = false;
                 e->history++;
                 e->historyBytes += message.topic.size() + message.payload.size();
                 kept++;

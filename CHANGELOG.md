@@ -11,6 +11,14 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **One device offline no longer holds back the others' history**: what an edge node kept went out in one order
+  across all its devices, so the first value of a device taken offline (`SetDeviceState` - a PLC that died) held back
+  every value of every other device kept after it, for as long as the PLC stayed dead or until the oldest were let go.
+  Each device's history now goes in its own order: an offline device's waits for it, costing no CPU, and goes once it
+  is back; the other devices' and the node's own go on.
+
 ## [0.1.27]
 
 A gateway killed while its link was down loses none of what it kept: its whole declaration is saved as it changes,

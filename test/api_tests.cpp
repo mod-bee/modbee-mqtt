@@ -4059,6 +4059,368 @@ void offlineDeviceHistoryWaits() {
     fleet.until([] { return false; }, 100);
     broker.stop();
 }
+
+// EACH DEVICE'S HISTORY IN ITS OWN ORDER. What a node kept for its devices
+// while it was not born, the same seconds of each interleaved; one device's
+// PLC dead (offline). The others' history goes, each in its order, while the
+// dead one's waits - it held back every device kept after it, for as long as
+// the PLC stayed dead.
+namespace perdevice {
+// Each device's values as they arrived (the node's own under ""), historical or live.
+struct Arrived {
+    std::map<std::string, std::vector<double>> historical, live;
+};
+Arrived arrived(const std::vector<check::Got>& got, const std::string& prefix) {
+    Arrived a;
+    for (const check::Got& g : got) {
+        std::string device;
+        if (g.topic == prefix + "NDATA/gw-p") {
+            device = "";
+        } else if (g.topic.compare(0, (prefix + "DDATA/gw-p/").size(), prefix + "DDATA/gw-p/") == 0) {
+            device = g.topic.substr((prefix + "DDATA/gw-p/").size());
+        } else {
+            continue;
+        }
+        modbee::sparkplug::v1::Payload p;
+        if (!p.ParseFromString(g.payload)) continue;
+        for (const auto& m : p.metrics()) (m.is_historical() ? a.historical : a.live)[device].push_back(m.double_value());
+    }
+    return a;
+}
+// Every one of `want` there, and in its order: a value again is allowed (a
+// rebirth, a link lost), one out of its order or missing is not.
+bool inOrder(const std::vector<double>& got, const std::vector<double>& want) {
+    size_t next = 0;
+    std::set<double> seen;
+    for (double v : got) {
+        if (seen.count(v)) continue;
+        if (next >= want.size() || v != want[next]) return false;
+        seen.insert(v);
+        next++;
+    }
+    return next == want.size();
+}
+AppSparkplugEdgeNodeSpec nodeSpec(uint32_t historyRate) {
+    AppSparkplugEdgeNodeSpec spec;
+    spec.id = "gwp";
+    spec.connection = "upp";
+    spec.group = "plantp";
+    spec.node = "gw-p";
+    spec.primaryHostId = "scadap";             // offline: not born until its STATE says so
+    spec.historyRate = historyRate;
+    spec.devices = {"a", "b", "c"};
+    for (const char* d : {"", "a", "b", "c"}) {
+        AppSparkplugMetricDeclaration m;
+        m.device = d;
+        m.name = "m0";
+        m.datatype = 10;
+        spec.metrics.push_back(m);
+    }
+    return spec;
+}
+// The value of a device's i-th: told apart by device, rising with i.
+double valueOf(const std::string& device, int i) {
+    return (device.empty() ? 0.0 : (double)(device[0] - 'a' + 1) * 100000.0) + (double)i;
+}
+// `n` values of the node and each device, a second of each in turn.
+bool keepInterleaved(AppConnections& connections, int n) {
+    bool all = true;
+    for (int i = 0; i < n; i++) {
+        for (const char* d : {"a", "", "b", "c"}) {
+            std::vector<AppSparkplugSet> sets(1);
+            sets[0].name = "m0";
+            sets[0].value = mq_spDouble(valueOf(d, i));
+            sets[0].timestamp = 1793000000000ull + (uint64_t)i * 1000;
+            uint32_t sent = 0, kept = 0;
+            std::vector<std::string> unknown, refused;
+            std::string error;
+            connections.setValues("gwp", d, sets, sent, kept, unknown, refused, error);
+            all = all && kept == 1;
+        }
+    }
+    return all;
+}
+std::vector<double> expected(const std::string& device, int n) {
+    std::vector<double> v;
+    for (int i = 0; i < n; i++) v.push_back(valueOf(device, i));
+    return v;
+}
+} // namespace perdevice
+
+void perDeviceHistoryOrder() {
+    section("each device's history in its own order: one device offline holds back none of the others'");
+    using namespace perdevice;
+    const uint16_t port = killrig::freePort();
+    ShardedBroker broker;
+    ShardedBrokerConfig c;
+    c.address = "127.0.0.1";
+    c.port = port;
+    c.shards = 2;
+    if (!ok(broker.start(c), "a broker up")) return;
+    Fleet fleet(port);
+    Client& watcher = fleet.make("perdev-watcher");
+    watcher.subscribe("spBv1.0/plantp/#", MQ_QOS_1);
+    Client& host = fleet.make("scadap-host");
+    ok(fleet.connected(watcher) && fleet.connected(host) && fleet.until([&] { return watcher.subscribed >= 1; }),
+       "a watcher on the group");
+    const std::string prefix = "spBv1.0/plantp/";
+    const int n = 150;
+    {
+        AppHub hub{AppHubConfig()};
+        AppConnections connections(hub, std::string());
+        std::string error;
+        AppConnectionSpec link;
+        link.id = "upp";
+        link.servers.push_back(AppEndpoint{"127.0.0.1", port});
+        link.clientId = "gw-p-link";
+        link.keepaliveSeconds = 5;
+        // history_rate 100: long enough on its way to take a device offline part way.
+        ok(connections.start(error) && connections.put(link, nullptr, error) &&
+               connections.putEdgeNode(nodeSpec(100), nullptr, error),
+           "a node with three devices, not born");
+        ok(keepInterleaved(connections, n), "  150 values of the node and of each device kept, interleaved in time");
+        ok(connections.deviceState("gwp", "c", false, error), "  device c's PLC gone: offline");
+        host.publish("spBv1.0/STATE/scadap", "{\"online\":true,\"timestamp\":1793000000000}", MQ_QOS_1, true);
+        AppSparkplugEdgeNodeInfo info;
+        ok(fleet.until([&] {
+               info = AppSparkplugEdgeNodeInfo();
+               connections.getEdgeNode("gwp", info);
+               return info.born;
+           }, 10000),
+           "its host online: the node born");
+
+        // A DEVICE OFFLINE PART WAY: b, once some of its history went.
+        const bool someOfB = fleet.until([&] { return arrived(watcher.got, prefix).historical["b"].size() >= 20; }, 10000);
+        ok(someOfB, "  b's history going (" + std::to_string(arrived(watcher.got, prefix).historical["b"].size()) +
+                        " of it), c's waiting");
+        ok(connections.deviceState("gwp", "b", false, error), "  then b offline too");
+        fleet.until([] { return false; }, 300);
+        const size_t bOff = arrived(watcher.got, prefix).historical["b"].size();
+        const size_t aThen = arrived(watcher.got, prefix).historical["a"].size();
+        fleet.until([] { return false; }, 1000);
+        Arrived now = arrived(watcher.got, prefix);
+        ok(now.historical["b"].size() == bOff && now.historical["a"].size() > aThen,
+           "  b's waits where it was, a's goes on (b " + std::to_string(bOff) + " then " +
+               std::to_string(now.historical["b"].size()) + "; a " + std::to_string(aThen) + " then " +
+               std::to_string(now.historical["a"].size()) + ")");
+        ok(connections.deviceState("gwp", "b", true, error), "  b back online");
+
+        ok(fleet.until([&] {
+               Arrived a = arrived(watcher.got, prefix);
+               return a.historical["a"].size() >= (size_t)n && a.historical["b"].size() >= (size_t)n &&
+                      a.historical[""].size() >= (size_t)n;
+           }, 20000),
+           "  the node's, a's and b's history all sent while c is offline");
+        now = arrived(watcher.got, prefix);
+        ok(inOrder(now.historical["a"], expected("a", n)) && inOrder(now.historical["b"], expected("b", n)) &&
+               inOrder(now.historical[""], expected("", n)),
+           "  each in its own order, none missing");
+        ok(now.historical["c"].empty(), "  none of c's: it waits for its device (" +
+                                            std::to_string(now.historical["c"].size()) + " sent)");
+        const bool proven = fleet.until([&] {
+            info = AppSparkplugEdgeNodeInfo();
+            connections.getEdgeNode("gwp", info);
+            return info.history == (uint64_t)n;
+        }, 5000);
+        ok(proven, "  c's 150 kept, the rest proven (" + std::to_string(info.history) + " kept)");
+
+        // A live value of a device online while c's history waits: at once.
+        std::vector<AppSparkplugSet> sets(1);
+        sets[0].name = "m0";
+        sets[0].value = mq_spDouble(777.0);
+        uint32_t sent = 0, kept = 0;
+        std::vector<std::string> unknown, refused;
+        const bool set = connections.setValues("gwp", "a", sets, sent, kept, unknown, refused, error);
+        const bool live = fleet.until([&] {
+            const Arrived got = arrived(watcher.got, prefix);
+            auto a = got.live.find("a");
+            return a != got.live.end() && std::find(a->second.begin(), a->second.end(), 777.0) != a->second.end();
+        }, 2000);
+        ok(set && sent == 1 && kept == 0 && live, "  a live value of a meanwhile: sent at once, not historical (sent " +
+                                                     std::to_string(sent) + ", kept " + std::to_string(kept) + error + ")");
+
+        // Only c's history left: no work, as much CPU as idle (measured below).
+        fleet.until([] { return false; }, 500);
+        const double cpu0 = processCpuMs();
+        fleet.until([] { return false; }, 2000);
+        const double cpu = processCpuMs() - cpu0;
+
+        ok(connections.deviceState("gwp", "c", true, error), "  c's PLC back: online");
+        const bool cSent = fleet.until([&] { return arrived(watcher.got, prefix).historical["c"].size() >= (size_t)n; }, 20000);
+        ok(cSent && inOrder(arrived(watcher.got, prefix).historical["c"], expected("c", n)),
+           "  c's 150 sent as history, in its order (" +
+               std::to_string(arrived(watcher.got, prefix).historical["c"].size()) + ")");
+        const bool empty = fleet.until([&] {
+            info = AppSparkplugEdgeNodeInfo();
+            connections.getEdgeNode("gwp", info);
+            return info.history == 0;
+        }, 10000);
+        ok(empty && info.historyLost == 0, "  none kept now, none lost (history " + std::to_string(info.history) +
+                                              ", lost " + std::to_string(info.historyLost) + ")");
+        fleet.until([] { return false; }, 500);
+        const double idle0 = processCpuMs();
+        fleet.until([] { return false; }, 2000);
+        const double idle = processCpuMs() - idle0;
+        ok(cpu < idle + 50, "  c's history waiting cost " + std::to_string((int)cpu) + " ms of CPU in 2 s, idle " +
+                                std::to_string((int)idle) + " ms (within 50 of it)");
+
+        // THE STORE FULL WHILE A DEVICE WAITS: its oldest are the oldest, let
+        // go and counted; the rest goes once it is back, in its order.
+        AppConnections::EdgeTuning tuning;
+        tuning.hasHistoryMax = true;
+        tuning.historyMax = 50;
+        ok(connections.tuneEdgeNode("gwp", tuning, nullptr, error) && connections.deviceState("gwp", "c", false, error),
+           "  history_max 50, and c offline again");
+        uint32_t keptNow = 0;
+        for (int i = 0; i < 80; i++) {
+            sets[0].value = mq_spDouble(valueOf("c", 1000 + i));
+            sets[0].timestamp = 0;
+            connections.setValues("gwp", "c", sets, sent, kept, unknown, refused, error);
+            keptNow += kept;
+        }
+        connections.getEdgeNode("gwp", info);
+        ok(keptNow == 80 && info.history == 50 && info.historyLost == 30 && info.historyDropping,
+           "  80 of c's kept while it is offline: the oldest 30 let go, counted lost (kept " + std::to_string(keptNow) +
+               ", history " + std::to_string(info.history) + ", lost " + std::to_string(info.historyLost) + ")");
+        const size_t cBefore = arrived(watcher.got, prefix).historical["c"].size();
+        ok(connections.deviceState("gwp", "c", true, error), "  c back online");
+        std::vector<double> last50;
+        for (int i = 30; i < 80; i++) last50.push_back(valueOf("c", 1000 + i));
+        ok(fleet.until([&] {
+               info = AppSparkplugEdgeNodeInfo();
+               connections.getEdgeNode("gwp", info);
+               return info.history == 0 && arrived(watcher.got, prefix).historical["c"].size() >= cBefore + 50;
+           }, 10000),
+           "  its other 50 sent, none kept now");
+        const std::vector<double> ofC = arrived(watcher.got, prefix).historical["c"];
+        ok(inOrder(std::vector<double>(ofC.begin() + (long)cBefore, ofC.end()), last50) && info.historyLost == 30,
+           "  in its order, and lost still 30 (" + std::to_string(info.historyLost) + ")");
+        connections.stop();
+    }
+    host.publish("spBv1.0/STATE/scadap", "", MQ_QOS_1, true);
+    fleet.until([] { return false; }, 100);
+    broker.stop();
+}
+
+// THROUGH A KILL: the other devices' history sent and proven while one
+// device's waited, then the server killed - and started again, what the
+// offline device kept is all there, and goes once it is back.
+void perDeviceHistoryThroughKill() {
+    section("a device offline when the server is killed: the history it kept waits through the restart, none lost");
+    using namespace perdevice;
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() /
+                         ("modbee-api-tests-perdev-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    const uint16_t port = killrig::freePort();
+    const int n = 100;
+    const std::string prefix = "spBv1.0/plantp/";
+    int ready[2];
+    if (::pipe(ready) != 0) return;
+    const pid_t child = ::fork();
+    if (child == 0) {
+        // The first life: born, c offline, the rest of its history sent and proven.
+        ::close(ready[0]);
+        ShardedBroker broker;
+        ShardedBrokerConfig c;
+        c.address = "127.0.0.1";
+        c.port = port;
+        c.shards = 1;
+        if (!broker.start(c)) ::_exit(2);
+        Fleet fleet(port);
+        Client& host = fleet.make("scadap-host");
+        if (!fleet.connected(host)) ::_exit(3);
+        AppHub hub{AppHubConfig()};
+        AppConnections connections(hub, dir.string());
+        connections.journalAfterMs(0);     // on the disk at once, as after write-after-ms
+        std::string error;
+        AppConnectionSpec link;
+        link.id = "upp";
+        link.servers.push_back(AppEndpoint{"127.0.0.1", port});
+        link.clientId = "gw-p-link";
+        link.keepaliveSeconds = 5;
+        if (!connections.start(error) || !connections.put(link, nullptr, error) ||
+            !connections.putEdgeNode(nodeSpec(0), nullptr, error)) {
+            ::_exit(4);
+        }
+        if (!keepInterleaved(connections, n)) ::_exit(5);
+        if (!connections.deviceState("gwp", "c", false, error)) ::_exit(6);
+        host.publish("spBv1.0/STATE/scadap", "{\"online\":true,\"timestamp\":1793000000000}", MQ_QOS_1, true);
+        AppSparkplugEdgeNodeInfo info;
+        const bool proven = fleet.until([&] {
+            info = AppSparkplugEdgeNodeInfo();
+            connections.getEdgeNode("gwp", info);
+            return info.born && info.history == (uint64_t)n;
+        }, 20000);
+        fleet.until([] { return false; }, 200);
+        connections.getEdgeNode("gwp", info);
+        const char yes = proven && info.history == (uint64_t)n && info.historyLost == 0 ? 1 : 0;
+        if (::write(ready[1], &yes, 1) != 1) ::_exit(7);
+        for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));    // killed here
+    }
+    ::close(ready[1]);
+    char yes = 0;
+    const bool told = ::read(ready[0], &yes, 1) == 1;
+    ::close(ready[0]);
+    ::kill(child, SIGKILL);
+    ::waitpid(child, nullptr, 0);
+    if (!ok(told && yes == 1, "the first life: born, c offline, the others' history proven, c's 100 kept; then SIGKILL"))
+        return;
+
+    // The second life: the device still offline as far as the application
+    // knows - it says so again once the node runs - then back.
+    ShardedBroker broker;
+    ShardedBrokerConfig c;
+    c.address = "127.0.0.1";
+    c.port = port;
+    c.shards = 2;
+    if (!ok(broker.start(c), "its link's broker up again")) return;
+    Fleet fleet(port);
+    Client& watcher = fleet.make("perdev-kill-watcher");
+    watcher.subscribe("spBv1.0/plantp/#", MQ_QOS_1);
+    Client& host = fleet.make("scadap-host2");
+    ok(fleet.connected(watcher) && fleet.connected(host) && fleet.until([&] { return watcher.subscribed >= 1; }),
+       "a watcher on the group");
+    {
+        AppHub hub{AppHubConfig()};
+        AppConnections connections(hub, dir.string());
+        std::string error;
+        ok(connections.start(error), "started again on the same directory");
+        AppSparkplugEdgeNodeInfo info;
+        connections.getEdgeNode("gwp", info);
+        ok(info.history == (uint64_t)n, "  c's 100 kept still (" + std::to_string(info.history) + ")");
+        ok(connections.putEdgeNode(nodeSpec(0), nullptr, error) && connections.deviceState("gwp", "c", false, error),
+           "  the application's PutEdgeNode, and c offline again, before its host is online");
+        host.publish("spBv1.0/STATE/scadap", "{\"online\":true,\"timestamp\":1793000000000}", MQ_QOS_1, true);
+        ok(fleet.until([&] {
+               info = AppSparkplugEdgeNodeInfo();
+               connections.getEdgeNode("gwp", info);
+               return info.born;
+           }, 10000),
+           "  born");
+        fleet.until([] { return false; }, 1000);
+        connections.getEdgeNode("gwp", info);
+        ok(info.history == (uint64_t)n && arrived(watcher.got, prefix).historical["c"].empty(),
+           "  c's history waits for it (" + std::to_string(info.history) + " kept)");
+        ok(connections.deviceState("gwp", "c", true, error), "  c back online");
+        const bool cSent = fleet.until([&] { return arrived(watcher.got, prefix).historical["c"].size() >= (size_t)n; }, 10000);
+        ok(cSent && inOrder(arrived(watcher.got, prefix).historical["c"], expected("c", n)),
+           "  all of c's 100 arrive is_historical, in order (" +
+               std::to_string(arrived(watcher.got, prefix).historical["c"].size()) + ")");
+        const bool empty = fleet.until([&] {
+            info = AppSparkplugEdgeNodeInfo();
+            connections.getEdgeNode("gwp", info);
+            return info.history == 0;
+        }, 10000);
+        ok(empty && info.historyLost == 0, "  none kept now, none lost (lost " + std::to_string(info.historyLost) + ")");
+        connections.stop();
+    }
+    host.publish("spBv1.0/STATE/scadap", "", MQ_QOS_1, true);
+    fleet.until([] { return false; }, 100);
+    broker.stop();
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
 #endif
 
 
@@ -4070,9 +4432,11 @@ int main() {
     edgeHistoryThroughKill(1000, true);
     edgeHistoryThroughKill(1000, false, 1);
     edgeHistoryThroughKill(1000, false, 2);
+    perDeviceHistoryThroughKill();
     edgeHistoryReallyUndeclared();
     liveOnlyValues();
     offlineDeviceHistoryWaits();
+    perDeviceHistoryOrder();
 #endif
     declarationWrittenOnlyWhenChanged();
     liveOnlyNotSaved();
