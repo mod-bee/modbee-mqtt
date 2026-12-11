@@ -23,6 +23,12 @@ minor version may change the API or the configuration, and says how here.
   `MODBEE_API_LARGE_CALLS`; one a CPU, at least 2, said at start-up; 0 no limit). One more is answered at once
   `RESOURCE_EXHAUSTED` with `retry-after-ms`, counted in `Admin.Stats` `large_calls_refused` and
   `modbee_large_calls_refused_total`, and a call whose caller has already given up is not started.
+- **Every value an edge node's store and forward loses is said, not only counted**: only a limit reached
+  (`history_max`, `history_max_bytes`) wrote a line in the log and set `history_dropping`. Values dropped for
+  `history_max_age_ms`, values that would not read back after a kill or a power cut, and values of a metric a later
+  declaration removed or retyped were counted in `history_lost` and nothing else, so a loss could not be traced from
+  the log. Each cause is now said once in the log, naming it, and sets `history_dropping`, until what it kept is
+  empty again; the closing line gives how many were lost.
 
 ## [0.1.26]
 

@@ -1083,7 +1083,7 @@ void sparkplugEdgeChanges(Server& server) {
         const v1::SparkplugProperty* p = property(m, "Quality");
         return p ? (int)p->value().int_value() : -1;
     };
-    for (const char* id : {"edge4", "host4", "edge5"}) {
+    for (const char* id : {"edge4", "host4", "edge5", "edge6"}) {
         grpc::ClientContext c;
         authorize(c);
         v1::ConnectionSpec spec;
@@ -1525,7 +1525,47 @@ void sparkplugEdgeChanges(Server& server) {
     }
     ok(fleet.until([&] { return gw5().history() == 0 && gw5().history_lost() == 50; }, 5000),
        "  values a minute old are dropped, and counted");
-    for (const char* id : {"gw4", "gw5"}) {
+
+    // Lost by age alone, with younger values still kept: said, as a limit's
+    // drop is (history_dropping) - it was counted in history_lost unsaid.
+    v1::SparkplugEdgeNodeSpec aged = tight;
+    aged.set_id("gw6");
+    aged.set_connection("edge6");
+    aged.set_node("gw-6");
+    aged.clear_history_max_bytes();
+    aged.set_history_max_age_ms(30000);
+    {
+        grpc::ClientContext c;
+        authorize(c);
+        v1::SparkplugEdgeNodeInfo info;
+        sparkplug->PutEdgeNode(&c, aged, &info);
+    }
+    for (int i = 0; i < 10; i++) {
+        grpc::ClientContext c;
+        authorize(c);
+        v1::SparkplugValuesRequest request;
+        request.set_edge_node("gw6");
+        v1::SparkplugMetric* m = request.add_metrics();
+        m->set_name("Level");
+        m->mutable_value()->set_double_value(i);
+        m->set_timestamp((uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::system_clock::now().time_since_epoch()).count() - (i < 5 ? 60000 : 0));
+        v1::SparkplugValuesReply reply;
+        sparkplug->SetValues(&c, request, &reply);
+    }
+    auto gw6 = [&] {
+        grpc::ClientContext c;
+        authorize(c);
+        v1::SparkplugEdgeNodeRef ref;
+        ref.set_id("gw6");
+        v1::SparkplugEdgeNodeInfo info;
+        sparkplug->GetEdgeNode(&c, ref, &info);
+        return info;
+    };
+    ok(fleet.until([&] { const v1::SparkplugEdgeNodeInfo i = gw6(); return i.history_lost() == 5 && i.history() == 5; }, 5000),
+       "history_max_age_ms alone: the 5 a minute old dropped, the 5 new kept");
+    ok(gw6().history_dropping(), "  the loss by age is said (history_dropping), not only counted");
+    for (const char* id : {"gw4", "gw5", "gw6"}) {
         grpc::ClientContext c;
         authorize(c);
         v1::SparkplugEdgeNodeRef ref;

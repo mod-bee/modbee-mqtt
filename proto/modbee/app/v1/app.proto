@@ -580,8 +580,10 @@ message SparkplugEdgeNodeSpec {
   repeated SparkplugMetricDeclaration metrics = 7;
   // WHAT IT KEEPS while not born (Sparkplug's store and forward): at most history_max values (default 100000; 0: none),
   // history_max_bytes bytes (default 0: no limit of its own) and values younger than history_max_age_ms (default 0:
-  // any age). Past a limit the oldest are dropped - samples first, history_first's only when no sample is left -
-  // counted in history_lost, said once in the log and to WatchEdgeNodes (history_dropping) when it starts. Kept on
+  // any age). Past a limit the oldest are dropped - samples first, history_first's only when no sample is left.
+  // Every value lost - to a limit, to age, unreadable after a kill or a power cut, or of a metric a later
+  // declaration removed or retyped - is counted in history_lost and said: once for each cause in the log, and to
+  // WatchEdgeNodes (history_dropping), until what it kept is empty again. Kept on
   // disk in the state directory's outbox.db, as it is: not encrypted (protect the data folder).
   optional uint64 history_max = 8;
   repeated SparkplugTemplateDefinition templates = 9;
@@ -637,7 +639,7 @@ message SparkplugEdgeNodeInfo {
   uint64 history_lost = 7;
   repeated string devices_online = 8;
   uint64 history_bytes = 9;        // what `history` takes on disk
-  bool history_dropping = 10;      // a limit has dropped the oldest since what it kept was last empty
+  bool history_dropping = 10;      // values it kept were lost (any cause) since what it kept was last empty
   bool deleted = 11;               // WatchEdgeNodes: it was deleted (only spec.id is set)
   // Live values its replay window could not keep (replay_window full, or a text value): not sent again if the link
   // died unnoticed. And births or data refused for being larger than the server takes.

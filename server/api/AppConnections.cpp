@@ -679,9 +679,11 @@ struct AppConnections::EdgeNode {
     // history_rate: values it may send now, filled as time passes.
     double tokens = 0;
     Clock::time_point tokensAt;
-    // A limit dropped the oldest: said once, in the log and to watchers, until
-    // what it kept is empty again.
+    // What it keeps lost - a limit dropped the oldest, or values too old,
+    // unreadable or no longer declared went: said once for each cause, in the
+    // log and to watchers, until what it kept is empty again.
     bool dropping = false;
+    uint8_t droppingWhy = 0;     // the causes said (LOST_*)
     uint64_t droppedSince = 0;
     Clock::time_point expiredAt;
     // Devices the application took offline (SetDeviceState): a declaration
@@ -1702,6 +1704,13 @@ void AppConnections::copySubscriptions(Connection& c) {
 static void stopCounting(AppConnections::Connection& c, const std::vector<ConnectionOutbox::Kept>& lost);
 static void stopCounting(AppConnections::EdgeNode& e, const std::vector<ConnectionOutbox::Kept>& lost);
 
+// WHAT AN EDGE NODE KEEPS, LOST: n values gone for one cause, counted in
+// history_lost by the caller. Each cause is said once in the log, and to
+// watchers (history_dropping), until what it kept is empty again - no value
+// is lost unsaid.
+enum : uint8_t { LOST_FULL = 1, LOST_AGE = 2, LOST_UNREADABLE = 4, LOST_UNDECLARED = 8 };
+static void sayLost(AppConnections::EdgeNode& e, uint8_t why, uint64_t n);
+
 void AppConnections::startEdgeNode(Connection& c) {
     if (c.edge) {
         saveEdgeState(*c.edge, true);
@@ -1797,6 +1806,7 @@ void AppConnections::restoreSome(Connection& c) {
         std::vector<ConnectionOutbox::Kept> page = _outbox.next(key, e.restoreAfter, 1024, &lost);
         for (const ConnectionOutbox::Kept& k : lost) e.restoreAfter = std::max(e.restoreAfter, k.id);
         e.historyLost += lost.size();          // would not read: dropped on the way, never counted
+        sayLost(e, LOST_UNREADABLE, lost.size());
         if (page.empty()) {
             if (lost.empty()) {
                 e.restoreKey++;
@@ -1860,10 +1870,11 @@ void AppConnections::serviceEdgeNode(Connection& c) {
     expireHistory(e);
     sendHistory(c);
     if (e.dropping && e.history == 0) {
-        diagnostics::warning("connections", "sparkplug edge node \"%s\": what it kept has gone; %llu of its oldest values were "
-                             "dropped for room\n",
+        diagnostics::warning("connections", "sparkplug edge node \"%s\": what it kept is empty again; %llu of its values were "
+                             "lost meanwhile (history_lost counts every one)\n",
                      e.spec.id.c_str(), (unsigned long long)e.droppedSince);
         e.dropping = false;
+        e.droppingWhy = 0;
         e.droppedSince = 0;
     }
     // What waited write-after-ms unproven, under either sync setting: sync
@@ -2061,21 +2072,22 @@ void AppConnections::sendHistory(Connection& c) {
     // Let go: unreadable, or of a metric a later declaration removed or gave
     // another datatype - counted lost. (Gone from the outbox, so the next look
     // does not meet it again.)
-    auto lose = [&](const ConnectionOutbox::Kept& k) {
+    auto lose = [&](const ConnectionOutbox::Kept& k, uint8_t why) {
         _outbox.drop(k.id);
         e.history -= std::min<uint64_t>(e.history, 1);
         e.historyBytes -= std::min<uint64_t>(e.historyBytes, k.bytes);
         e.historyLost++;
+        sayLost(e, why, 1);
     };
     for (size_t i = 0; i < kept.size(); i++) {
         if (!valueOfKept(kept[i].message, sets[i])) {
-            lose(kept[i]);
+            lose(kept[i], LOST_UNREADABLE);
             continue;
         }
         if (!records.empty() && kept[i].message.clientId != device) break;
         const int at = node.indexOf(e.device(kept[i].message.clientId), sets[i].name.c_str());
         if (at < 0 || node.pointAt((size_t)at)->type != sets[i].value.type) {
-            lose(kept[i]);
+            lose(kept[i], LOST_UNDECLARED);
             continue;
         }
         device = kept[i].message.clientId;
@@ -2114,13 +2126,7 @@ void AppConnections::makeRoom(EdgeNode& e, size_t bytes) {
         e.history -= std::min<uint64_t>(e.history, 1);
         e.historyBytes -= std::min<uint64_t>(e.historyBytes, dropped.bytes);
         e.historyLost++;
-        e.droppedSince++;
-        if (!e.dropping) {
-            e.dropping = true;
-            diagnostics::warning("connections", "sparkplug edge node \"%s\": what it keeps is full (%llu values, %llu bytes) - "
-                                 "its oldest values are dropped from now on\n",
-                         s.id.c_str(), (unsigned long long)e.history, (unsigned long long)e.historyBytes);
-        }
+        sayLost(e, LOST_FULL, 1);
     }
 }
 
@@ -2147,6 +2153,7 @@ void AppConnections::expireHistory(EdgeNode& e) {
                 e.historyLost++;
                 gone++;
             }
+            sayLost(e, LOST_AGE, gone);
             if (gone < page.size() || page.empty()) break;
         }
     }
@@ -3379,6 +3386,23 @@ static void stopCounting(AppConnections::EdgeNode& e, const std::vector<Connecti
         e.historyBytes -= std::min<uint64_t>(e.historyBytes, k.bytes);
         e.historyLost++;
     }
+    sayLost(e, LOST_UNREADABLE, lost.size());
+}
+
+static void sayLost(AppConnections::EdgeNode& e, uint8_t why, uint64_t n) {
+    if (n == 0) return;
+    e.droppedSince += n;
+    e.dropping = true;
+    if ((e.droppingWhy & why) != 0) return;
+    e.droppingWhy |= why;
+    const char* what =
+        why == LOST_FULL  ? "what it keeps is full (history_max or history_max_bytes): its oldest values are dropped from now on" :
+        why == LOST_AGE   ? "values it kept passed history_max_age_ms and are dropped" :
+        why == LOST_UNREADABLE ? "values it kept would not read back (cut short by a kill or a power cut) and are dropped" :
+                            "values it kept of a metric its declaration no longer has, or now gives another datatype, are dropped";
+    diagnostics::warning("connections", "sparkplug edge node \"%s\": %s (%llu lost so far; %llu values, %llu bytes kept)\n",
+                         e.spec.id.c_str(), what, (unsigned long long)e.droppedSince, (unsigned long long)e.history,
+                         (unsigned long long)e.historyBytes);
 }
 
 // --- Sparkplug hosts ------------------------------------------------------------
