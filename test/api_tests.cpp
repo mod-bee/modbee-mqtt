@@ -3052,46 +3052,55 @@ void largeCallsAtOnce() {
     }
     std::atomic<int> answered{0}, refused{0}, hinted{0}, other{0}, afterHint{0};
     std::atomic<long long> slowestMs{0};
-    std::vector<std::thread> callers;
-    for (int t = 0; t < 16; t++) {
-        callers.emplace_back([&] {
-            auto stub = v1::Sparkplug::NewStub(server.channel());
-            for (int attempt = 0; attempt < 400; attempt++) {
-                grpc::ClientContext c;
-                authorize(c);
-                c.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(30));
-                v1::Empty e;
-                v1::SparkplugEdgeNodeList list;
-                const auto began = std::chrono::steady_clock::now();
-                const grpc::Status st = stub->ListEdgeNodes(&c, e, &list);
-                const long long took = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-                                           std::chrono::steady_clock::now() - began).count();
-                long long was = slowestMs.load();
-                while (took > was && !slowestMs.compare_exchange_weak(was, took)) {}
-                if (st.ok() && list.edge_nodes_size() == 2 && list.edge_nodes(0).spec().metrics_size() == 12000) {
-                    answered++;
-                    if (attempt > 0) afterHint++;
-                    return;
+    // Sixteen callers held at a line and let go together, in bursts until the
+    // limit has refused one: threads started one by one on a fast machine had
+    // each been answered before the next began, and nothing was refused.
+    int bursts = 0;
+    for (; bursts < 20 && refused.load() == 0; bursts++) {
+        std::atomic<bool> go{false};
+        std::vector<std::thread> callers;
+        for (int t = 0; t < 16; t++) {
+            callers.emplace_back([&] {
+                auto stub = v1::Sparkplug::NewStub(server.channel());
+                while (!go.load()) std::this_thread::yield();
+                for (int attempt = 0; attempt < 400; attempt++) {
+                    grpc::ClientContext c;
+                    authorize(c);
+                    c.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(30));
+                    v1::Empty e;
+                    v1::SparkplugEdgeNodeList list;
+                    const auto began = std::chrono::steady_clock::now();
+                    const grpc::Status st = stub->ListEdgeNodes(&c, e, &list);
+                    const long long took = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                               std::chrono::steady_clock::now() - began).count();
+                    long long was = slowestMs.load();
+                    while (took > was && !slowestMs.compare_exchange_weak(was, took)) {}
+                    if (st.ok() && list.edge_nodes_size() == 2 && list.edge_nodes(0).spec().metrics_size() == 12000) {
+                        answered++;
+                        if (attempt > 0) afterHint++;
+                        return;
+                    }
+                    if (st.error_code() != grpc::StatusCode::RESOURCE_EXHAUSTED) {
+                        other++;
+                        return;
+                    }
+                    refused++;
+                    auto hint = c.GetServerTrailingMetadata().find("retry-after-ms");
+                    long long wait = 10;
+                    if (hint != c.GetServerTrailingMetadata().end()) {
+                        hinted++;
+                        wait = std::atoll(std::string(hint->second.data(), hint->second.size()).c_str());
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(std::max(1LL, std::min(wait, 1000LL))));
                 }
-                if (st.error_code() != grpc::StatusCode::RESOURCE_EXHAUSTED) {
-                    other++;
-                    return;
-                }
-                refused++;
-                auto hint = c.GetServerTrailingMetadata().find("retry-after-ms");
-                long long wait = 10;
-                if (hint != c.GetServerTrailingMetadata().end()) {
-                    hinted++;
-                    wait = std::atoll(std::string(hint->second.data(), hint->second.size()).c_str());
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(std::max(1LL, std::min(wait, 1000LL))));
-            }
-        });
+            });
+        }
+        go = true;
+        for (std::thread& t : callers) t.join();
     }
-    for (std::thread& t : callers) t.join();
-    std::printf("    16 callers: %d answered (%d after a hint), %d refusals, slowest call %lld ms\n", answered.load(),
-                afterHint.load(), refused.load(), slowestMs.load());
-    equal("every caller answered in the end, each reply whole", answered.load(), 16);
+    std::printf("    16 callers in %d burst(s): %d answered (%d after a hint), %d refusals, slowest call %lld ms\n",
+                bursts, answered.load(), afterHint.load(), refused.load(), slowestMs.load());
+    equal("every caller answered in the end, each reply whole", answered.load(), 16 * bursts);
     equal("no other error", other.load(), 0);
     ok(refused.load() > 0, "more than two at once: some refused RESOURCE_EXHAUSTED");
     equal("each refusal with its retry-after-ms", hinted.load(), refused.load());
