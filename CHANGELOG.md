@@ -11,6 +11,20 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.29]
+
+TLS on a board builds on ESP-IDF 6 (Arduino-ESP32 4, mbedTLS 4) as well as on ESP-IDF 5 (Arduino-ESP32 3,
+mbedTLS 3).
+
+### Fixed
+
+- **A board's TLS builds on mbedTLS 4**: `MqttChannelTls.cpp` used parts of mbedTLS that version 4 moved into PSA
+  (its own random number generator, the SHA-256 call, the key parser's RNG arguments), so the library did not compile
+  on ESP-IDF 6. On mbedTLS 4 it now takes its random numbers from PSA, hashes the broker's key with PSA, and reads
+  running out of memory from PSA's one code; on mbedTLS 3 nothing changes. mbedTLS 4 has no RSA key transport, so
+  there the two `TLS_RSA_WITH_AES_*_GCM` suites are not offered; the four ECDHE suites with AES-GCM and the four with
+  AES-CBC remain, and certificate chains of every kind are verified as before.
+
 ## [0.1.28]
 
 A PLC that dies no longer holds back the history of the others on its gateway: each device's history goes in its own
@@ -1777,7 +1791,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.28...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.29...HEAD
+[0.1.29]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.28...v0.1.29
 [0.1.28]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.27...v0.1.28
 [0.1.27]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.26...v0.1.27
 [0.1.26]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.25...v0.1.26
