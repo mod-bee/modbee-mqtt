@@ -14,8 +14,24 @@
 #if MQTT_CHANNEL_TLS
 
 // The engine comes in HERE and nowhere a sketch can see it. See the header.
+//
+// TWO GENERATIONS OF mbedTLS. 3.x is what ESP-IDF 5 links (Arduino-ESP32 3);
+// 4.x is what ESP-IDF 6 links (Arduino-ESP32 4). Version 4 moved the crypto
+// into PSA: no DRBG or entropy context of our own (TLS draws its random
+// numbers from PSA once psa_crypto_init() has run), no RNG arguments to the
+// key parser, SHA-256 by psa_hash_compute(), no RSA key transport, and every
+// *_ALLOC_FAILED code is the one PSA_ERROR_INSUFFICIENT_MEMORY.
+#include <mbedtls/build_info.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/ssl_ciphersuites.h>
+#include <mbedtls/net_sockets.h>   // MBEDTLS_ERR_NET_CONN_RESET, a constant only
+#include <mbedtls/pk.h>
+#include <mbedtls/platform.h>
+#include <mbedtls/x509_crt.h>
+#if MBEDTLS_VERSION_MAJOR >= 4
+#define MQ_CHANNEL_TLS_PSA 1
+#include <psa/crypto.h>
+#else
 #include <mbedtls/asn1.h>        // these six for their *_ALLOC_FAILED codes only
 #include <mbedtls/bignum.h>
 #include <mbedtls/cipher.h>
@@ -24,11 +40,8 @@
 #include <mbedtls/pem.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
-#include <mbedtls/net_sockets.h>   // MBEDTLS_ERR_NET_CONN_RESET, a constant only
-#include <mbedtls/pk.h>
-#include <mbedtls/platform.h>
 #include <mbedtls/sha256.h>
-#include <mbedtls/x509_crt.h>
+#endif
 
 #if defined(ARDUINO_ARCH_ESP32) && !defined(MQTT_CHANNEL_TLS_INTERNAL_RAM)
 #include <esp_heap_caps.h>
@@ -57,7 +70,9 @@
 //   ECDHE with ECDSA or RSA keys, AES-GCM   every modern broker and cloud
 //                                          service
 //   ECDHE with AES-CBC-SHA256 / SHA384     brokers on an older TLS stack
-//   RSA key transport with AES-GCM         the rare broker with no ECDHE at all
+//   RSA key transport with AES-GCM         the rare broker with no ECDHE at
+//                                          all (mbedTLS 3 only: version 4
+//                                          has no RSA key transport)
 //
 // ChaCha20 is not here because the ESP32 core does not compile it; a suite
 // the engine lacks is skipped by mbedTLS rather than refused, so the list is
@@ -71,8 +86,10 @@ static const int kSuites[] = {
     MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384,
     MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
     MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384,
+#if !defined(MQ_CHANNEL_TLS_PSA)
     MBEDTLS_TLS_RSA_WITH_AES_128_GCM_SHA256,
     MBEDTLS_TLS_RSA_WITH_AES_256_GCM_SHA384,
+#endif
     0
 };
 
@@ -127,8 +144,10 @@ bool mq_channelTlsUseExternalRam() {
 struct MqttChannelTlsSession::Engine {
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config conf;
+#if !defined(MQ_CHANNEL_TLS_PSA)
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context random;
+#endif
     mbedtls_x509_crt authority;
     mbedtls_x509_crt own;
     mbedtls_pk_context ownKey;
@@ -142,8 +161,10 @@ struct MqttChannelTlsSession::Engine {
     Engine() {
         mbedtls_ssl_init(&ssl);
         mbedtls_ssl_config_init(&conf);
+#if !defined(MQ_CHANNEL_TLS_PSA)
         mbedtls_entropy_init(&entropy);
         mbedtls_ctr_drbg_init(&random);
+#endif
         mbedtls_x509_crt_init(&authority);
         mbedtls_x509_crt_init(&own);
         mbedtls_pk_init(&ownKey);
@@ -151,8 +172,10 @@ struct MqttChannelTlsSession::Engine {
     ~Engine() {
         mbedtls_ssl_free(&ssl);
         mbedtls_ssl_config_free(&conf);
+#if !defined(MQ_CHANNEL_TLS_PSA)
         mbedtls_ctr_drbg_free(&random);
         mbedtls_entropy_free(&entropy);
+#endif
         mbedtls_x509_crt_free(&authority);
         mbedtls_x509_crt_free(&own);
         mbedtls_pk_free(&ownKey);
@@ -213,9 +236,18 @@ bool keyFingerprint(const mbedtls_x509_crt* certificate, char out[65]) {
         return false;
     }
     uint8_t digest[32];
+#if defined(MQ_CHANNEL_TLS_PSA)
+    size_t digestLength = 0;
+    if (psa_hash_compute(PSA_ALG_SHA_256, certificate->pk_raw.p, certificate->pk_raw.len,
+                         digest, sizeof digest, &digestLength) != PSA_SUCCESS ||
+        digestLength != sizeof digest) {
+        return false;
+    }
+#else
     if (mbedtls_sha256(certificate->pk_raw.p, certificate->pk_raw.len, digest, 0) != 0) {
         return false;
     }
+#endif
     toHex(digest, sizeof digest, out);
     return true;
 }
@@ -261,20 +293,30 @@ const char* mq_tlsErrorText(MqttTlsError error) {
 // OR-ed with a low-level one (0x0002-0x007F) - a certificate that will not
 // parse because the heap ran out is X509_INVALID_FORMAT | ASN1_ALLOC_FAILED -
 // so each part is looked at on its own.
+//
+// mbedTLS 4 reports running out of memory, from any part, as the one PSA
+// status PSA_ERROR_INSUFFICIENT_MEMORY (-141), returned whole rather than
+// OR-ed into a high-level code - so it is looked for before the split.
 MqttTlsError mq_tlsErrorFromEngine(int code, MqttTlsError otherwise) {
     if (code >= 0) return otherwise;
+#if defined(MQ_CHANNEL_TLS_PSA)
+    if (code == PSA_ERROR_INSUFFICIENT_MEMORY) return MqttTlsError::NoMemory;
+#endif
     const int high = -((-code) & 0x7F80);
     const int low = -((-code) & 0x007F);
     switch (low) {
+#if !defined(MQ_CHANNEL_TLS_PSA)
     case MBEDTLS_ERR_MPI_ALLOC_FAILED:
     case MBEDTLS_ERR_ASN1_ALLOC_FAILED:
         return MqttTlsError::NoMemory;
+#endif
     case MBEDTLS_ERR_NET_CONN_RESET:
         return MqttTlsError::Dropped;
     default:
         break;
     }
     switch (high) {
+#if !defined(MQ_CHANNEL_TLS_PSA)
     case MBEDTLS_ERR_SSL_ALLOC_FAILED:
     case MBEDTLS_ERR_X509_ALLOC_FAILED:
     case MBEDTLS_ERR_PK_ALLOC_FAILED:
@@ -283,6 +325,7 @@ MqttTlsError mq_tlsErrorFromEngine(int code, MqttTlsError otherwise) {
     case MBEDTLS_ERR_CIPHER_ALLOC_FAILED:
     case MBEDTLS_ERR_PEM_ALLOC_FAILED:
         return MqttTlsError::NoMemory;
+#endif
     case MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE:
         return MqttTlsError::Refused;
     case MBEDTLS_ERR_SSL_BAD_PROTOCOL_VERSION:
@@ -342,16 +385,25 @@ bool MqttChannelTlsSession::begin(const Trust& trust, const char* host,
     e.pinning = trust.pin != nullptr && trust.pin[0] != '\0';
     if (e.pinning) e.pinMalformed = !normalisePin(trust.pin, e.pin);
 
+#if defined(MQ_CHANNEL_TLS_PSA)
+    // Once per boot does the work; after that it returns at once. TLS, the
+    // key parser and the hash all draw on it.
+    int rc = (int)psa_crypto_init();
+    if (rc != PSA_SUCCESS) { fail(mq_tlsErrorFromEngine(rc, MqttTlsError::EngineSetup), rc); return false; }
+#else
     static const char personal[] = "modbee-mqtt";
     int rc = mbedtls_ctr_drbg_seed(&e.random, mbedtls_entropy_func, &e.entropy,
                                    (const unsigned char*)personal, sizeof personal - 1);
     if (rc != 0) { fail(mq_tlsErrorFromEngine(rc, MqttTlsError::EngineSetup), rc); return false; }
+#endif
 
     rc = mbedtls_ssl_config_defaults(&e.conf, MBEDTLS_SSL_IS_CLIENT,
                                      MBEDTLS_SSL_TRANSPORT_STREAM,
                                      MBEDTLS_SSL_PRESET_DEFAULT);
     if (rc != 0) { fail(mq_tlsErrorFromEngine(rc, MqttTlsError::EngineSetup), rc); return false; }
+#if !defined(MQ_CHANNEL_TLS_PSA)
     mbedtls_ssl_conf_rng(&e.conf, mbedtls_ctr_drbg_random, &e.random);
+#endif
     mbedtls_ssl_conf_ciphersuites(&e.conf, kSuites);
 
     // Pinning does its own checking, after the handshake, against the key -
@@ -380,9 +432,14 @@ bool MqttChannelTlsSession::begin(const Trust& trust, const char* host,
         rc = mbedtls_x509_crt_parse(&e.own, (const unsigned char*)trust.certificatePem,
                                     strlen(trust.certificatePem) + 1);
         if (rc == 0) {
+#if defined(MQ_CHANNEL_TLS_PSA)
+            rc = mbedtls_pk_parse_key(&e.ownKey, (const unsigned char*)trust.keyPem,
+                                      strlen(trust.keyPem) + 1, nullptr, 0);
+#else
             rc = mbedtls_pk_parse_key(&e.ownKey, (const unsigned char*)trust.keyPem,
                                       strlen(trust.keyPem) + 1, nullptr, 0,
                                       mbedtls_ctr_drbg_random, &e.random);
+#endif
         }
         if (rc == 0) rc = mbedtls_ssl_conf_own_cert(&e.conf, &e.own, &e.ownKey);
         if (rc != 0) {
