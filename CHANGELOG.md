@@ -11,15 +11,25 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.30]
+
+A host broker keeps its retained messages and persistent sessions across a restart, serves MQTT over WebSockets,
+and can check its users' passwords against hashes; the bridge says which of its subscriptions a broker refused.
+
 ### Added
 
 - **A host broker's state across a restart**: `MqttBrokerKeeper` (src/broker/MqttBrokerKeeper.h) keeps one
   `MqttBroker`'s retained messages and persistent sessions - subscriptions, QoS 1 and 2 messages owed with their
   packet identifiers, QoS 2 identifiers awaiting PUBREL, Wills - through `MqttBrokerStorage`, and puts them back at
   `begin()`. `MqttFileStorage` writes each copy whole to a temporary file, flushes it and renames it over the last,
-  under a size limit; a damaged copy is found by its checksum and not used. A message for a kept session goes on the
-  wire only once it is written, and with `MqttBrokerKeeper::egress` as the egress hook a publisher is acknowledged
-  only then too. Host only; a board compiles none of it. `MqttRetainedStore::visitAll()` walks every live message.
+  under a size limit. A message for a kept session goes on the wire only once it is written, and with
+  `MqttBrokerKeeper::egress` as the egress hook a publisher is acknowledged only then too. Host only; a board
+  compiles none of it. `MqttRetainedStore::visitAll()` walks every live message.
+- **A damaged copy is set aside, not written over**: a copy `begin()` finds damaged (its checksum, or what it holds)
+  is not used at all - the broker starts without it, rather than with part of it - and is renamed to
+  `<name>.mqs.damaged-<UTC yyyymmdd-hhmmss>` (`MqttBrokerStorage::setAside`; `-2`, `-3`... if that name is taken),
+  so it can still be looked at. `MqttBrokerKeeperStatus` counts it (`unreadable`), lists where each went
+  (`setAside`) and says so in `lastError`.
 - **MQTT over WebSockets for the broker** (`MqttWebSocketListener`, host only): wraps any listener, an
   `MqttTcpListener` for `ws://` or an `MqttTlsListener` for `wss://`, and upgrades each connection it accepted as
   RFC 6455 and MQTT 5 section 6 say - the HTTP upgrade with `Sec-WebSocket-Accept`, the subprotocol `mqtt` (or
@@ -27,15 +37,35 @@ minor version may change the API or the configuration, and says how here.
   with Close; text frames, unmasked frames and the like close the connection with 1003 or 1002. A request path can
   be required (`setPath("/mqtt")`; any other is answered 404). Nothing blocks: the upgrade is read inside `read()`,
   and a write is a frame header and the caller's own bytes, never copied.
-- The bridge counts a rule's subscription a broker refused
-  (`MqttBridgeStatus::refusedSubscriptions`) and names the last one
-  (`lastRefusedSubscription()`: the end, the filter and the answer). Before,
-  a rule an access list would not let the bridge read carried nothing with
-  both ends up and no sign of why.
-- `test/bridge_tests`: a broker in the process bridged to a second one with a
-  login, both ways under prefixes and with nothing coming back round; a wrong
-  password (degraded, 0x86 to read); the far broker dropping the bridge and
-  the bridge coming back on its own; a refused subscription.
+- **Passwords kept as hashes** (src/broker/MqttPasswordHash.h, namespace `mq_auth`, host only): the server's login
+  hashing moved into the library, so a program running one `MqttBroker` keeps its users' passwords hashed and checks
+  a CONNECT in its own `onAuthorise` hook with `mq_auth::verify()`. The same stored forms as before -
+  `pbkdf2-sha256$<rounds>$<salt>$<hash>` for a password a person chose (`hashChosen`, 4096 rounds of
+  PBKDF2-HMAC-SHA256), `sha256$<salt>$<hash>` for a generated secret (`hashGenerated`) - so a hash made by either is
+  checked by the other. `modbee-mqtt serve` and the CLI use this one implementation (server/auth/AuthHash.cpp is
+  gone; AuthHash.h names it). Random bytes from the operating system: `getrandom()`, `arc4random_buf()` on Android,
+  macOS and the BSDs, `rand_s()` on Windows.
+- The bridge counts a rule's subscription a broker refused (`MqttBridgeStatus::refusedSubscriptions`) and names the
+  last one (`lastRefusedSubscription()`: the end, the filter and the answer). Before, a rule an access list would not
+  let the bridge read carried nothing with both ends up and no sign of why.
+- Tests: `test/bridge_tests` (a broker in the process bridged to a second one with a login, both ways under prefixes
+  and with nothing coming back round; a wrong password, degraded, 0x86 to read; the far broker dropping the bridge
+  and the bridge coming back on its own; a refused subscription), `test/websocket_tests`, `test/identity_tests`, and
+  in `test/broker_tests` the keeper, its damaged copies, and the hashes against RFC 4231's and RFC 7914's vectors and
+  through a broker's hook.
+
+### Fixed
+
+- **`MqttIdentity::saveFiles` writes each file whole**: to `<path>.tmp`, flushed to the disk and renamed over
+  `<path>`, so a crash leaves the old file or the new one, never a torn key. The key's file is created `0600` from
+  the start (it was written with the default mode and narrowed by `chmod` after, readable by others in between); a
+  stale temporary, or a link left at its name, is removed rather than written through. It now says why it failed in
+  `lastError()`.
+- **A private key protected by a password is never asked for on a terminal**: OpenSSL's default reads one from the
+  terminal, and a PLC runtime or a service sat waiting on a prompt nobody saw. `MqttIdentity::load`/`loadFiles` fail
+  with "the private key is protected by a password, which is not supported - store it without one", and
+  `loadOrGenerate` fails rather than replacing that key with a new one. `MqttTlsListener`, `MqttTlsTransport` (a
+  client certificate's key), `MqttTlsAccept` and the certificate check read keys the same way.
 
 ## [0.1.29]
 
@@ -1817,7 +1847,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.29...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.30...HEAD
+[0.1.30]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.29...v0.1.30
 [0.1.29]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.28...v0.1.29
 [0.1.28]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.27...v0.1.28
 [0.1.27]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.26...v0.1.27
