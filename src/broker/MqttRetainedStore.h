@@ -188,6 +188,12 @@ public:
                              StepFn visit, void* context, size_t budget,
                              uint32_t storedUpTo);
 
+    // Every message held that has not expired, in slot order, with what
+    // remains of its expiry. Removes nothing. For a host that keeps them
+    // somewhere that outlives the process (MqttBrokerKeeper); a board never
+    // calls it and the linker drops it.
+    void visitAll(mq_time_t now, VisitFn visit, void* context) const;
+
     // How many stores this store has made; see MqttRetainedMessage::sequence.
     uint32_t sequence() const { return _sequence; }
 

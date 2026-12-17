@@ -11,6 +11,8 @@
 
 #include "TestClient.h"
 
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <vector>
 
@@ -510,6 +512,144 @@ void stampsAfterNow() {
     }
 }
 
+
+// --- Kept across a restart (MqttBrokerKeeper) ---
+
+struct KeptDirectory {
+    std::filesystem::path path;
+    KeptDirectory() {
+        path = std::filesystem::temp_directory_path() /
+               ("modbee-keeper-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    }
+    ~KeptDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+};
+
+void keptAcrossRestart() {
+    section("retained messages and sessions kept across a restart");
+    KeptDirectory directory;
+    MqttFileStorage storage(directory.path.string());
+    std::string error;
+    uint16_t packetId = 0;
+    {
+        MqttBrokerKeeper keeper;   // outlives the broker, which tells it as it ends
+        Bench bench;
+        ok(keeper.begin(bench.broker, storage, error), "a keeper starts with nothing kept");
+        bench.broker.onEgress(&MqttBrokerKeeper::egress, &keeper);
+        Clients clients(bench);
+        bench.others.push_back([&] { keeper.poll(); });
+        Client& pub = clients.make("pub");
+        clients.connected(pub);
+        pub.publish("plant/state", "running", MQ_QOS_1, true);
+        {
+            Client& away = clients.make("field-unit");
+            away.persistent(300);
+            away.subscribe("cmd/field-unit/#", MQ_QOS_1);
+            clients.connected(away);
+            bench.until([&] { return away.subscribed >= 1; }, 2000);
+            away.mqtt.disconnect();
+            bench.until([&] { return !away.mqtt.isConnected(); }, 2000);
+        }
+        // A raw subscriber takes a QoS 1 message and never acknowledges it.
+        Raw raw(bench);
+        Raw::Packet ack, got;
+        ok(raw.open() && raw.connect("raw-unit", true, 300, 0, ack) && raw.subscribe("cmd/raw/#", MQ_QOS_1, 1),
+           "  a raw client with a session subscribes");
+        pub.series("cmd/raw/go", "once", MQ_QOS_1);
+        ok(raw.next(MQ_PKT_PUBLISH, got) && got.payload == "once" && !got.dup, "  it is sent one, and does not answer");
+        packetId = got.packetId;
+        for (int n = 0; n < 3; n++) pub.series("cmd/field-unit/set", "s" + std::to_string(n), MQ_QOS_1);
+        // The retained one matched nobody: 0x10, reported as a failure.
+        ok(bench.until([&] { return pub.completed + pub.failed >= 5; }) && pub.completed == 4,
+           "  the publisher's five are acknowledged");
+        // Looked at once a second: give the retained copy its turn.
+        bench.until([&] { return std::filesystem::exists(directory.path / "retained.mqs"); }, 3000);
+        ok(std::filesystem::exists(directory.path / "sessions.mqs") &&
+               std::filesystem::exists(directory.path / "retained.mqs") &&
+               !std::filesystem::exists(directory.path / "sessions.mqs.tmp"),
+           "  both copies are on disk, no temporary left");
+        raw.close();
+        // Stopped as if killed: no keeper.end(), nothing written after this.
+    }
+    {
+        MqttBrokerKeeper keeper;
+        Bench bench;
+        ok(keeper.begin(bench.broker, storage, error), "a new broker starts from what was kept");
+        equal<uint32_t>("  one retained message put back", keeper.status().retainedRestored, 1);
+        equal<uint32_t>("  two sessions put back", keeper.status().sessionsRestored, 2);
+        equal<uint32_t>("  nothing damaged", keeper.status().unreadable, 0);
+        Clients clients(bench);
+        bench.others.push_back([&] { keeper.poll(); });
+        Client& late = clients.make("late");
+        late.subscribe("plant/#", MQ_QOS_1);
+        clients.connected(late);
+        ok(bench.until([&] { return !late.got.empty(); }) && late.got[0].payload == "running" && late.got[0].retain,
+           "  a new subscriber gets the retained message");
+        Client& back = clients.make("field-unit");
+        back.persistent(300);
+        ok(clients.connected(back), "  the client with a session comes back");
+        ok(bench.until([&] { return back.got.size() >= 3; }) && back.got.size() == 3 &&
+               back.got[0].payload == "s0" && back.got[2].payload == "s2",
+           "  and is sent the three it missed, in order, without subscribing again");
+        Raw raw(bench);
+        Raw::Packet ack, got;
+        ok(raw.open() && raw.connect("raw-unit", false, 300, 0, ack) && ack.sessionPresent,
+           "  the raw client is told its session is there");
+        ok(raw.next(MQ_PKT_PUBLISH, got) && got.payload == "once" && got.dup && got.packetId == packetId,
+           "  the unanswered message comes again: DUP, the same packet identifier");
+        raw.close();
+        bench.broker.end();
+        keeper.end();
+    }
+}
+
+void keptCopyDamaged() {
+    section("a damaged copy is passed over, a copy too large is not written");
+    KeptDirectory directory;
+    std::filesystem::create_directories(directory.path);
+    {
+        std::ofstream file(directory.path / "sessions.mqs", std::ios::binary);
+        file << "MBK1S not what was written";
+    }
+    MqttFileStorage storage(directory.path.string());
+    std::string error;
+    {
+        MqttBrokerKeeper keeper;
+        Bench bench;
+        ok(keeper.begin(bench.broker, storage, error), "a broker starts over a damaged copy");
+        equal<uint32_t>("  counted as damaged", keeper.status().unreadable, 1);
+        equal<uint32_t>("  nothing put back", keeper.status().sessionsRestored, 0);
+        bench.broker.end();
+        keeper.end();
+    }
+
+    // Room for nothing: every write is refused, and the broker goes on.
+    MqttFileStorage tiny((directory.path / "tiny").string(), 8);
+    MqttBrokerKeeper keeper;
+    Bench bench;
+    keeper.begin(bench.broker, tiny, error);
+    bench.broker.onEgress(&MqttBrokerKeeper::egress, &keeper);
+    Clients clients(bench);
+    bench.others.push_back([&] { keeper.poll(); });
+    Client& sub = clients.make("kept-sub");
+    sub.persistent(300);
+    sub.subscribe("plant/#", MQ_QOS_1);
+    clients.connected(sub);
+    bench.until([&] { return sub.subscribed >= 1; }, 2000);
+    Client& pub = clients.make("pub");
+    clients.connected(pub);
+    pub.series("plant/x", "1", MQ_QOS_1);
+    ok(bench.until([&] { return !sub.got.empty() && pub.completed >= 1; }),
+       "  a message to a kept session is still delivered and acknowledged");
+    ok(keeper.status().failures >= 1 && keeper.status().lastError.find("over the limit") != std::string::npos,
+       "  the refused write is counted and said");
+    ok(!std::filesystem::exists(directory.path / "tiny" / "sessions.mqs"), "  and nothing was written");
+    bench.broker.end();
+    keeper.end();
+}
+
 } // namespace
 
 int main() {
@@ -525,5 +665,7 @@ int main() {
     keepAlive();
     malformed();
     stampsAfterNow();
+    keptAcrossRestart();
+    keptCopyDamaged();
     return check::report("broker_tests");
 }

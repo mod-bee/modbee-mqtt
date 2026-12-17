@@ -11,6 +11,16 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Added
+
+- **A host broker's state across a restart**: `MqttBrokerKeeper` (src/broker/MqttBrokerKeeper.h) keeps one
+  `MqttBroker`'s retained messages and persistent sessions - subscriptions, QoS 1 and 2 messages owed with their
+  packet identifiers, QoS 2 identifiers awaiting PUBREL, Wills - through `MqttBrokerStorage`, and puts them back at
+  `begin()`. `MqttFileStorage` writes each copy whole to a temporary file, flushes it and renames it over the last,
+  under a size limit; a damaged copy is found by its checksum and not used. A message for a kept session goes on the
+  wire only once it is written, and with `MqttBrokerKeeper::egress` as the egress hook a publisher is acknowledged
+  only then too. Host only; a board compiles none of it. `MqttRetainedStore::visitAll()` walks every live message.
+
 ## [0.1.29]
 
 TLS on a board builds on ESP-IDF 6 (Arduino-ESP32 4, mbedTLS 4) as well as on ESP-IDF 5 (Arduino-ESP32 3,

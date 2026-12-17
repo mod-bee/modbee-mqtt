@@ -37,12 +37,17 @@ library's broker, with the library's defaults; `modbee-mqtt serve`, the server
 built on it, sets its own (below the Capacity table) and can keep retained
 messages.
 
-- **No persistence.** A restart loses sessions and retained messages.
-  [V5:4.1] permits that, and this broker takes the permission. A program that
-  keeps its retained messages elsewhere puts them back after `begin()` with
-  `restoreRetained()`, which stores without publishing; `modbee-mqtt serve` does
-  that with a file or Kafka, and keeps sessions and their queued messages too
-  ([docker.md](docker.md#where-messages-are-kept)).
+- **No persistence of its own.** A restart loses sessions and retained
+  messages. [V5:4.1] permits that, and this broker takes the permission. A
+  program that keeps its retained messages elsewhere puts them back after
+  `begin()` with `restoreRetained()`, which stores without publishing;
+  `modbee-mqtt serve` does that with a file or Kafka, and keeps sessions and
+  their queued messages too ([docker.md](docker.md#where-messages-are-kept)).
+  On a host, a program running one broker hands it an `MqttBrokerKeeper` with
+  an `MqttFileStorage` (src/broker/MqttBrokerKeeper.h): retained messages and
+  persistent sessions - subscriptions, queued QoS 1 and 2 messages, Wills -
+  are written to two files (temporary file, flushed, renamed) and put back at
+  the next start.
 - **No clustering.** One process, one box.
 - **No enhanced authentication.** AUTH is decoded and refused with `0x8C`. A
   client that asks for SCRAM is told no rather than told nothing.
