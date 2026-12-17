@@ -442,6 +442,9 @@ bool MqttBrokerKeeper::begin(MqttBroker& broker, MqttBrokerStorage& storage, std
     _sessions.clear();
     _held.clear();
     _dirty = false;
+    _gaps = pacingMs;
+    _sessionsPace = Pace();
+    _retainedPace = Pace();
     const uint64_t now = utcNow();
 
     // Retained messages first, so a Will put back below finds the store as
@@ -587,13 +590,29 @@ bool MqttBrokerKeeper::begin(MqttBroker& broker, MqttBrokerStorage& storage, std
     }
     changed();
     saveSessions();
+    // The gaps count from here: what was put back is not written again for
+    // the first one.
+    const mq_time_t started = mq_millis();
+    _sessionsPace.written = started;
+    _retainedPace.written = started;
     return true;
 }
 
 void MqttBrokerKeeper::poll() {
     if (_broker == nullptr) return;
-    if (_dirty) saveSessions();
     const mq_time_t now = mq_millis();
+    if (paced()) {
+        if (due(_sessionsPace, _dirty, now)) {
+            saveSessions();
+            wrote(_sessionsPace, now);
+        }
+        if (due(_retainedPace, retainedOwed(), now)) {
+            saveRetained();
+            wrote(_retainedPace, now);
+        }
+        return;
+    }
+    if (_dirty) saveSessions();
     if (mq_elapsed(_retainedLooked, now) >= retainedEveryMs) {
         _retainedLooked = now;
         saveRetained();
@@ -608,12 +627,76 @@ void MqttBrokerKeeper::end() {
     _broker = nullptr;
 }
 
+// --- Pacing: the same rule as a PLC's RETAIN variables ---
+//
+// Looked at only once the gap since the last write is over. Owed then: it is
+// written, and if it changed again within two gaps of that last write it
+// keeps changing, so the gap grows a step. Owed nothing: once quiet for two
+// gaps the gap comes down a step, and the next step down needs as long again.
+
+bool MqttBrokerKeeper::due(Pace& pace, bool owed, mq_time_t now) {
+    const uint64_t gap = _gaps[pace.step];
+    const uint32_t since = mq_elapsed(pace.written, now);
+    if (!pace.twoGaps && since >= 2 * gap) pace.twoGaps = true;
+    if (!pace.twoGaps && since < gap) return false;
+    if (!owed) {
+        if (!pace.quiet) {
+            pace.quiet = true;
+            pace.quietFrom = now;
+        }
+        if (pace.step > 0 && mq_elapsed(pace.quietFrom, now) >= 2 * gap) {
+            pace.step--;
+            pace.quietFrom = now;
+        }
+        return false;
+    }
+    pace.quiet = false;
+    if (pace.wroteOnce && !pace.twoGaps && pace.step + 1 < _gaps.size()) pace.step++;
+    return true;
+}
+
+void MqttBrokerKeeper::wrote(Pace& pace, mq_time_t now) {
+    // Written or not: a disk that fails is tried again a gap later, not at
+    // every poll.
+    pace.written = now;
+    pace.wroteOnce = true;
+    pace.twoGaps = false;
+}
+
+uint32_t MqttBrokerKeeper::dueIn(const Pace& pace, mq_time_t now) const {
+    if (!paced() || pace.twoGaps) return 0;
+    const uint32_t gap = _gaps[pace.step];
+    const uint32_t since = mq_elapsed(pace.written, now);
+    return since >= gap ? 0 : gap - since;
+}
+
+bool MqttBrokerKeeper::retainedOwed() const {
+    if (_broker == nullptr) return false;
+    const MqttRetainedStore& store = _broker->retained();
+    return store.sequence() != _retainedSequence || store.count() != _retainedCount;
+}
+
+const MqttBrokerKeeperStatus& MqttBrokerKeeper::status() const {
+    const mq_time_t now = mq_millis();
+    _status.sessionsPending = _broker != nullptr && _dirty;
+    _status.retainedPending = retainedOwed();
+    _status.sessionsGapMs = gapOf(_sessionsPace);
+    _status.retainedGapMs = gapOf(_retainedPace);
+    _status.sessionsDueInMs = _status.sessionsPending ? dueIn(_sessionsPace, now) : 0;
+    _status.retainedDueInMs = _status.retainedPending ? dueIn(_retainedPace, now) : 0;
+    return _status;
+}
+
 void MqttBrokerKeeper::saveSessions() {
     Out out;
     encodeSessions(_sessions, out);
     std::string error;
-    if (_storage->save("sessions", out.s, error)) _status.saves++;
-    else failed(error);
+    if (_storage->save("sessions", out.s, error)) {
+        _status.saves++;
+        _status.sessionsSaves++;
+    } else {
+        failed(error);
+    }
     // Written or not, what waited may go: a disk that fails must not stop
     // the broker delivering (status() says the copy is behind).
     _kept = ticket();
@@ -644,6 +727,7 @@ void MqttBrokerKeeper::saveRetained() {
     std::string error;
     if (_storage->save("retained", out.s, error)) {
         _status.saves++;
+        _status.retainedSaves++;
         _retainedSequence = sequence;
         _retainedCount = count;
     } else {
@@ -658,7 +742,8 @@ uint32_t MqttBrokerKeeper::egress(void* context, const MqttBrokerRouted&, uint64
 uint32_t MqttBrokerKeeper::hold(uint64_t deferral) {
     // Nothing kept changed since the last save, or since the last
     // acknowledgement that waited: this one has nothing to wait for.
-    if (_broker == nullptr || !_dirty || _heldSinceChange) return 0;
+    // Paced, nothing waits for a write that may be minutes away.
+    if (_broker == nullptr || paced() || !_dirty || _heldSinceChange) return 0;
     _heldSinceChange = true;
     _held.emplace_back(ticket(), deferral);
     return 1;
@@ -767,7 +852,8 @@ uint64_t MqttBrokerKeeper::deliveryChanged(const MqttBrokerSession& session, con
         found->second.awaitingPubcomp = delivery.awaitingPubcomp;
     }
     changed();
-    return ticket();
+    // Paced, the message goes without waiting for the write (ticket 0).
+    return paced() ? 0 : ticket();
 }
 
 void MqttBrokerKeeper::deliveryRemoved(const MqttBrokerSession& session, uint64_t sequence) {

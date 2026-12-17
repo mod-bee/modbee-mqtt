@@ -49,7 +49,23 @@
 // (or hold() called from the program's own), a QoS 1 or 2 PUBLISH that was
 // queued for a kept session is acknowledged only once it is written, so a
 // message the publisher was told is taken is on the disk. Without it the
-// acknowledgement can go out up to one poll before the write.
+// acknowledgement can go out up to one poll before the write. Not with
+// pacing (below): then nothing waits for a write.
+//
+// PACED WRITES, for flash that wears (an SD card, eMMC). By default every
+// change is written at once, as above. With `pacingMs` set before begin() -
+// say {10000, 60000, 300000, 600000} - each copy is written on change but at
+// most once per gap: 10 s; while it keeps changing (changed again within two
+// gaps of its last write) the gap grows a step, to 60 s, 5 min, 10 min; once
+// quiet for two gaps it comes down a step. end() always writes what is still
+// owed. The first gap counts from begin(). THE PRICE: with pacing, nothing is
+// held for a write - QoS 1 and 2 deliveries and acknowledgements go at once,
+// and hold() and egress() hold nothing - so a power cut or a kill loses the
+// changes since the last write (up to one gap), and after the restart a
+// QoS 1 or 2 message that was in flight may be sent again as new (without
+// DUP, perhaps under another packet identifier), and one that was already
+// delivered and acknowledged may come again from the older copy. A clean
+// stop (end()) loses nothing.
 //
 // BOUNDED by what the broker holds (its sessions, queues and retained store
 // have their limits) and by MqttFileStorage's maxBytes: a copy larger than
@@ -133,13 +149,33 @@ struct MqttBrokerKeeperStatus {
     uint32_t failures = 0;           // copies that could not be written
     uint32_t sessionsKept = 0;       // sessions in the copy now
     std::string lastError;           // the last thing that went wrong, for a status line
+
+    // What is owed to the disk, as of the status() call. Without pacing the
+    // gaps are 0 and anything owed goes at the next poll() (sessions) or the
+    // next look (retained).
+    bool sessionsPending = false;    // changes not yet written
+    bool retainedPending = false;
+    uint32_t sessionsGapMs = 0;      // the gap in force now (pacing's step)
+    uint32_t retainedGapMs = 0;
+    uint32_t sessionsDueInMs = 0;    // when pending: how long until it may be written (0: the next poll())
+    uint32_t retainedDueInMs = 0;
+    uint32_t sessionsSaves = 0;      // copies written, of each (saves counts both)
+    uint32_t retainedSaves = 0;
 };
 
 class MqttBrokerKeeper : public MqttSessionJournal {
 public:
     // How often poll() looks for changed retained messages (and so the most a
     // crash can lose of them).
+    // Without pacing. With pacing it is not used: the gaps decide.
     uint32_t retainedEveryMs = 1000;
+
+    // Pacing: the shortest gap between two writes of each copy, in ms, step
+    // by step from the first (each one usually longer than the one before).
+    // Empty, the default: no pacing, every change written at once, and
+    // hold()/egress() hold acknowledgements for the write. Read by begin().
+    // See PACED WRITES above for what it costs.
+    std::vector<uint32_t> pacingMs;
 
     // Reads what was kept and puts it back into `broker`, which has had
     // begin() and has no clients yet; then follows it. False only when the
@@ -152,15 +188,18 @@ public:
     // After each broker.poll(): writes what changed.
     void poll();
 
-    // After broker.end(): writes everything one last time, and stops.
+    // After broker.end(): writes everything one last time, and stops. Paced
+    // or not, nothing owed is left behind.
     void end();
 
     // For the broker's egress hook: holds a QoS 1/2 PUBLISH's acknowledgement
-    // until what it queued for kept sessions is written.
+    // until what it queued for kept sessions is written. With pacing they
+    // hold nothing (return 0), so the hook may stay installed.
     static uint32_t egress(void* context, const MqttBrokerRouted& message, uint64_t deferral);
     uint32_t hold(uint64_t deferral);
 
-    const MqttBrokerKeeperStatus& status() const { return _status; }
+    // Its counts, and what is owed to the disk now.
+    const MqttBrokerKeeperStatus& status() const;
 
     // --- MqttSessionJournal ---
     void sessionChanged(const MqttBrokerSession& session) override;
@@ -199,9 +238,22 @@ public:
     };
 
 private:
+    // One copy's pacing: the step it is on, and when it was last written.
+    struct Pace {
+        size_t step = 0;
+        mq_time_t written = 0;     // the last write, or begin()
+        bool wroteOnce = false;    // written since begin(): the first write never steps up
+        bool twoGaps = false;      // two gaps or more since `written` (kept, so a clock that wraps cannot undo it)
+        bool quiet = false;        // nothing owed since `quietFrom`
+        mq_time_t quietFrom = 0;
+    };
+
     MqttBroker* _broker = nullptr;
     MqttBrokerStorage* _storage = nullptr;
-    MqttBrokerKeeperStatus _status;
+    mutable MqttBrokerKeeperStatus _status;
+
+    std::vector<uint32_t> _gaps;        // pacingMs as begin() found it; empty: not paced
+    Pace _sessionsPace, _retainedPace;
 
     std::map<std::string, Session> _sessions;
     bool _dirty = false;
@@ -213,6 +265,12 @@ private:
     size_t _retainedCount = 0;
     mq_time_t _retainedLooked = 0;
 
+    bool paced() const { return !_gaps.empty(); }
+    uint32_t gapOf(const Pace& pace) const { return paced() ? _gaps[pace.step] : 0; }
+    bool due(Pace& pace, bool owed, mq_time_t now);
+    void wrote(Pace& pace, mq_time_t now);
+    uint32_t dueIn(const Pace& pace, mq_time_t now) const;
+    bool retainedOwed() const;
     uint64_t ticket() const { return _kept + 1; }
     void changed() { _dirty = true; _heldSinceChange = false; }
     Session* durable(const MqttBrokerSession& session);

@@ -25,6 +25,15 @@ and can check its users' passwords against hashes; the bridge says which of its 
   under a size limit. A message for a kept session goes on the wire only once it is written, and with
   `MqttBrokerKeeper::egress` as the egress hook a publisher is acknowledged only then too. Host only; a board
   compiles none of it. `MqttRetainedStore::visitAll()` walks every live message.
+- **Paced writes for flash that wears** (`MqttBrokerKeeper::pacingMs`, opt-in; empty by default, which writes every
+  change at once as above): each copy is written on change but at most once per gap - with
+  `{10000, 60000, 300000, 600000}` every 10 s, growing a step (60 s, 5 min, 10 min) while it changed again within two
+  gaps of its last write, and a step back down for every two gaps it is quiet; the first gap counts from `begin()`,
+  and `end()` always writes what is owed. Paced, nothing waits for a write: QoS 1 and 2 deliveries and
+  acknowledgements go at once (`hold()` and `egress()` hold nothing), so a power cut loses up to one gap of changes
+  and may resend an in-flight QoS 1 or 2 message as new after the restart. `MqttBrokerKeeperStatus` says what is
+  owed (`sessionsPending`, `retainedPending`), the gap in force (`sessionsGapMs`, `retainedGapMs`), when the next
+  write may go (`sessionsDueInMs`, `retainedDueInMs`) and the writes of each (`sessionsSaves`, `retainedSaves`).
 - **A damaged copy is set aside, not written over**: a copy `begin()` finds damaged (its checksum, or what it holds)
   is not used at all - the broker starts without it, rather than with part of it - and is renamed to
   `<name>.mqs.damaged-<UTC yyyymmdd-hhmmss>` (`MqttBrokerStorage::setAside`; `-2`, `-3`... if that name is taken),
@@ -51,7 +60,7 @@ and can check its users' passwords against hashes; the bridge says which of its 
 - Tests: `test/bridge_tests` (a broker in the process bridged to a second one with a login, both ways under prefixes
   and with nothing coming back round; a wrong password, degraded, 0x86 to read; the far broker dropping the bridge
   and the bridge coming back on its own; a refused subscription), `test/websocket_tests`, `test/identity_tests`, and
-  in `test/broker_tests` the keeper, its damaged copies, and the hashes against RFC 4231's and RFC 7914's vectors and
+  in `test/broker_tests` the keeper, its damaged copies, its paced writes on a clock moved by hand, and the hashes against RFC 4231's and RFC 7914's vectors and
   through a broker's hook.
 
 ### Fixed

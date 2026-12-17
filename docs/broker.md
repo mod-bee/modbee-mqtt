@@ -51,7 +51,8 @@ messages.
   renamed to `<name>.mqs.damaged-<UTC time>` (so the next save does not write
   over it), the broker starts without what it held, and
   `MqttBrokerKeeperStatus` counts it (`unreadable`), lists where it went
-  (`setAside`) and says so in `lastError`.
+  (`setAside`) and says so in `lastError`. See
+  [Kept across a restart](#kept-across-a-restart) for how often it writes.
 - **No clustering.** One process, one box.
 - **No enhanced authentication.** AUTH is decoded and refused with `0x8C`. A
   client that asks for SCRAM is told no rather than told nothing.
@@ -77,6 +78,65 @@ messages.
   It does not check `Origin`, and has no extensions (no compression).
 
 ---
+
+## Kept across a restart
+
+```cpp
+MqttFileStorage storage("/var/lib/app/mqtt");
+MqttBrokerKeeper keeper;
+keeper.pacingMs = {10000, 60000, 300000, 600000};   // optional: paced writes, below
+broker.begin(config);
+keeper.begin(broker, storage, error);               // puts back what was kept
+broker.onEgress(&MqttBrokerKeeper::egress, &keeper);
+while (running) { broker.poll(); keeper.poll(); }
+broker.end();
+keeper.end();                                       // the last write
+```
+
+**Not paced (the default).** Every change to a kept session is written at the
+next `poll()`, and the retained messages are looked at once a second
+(`retainedEveryMs`) and written if they changed. A QoS 1 or 2 message for a
+kept session goes on the wire only once it is written, and with `egress` as
+the egress hook its publisher is acknowledged only then too. A crash loses at
+most one poll of sessions and a second of retained messages, and never resends
+a message as new. The price is a write of the whole copy for every change,
+which on an SD card or eMMC with busy sessions wears the flash.
+
+**Paced** (`pacingMs` set before `begin()`, a list of gaps in milliseconds).
+Each of the two copies, sessions and retained messages, is written when it
+changed, but at most once per gap, and the gap follows the changes:
+
+- the first gap counts from `begin()` (which writes the sessions it put back,
+  once): with `{10000, ...}` nothing more is written in the first 10 s, then
+  what changed is;
+- after a write, the next comes once the gap is over and something changed.
+  If it changed again within two gaps of the last write it keeps changing, and
+  the gap grows a step: 10 s, 60 s, 5 min, 10 min, and stays at the last;
+- once a copy has been quiet for two gaps (counted from when its gap ran out
+  with nothing to write), the gap comes down one step, and the next step down
+  needs as long again; a change after a long quiet is written at once;
+- `end()` writes whatever is owed, paced or not.
+
+So a copy that changes all the time is written a handful of times an hour
+(10 s, 60 s, 5 min, then every 10 min) instead of thousands. This is the rule
+the ModBee PLC uses for its RETAIN variables.
+
+**What pacing costs.** A paced write may be minutes away, so nothing waits for
+it: QoS 1 and 2 messages to kept sessions go on the wire at once, and `hold()`
+and `egress()` hold nothing (the hook may stay installed). After a power cut
+or a kill (no `end()`):
+
+- the changes since the last write, up to one gap, are lost - a subscription
+  made, a retained message set, a message queued for an offline session;
+- a QoS 1 or 2 message in flight may be sent again after the restart as new -
+  without DUP, possibly under another packet identifier - and one already
+  delivered and acknowledged may come again from the older copy; at QoS 2 that
+  is a duplicate the exactly-once promise would have ruled out.
+
+A clean stop loses nothing. `status()` shows what is owed: `sessionsPending`
+and `retainedPending`, the gap in force (`sessionsGapMs`, `retainedGapMs`),
+how long until an owed change may be written (`sessionsDueInMs`,
+`retainedDueInMs`), and the writes done (`sessionsSaves`, `retainedSaves`).
 
 ## Twenty lines
 

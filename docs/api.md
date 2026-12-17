@@ -1489,6 +1489,44 @@ size_t connectionCount() const;
 size_t sessionCount() const;
 ```
 
+### MqttBrokerKeeper (host only)
+
+Keeps one broker's retained messages and persistent sessions across a restart
+([broker.md](broker.md#kept-across-a-restart)).
+
+```cpp
+uint32_t retainedEveryMs = 1000;   // without pacing: how often retained messages are looked at
+std::vector<uint32_t> pacingMs;    // empty: every change written at once; read by begin()
+
+bool begin(MqttBroker& broker, MqttBrokerStorage& storage, std::string& error);
+void poll();    // after each broker.poll()
+void end();     // after broker.end(): writes what is owed, paced or not
+static uint32_t egress(void* context, const MqttBrokerRouted& message, uint64_t deferral);
+uint32_t hold(uint64_t deferral);   // holds nothing (0) when paced
+const MqttBrokerKeeperStatus& status() const;
+```
+
+`MqttBrokerKeeperStatus` adds to its counts what is owed to the disk as of the
+call: `sessionsPending`, `retainedPending` (changes not yet written),
+`sessionsGapMs`, `retainedGapMs` (the gap in force, 0 without pacing),
+`sessionsDueInMs`, `retainedDueInMs` (how long until an owed change may be
+written; 0 means the next `poll()`), and `sessionsSaves`, `retainedSaves`
+(copies written of each; `saves` is both).
+
+**Paced writes** for flash that wears (SD cards, eMMC):
+
+```cpp
+MqttBrokerKeeper keeper;
+keeper.pacingMs = {10000, 60000, 300000, 600000};   // 10 s, backing off to 1 min, 5 min, 10 min
+keeper.begin(broker, storage, error);
+```
+
+Each copy is then written on change, at most once per gap; changed again within
+two gaps of its last write, the gap grows a step; quiet for two gaps, it comes
+down a step. `end()` writes what is owed. Nothing waits for a paced write, so a
+power cut loses up to one gap of changes and may resend an in-flight QoS 1 or
+2 message as new after the restart.
+
 ---
 
 ## MqttBridge

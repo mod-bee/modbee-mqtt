@@ -726,6 +726,173 @@ void keptCopyDamaged() {
 }
 
 
+// --- Paced writes (MqttBrokerKeeper::pacingMs) ---
+//
+// On a clock moved by hand, so ten minutes cost none. The clients send no
+// keepalive and the session never expires while connected, so nothing else
+// minds the jumps.
+
+mq_time_t g_handAt = 0;
+mq_time_t handMillis() { return g_handAt; }
+
+struct HandClock {
+    HandClock() {
+        g_handAt = 1000000;
+        mq_setClockSource(&handMillis, nullptr);
+    }
+    ~HandClock() { mq_resetClockSource(); }
+};
+
+// Kept in memory, each write counted.
+struct CountingStorage : MqttBrokerStorage {
+    std::map<std::string, std::string> blobs;
+    std::map<std::string, int> saves;
+    bool load(const char* name, std::string& into, bool& found, std::string&) override {
+        const auto it = blobs.find(name);
+        found = it != blobs.end();
+        into = found ? it->second : std::string();
+        return true;
+    }
+    bool save(const char* name, const std::string& data, std::string&) override {
+        blobs[name] = data;
+        saves[name]++;
+        return true;
+    }
+};
+
+bool rawPublish(Raw& raw, const std::string& topic, const std::string& payload, bool retain, uint16_t id) {
+    MqttPacket p;
+    p.header.type = MQ_PKT_PUBLISH;
+    p.publish.topic = span(topic);
+    p.publish.payload = span(payload);
+    p.publish.qos = MQ_QOS_1;
+    p.publish.retain = retain;
+    p.publish.packetId = id;
+    Raw::Packet puback;
+    return raw.send(p) && raw.next(MQ_PKT_PUBACK, puback) && puback.packetId == id;
+}
+
+void keptPaced() {
+    section("paced writes: on change, at most every 10 s, backing off to 60 s, 5 min, 10 min");
+    HandClock clock;
+    CountingStorage storage;
+    std::string error;
+    {
+        MqttBrokerKeeper keeper;
+        keeper.pacingMs = {10000, 60000, 300000, 600000};
+        Bench bench;
+        ok(keeper.begin(bench.broker, storage, error), "a paced keeper starts");
+        bench.broker.onEgress(&MqttBrokerKeeper::egress, &keeper);
+        bench.others.push_back([&] { keeper.poll(); });
+        const auto after = [&](uint32_t ms) {
+            g_handAt += ms;
+            bench.poll();
+        };
+        const int started = storage.saves["sessions"];
+        equal<int>("  begin() writes the sessions it put back, once", started, 1);
+        equal<uint32_t>("  the gap starts at 10 s", keeper.status().sessionsGapMs, 10000);
+
+        Raw sub(bench), pub(bench);
+        Raw::Packet ack, got;
+        ok(sub.open() && sub.connect("kept-unit", true, 86400, 0, ack) && sub.subscribe("cmd/#", MQ_QOS_1, 1),
+           "  a client with a session subscribes");
+        ok(pub.open() && pub.connect("pub", true, 0, 0, ack) && rawPublish(pub, "plant/a", "1", true, 1),
+           "  a retained message is published");
+        ok(keeper.status().sessionsPending && keeper.status().retainedPending, "  both changes are owed");
+        ok(keeper.status().sessionsDueInMs == 10000 && keeper.status().retainedDueInMs == 10000,
+           "  each due 10 s after the start");
+
+        // Nothing is held for a write that is still to come.
+        ok(rawPublish(pub, "cmd/go", "now", false, 2), "  a QoS 1 message to the kept session is acknowledged at once");
+        ok(sub.next(MQ_PKT_PUBLISH, got) && got.payload == "now", "  and delivered at once");
+        equal<uint32_t>("  hold() holds nothing", keeper.hold(1), 0u);
+        equal<int>("  and nothing is written yet", storage.saves["sessions"], started);
+
+        after(9999);
+        ok(storage.saves["sessions"] == started && storage.saves["retained"] == 0, "  not written before 10 s");
+        after(1);
+        ok(storage.saves["sessions"] == started + 1 && storage.saves["retained"] == 1, "  both written at 10 s");
+        ok(!keeper.status().sessionsPending && !keeper.status().retainedPending, "  nothing owed");
+        equal<uint32_t>("  the first write does not step up", keeper.status().sessionsGapMs, 10000);
+
+        // Changed again within two gaps of each write: the gap grows.
+        const uint32_t steps[4] = {60000, 300000, 600000, 600000};
+        uint32_t gap = 10000;
+        bool grew = true;
+        for (int n = 0; n < 4; n++) {
+            sub.subscribe("more/" + std::to_string(n), MQ_QOS_1, (uint16_t)(10 + n));
+            after(gap - 1);
+            grew = grew && storage.saves["sessions"] == started + 1 + n;
+            after(1);
+            grew = grew && storage.saves["sessions"] == started + 2 + n && keeper.status().sessionsGapMs == steps[n];
+            gap = steps[n];
+        }
+        ok(grew, "  changing all the time: written after 10 s, 60 s, 5 min, then every 10 min");
+        equal<uint32_t>("  the retained copy keeps its own gap", keeper.status().retainedGapMs, 10000);
+        const int busy = storage.saves["sessions"];
+
+        // Quiet: one step down for every two gaps without a change.
+        for (int n = 0; n < 180; n++) after(10000);    // 30 min
+        equal<uint32_t>("  quiet for two gaps after the first: back to 5 min", keeper.status().sessionsGapMs, 300000);
+        for (int n = 0; n < 100; n++) after(10000);
+        equal<uint32_t>("  quiet a while longer: back to 10 s", keeper.status().sessionsGapMs, 10000);
+        equal<int>("  and nothing written while nothing changed", storage.saves["sessions"], busy);
+        sub.subscribe("late/#", MQ_QOS_1, 20);
+        after(1);
+        equal<int>("  a change after the quiet is written at the next poll", storage.saves["sessions"], busy + 1);
+        equal<uint32_t>("  without stepping up", keeper.status().sessionsGapMs, 10000);
+
+        // A clean stop writes what is owed, at once.
+        sub.subscribe("last/#", MQ_QOS_1, 21);
+        ok(rawPublish(pub, "plant/b", "2", true, 3) && storage.saves["retained"] == 2,
+           "  a retained message after the quiet is written at once");
+        rawPublish(pub, "plant/b", "3", true, 4);
+        ok(keeper.status().sessionsPending && keeper.status().retainedPending &&
+               keeper.status().sessionsDueInMs > 0 && keeper.status().sessionsDueInMs <= 10000 &&
+               keeper.status().retainedDueInMs == 10000,
+           "  changes owed at the stop, each due within 10 s");
+        sub.close();
+        pub.close();
+        bench.broker.end();
+        keeper.end();
+        equal<int>("  end() writes the sessions", storage.saves["sessions"], busy + 2);
+        equal<int>("  and the retained messages", storage.saves["retained"], 3);
+        ok(!keeper.status().sessionsPending && !keeper.status().retainedPending, "  nothing owed after it");
+        equal<uint32_t>("  writes counted", keeper.status().sessionsSaves + keeper.status().retainedSaves,
+                        keeper.status().saves);
+    }
+    {
+        // Not paced (the default): every change written at once, as before.
+        MqttBrokerKeeper keeper;
+        Bench bench;
+        ok(keeper.begin(bench.broker, storage, error), "a keeper without pacing starts from the paced one's copy");
+        equal<uint32_t>("  the session put back", keeper.status().sessionsRestored, 1);
+        equal<uint32_t>("  both retained messages put back", keeper.status().retainedRestored, 2);
+        equal<uint32_t>("  no gap", keeper.status().sessionsGapMs, 0);
+        bench.others.push_back([&] { keeper.poll(); });
+        const int before = storage.saves["sessions"];
+        Raw sub(bench);
+        Raw::Packet ack;
+        ok(sub.open() && sub.connect("kept-unit", false, 86400, 0, ack) && ack.sessionPresent &&
+               sub.subscribe("again/#", MQ_QOS_1, 1),
+           "  the client is back and subscribes");
+        bench.poll();
+        ok(storage.saves["sessions"] > before && !keeper.status().sessionsPending,
+           "  written at the next poll, the clock not moved");
+        const int retainedBefore = storage.saves["retained"];
+        Raw pub(bench);
+        ok(pub.open() && pub.connect("pub", true, 0, 0, ack) && rawPublish(pub, "plant/c", "3", true, 1),
+           "  a retained message is published");
+        g_handAt += keeper.retainedEveryMs;
+        bench.poll();
+        equal<int>("  written at the next look", storage.saves["retained"], retainedBefore + 1);
+        sub.close();
+        pub.close();
+        bench.broker.end();
+        keeper.end();
+    }
+}
+
 // --- Passwords kept as hashes (mq_auth), checked in a program's own hook ---
 
 std::string hexOf(const uint8_t* data, size_t length) { return mq_auth::toHex(data, length); }
@@ -830,6 +997,7 @@ int main() {
     stampsAfterNow();
     keptAcrossRestart();
     keptCopyDamaged();
+    keptPaced();
     passwordHashes();
     return check::report("broker_tests");
 }
