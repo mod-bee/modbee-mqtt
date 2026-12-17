@@ -13,6 +13,8 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -606,12 +608,13 @@ void keptAcrossRestart() {
 }
 
 void keptCopyDamaged() {
-    section("a damaged copy is passed over, a copy too large is not written");
+    section("a damaged copy is moved aside and not used, a copy too large is not written");
     KeptDirectory directory;
     std::filesystem::create_directories(directory.path);
+    const std::string damagedSessions = "MBK1S not what was written";
     {
         std::ofstream file(directory.path / "sessions.mqs", std::ios::binary);
-        file << "MBK1S not what was written";
+        file << damagedSessions;
     }
     MqttFileStorage storage(directory.path.string());
     std::string error;
@@ -621,6 +624,78 @@ void keptCopyDamaged() {
         ok(keeper.begin(bench.broker, storage, error), "a broker starts over a damaged copy");
         equal<uint32_t>("  counted as damaged", keeper.status().unreadable, 1);
         equal<uint32_t>("  nothing put back", keeper.status().sessionsRestored, 0);
+        equal<size_t>("  set aside once", keeper.status().setAside.size(), 1);
+        const std::string movedTo = keeper.status().setAside.empty() ? "" : keeper.status().setAside[0];
+        ok(movedTo.find("sessions.mqs.damaged-") != std::string::npos, "  as sessions.mqs.damaged-<time>");
+        ok(keeper.status().lastError.find(movedTo) != std::string::npos && !movedTo.empty(),
+           "  and the status line says where");
+        {
+            std::ifstream file(directory.path / "sessions.mqs", std::ios::binary);
+            const std::string now((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            ok(now != damagedSessions, "  the damaged copy is not where it was");
+        }
+        {
+            std::ifstream file(movedTo, std::ios::binary);
+            const std::string kept((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            ok(kept == damagedSessions, "  and is kept as it was");
+        }
+        Clients clients(bench);
+        bench.others.push_back([&] { keeper.poll(); });
+        Client& pub = clients.make("pub");
+        clients.connected(pub);
+        pub.publish("plant/a", "1", MQ_QOS_1, true);
+        pub.publish("plant/b", "2", MQ_QOS_1, true);
+        ok(bench.until([&] { return std::filesystem::exists(directory.path / "retained.mqs"); }, 3000),
+           "  the broker goes on and keeps what is new");
+        bench.broker.end();
+        keeper.end();
+    }
+    // The retained copy that broker wrote, one byte of it changed: the
+    // checksum no longer matches.
+    {
+        std::fstream file(directory.path / "retained.mqs", std::ios::binary | std::ios::in | std::ios::out);
+        file.seekg(12);
+        char c = 0;
+        file.get(c);
+        file.seekp(12);
+        file.put((char)(c ^ 0x55));
+    }
+    {
+        MqttBrokerKeeper keeper;
+        Bench bench;
+        ok(keeper.begin(bench.broker, storage, error), "a broker starts over a damaged retained copy");
+        equal<uint32_t>("  counted as damaged", keeper.status().unreadable, 1);
+        equal<uint32_t>("  none of it put back", keeper.status().retainedRestored, 0);
+        equal<size_t>("  nothing in the store", bench.broker.retained().count(), 0);
+        ok(keeper.status().setAside.size() == 1 &&
+               keeper.status().setAside[0].find("retained.mqs.damaged-") != std::string::npos,
+           "  moved aside as retained.mqs.damaged-<time>");
+        // Two damaged copies in one second: the second does not replace the first.
+        size_t damagedFiles = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(directory.path)) {
+            if (entry.path().filename().string().find(".damaged-") != std::string::npos) damagedFiles++;
+        }
+        equal<size_t>("  both damaged copies are there", damagedFiles, 2);
+        bench.broker.end();
+        keeper.end();
+    }
+    {
+        // A storage of its own that cannot keep one: said, and the broker starts.
+        struct Memory : MqttBrokerStorage {
+            bool load(const char*, std::string& into, bool& found, std::string&) override {
+                into = "MBK1R damaged";
+                found = true;
+                return true;
+            }
+            bool save(const char*, const std::string&, std::string&) override { return true; }
+        } memory;
+        MqttBrokerKeeper keeper;
+        Bench bench;
+        ok(keeper.begin(bench.broker, memory, error), "a storage that cannot set a copy aside still starts");
+        equal<uint32_t>("  both copies counted as damaged", keeper.status().unreadable, 2);
+        ok(keeper.status().setAside.empty() &&
+               keeper.status().lastError.find("cannot keep a damaged copy") != std::string::npos,
+           "  and says it could not keep them");
         bench.broker.end();
         keeper.end();
     }
@@ -650,6 +725,94 @@ void keptCopyDamaged() {
     keeper.end();
 }
 
+
+// --- Passwords kept as hashes (mq_auth), checked in a program's own hook ---
+
+std::string hexOf(const uint8_t* data, size_t length) { return mq_auth::toHex(data, length); }
+
+void passwordHashes() {
+    section("passwords kept as hashes: the published vectors, the stored forms");
+    uint8_t out[64];
+    mq_auth::sha256((const uint8_t*)"abc", 3, out);
+    same("SHA-256 of \"abc\" (FIPS 180-2)", hexOf(out, 32),
+         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    const std::string jefe = "what do ya want for nothing?";
+    mq_auth::hmacSha256((const uint8_t*)"Jefe", 4, (const uint8_t*)jefe.data(), jefe.size(), out);
+    same("HMAC-SHA256 (RFC 4231 case 2)", hexOf(out, 32),
+         "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    mq_auth::pbkdf2Sha256((const uint8_t*)"passwd", 6, (const uint8_t*)"salt", 4, 1, out, 64);
+    same("PBKDF2-HMAC-SHA256, 1 round, 64 bytes (RFC 7914 section 11)", hexOf(out, 64),
+         "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
+         "49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783");
+    mq_auth::pbkdf2Sha256((const uint8_t*)"password", 8, (const uint8_t*)"salt", 4, 4096, out, 32);
+    same("PBKDF2-HMAC-SHA256, 4096 rounds", hexOf(out, 32),
+         "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+
+    // A stored form made elsewhere (Python's hashlib.pbkdf2_hmac), checked here.
+    const std::string made =
+        "pbkdf2-sha256$4096$000102030405060708090a0b0c0d0e0f$"
+        "8ab820f53e3732a65d766cae2e28dda1ccf556124f1303cf2b7495f46db09bd3";
+    ok(mq_auth::verify(made, "plc-operator"), "a hash made by another tool is checked");
+    ok(!mq_auth::verify(made, "plc-operatoR"), "  one letter different is refused");
+    std::string tampered = made;
+    tampered[tampered.size() - 1] = '4';
+    ok(!mq_auth::verify(tampered, "plc-operator"), "  a changed hash is refused");
+    ok(!mq_auth::verify("pbkdf2-sha256$0$000102030405060708090a0b0c0d0e0f$"
+                        "8ab820f53e3732a65d766cae2e28dda1ccf556124f1303cf2b7495f46db09bd3", "plc-operator"),
+       "  0 rounds is refused");
+    ok(!mq_auth::verify("pbkdf2-sha256$10000001$00$00", "x"), "  more than 10,000,000 rounds is refused");
+    ok(!mq_auth::verify("md5$00$00", "x") && !mq_auth::verify("", "") && !mq_auth::verify("plain", "plain"),
+       "  a form it does not know is refused, a plain password too");
+
+    const std::string chosen = mq_auth::hashChosen("Line 3 operator");
+    ok(chosen.compare(0, 19, "pbkdf2-sha256$4096$") == 0 && chosen.size() == 19 + 32 + 1 + 64,
+       "hashChosen: pbkdf2-sha256$4096$<16-byte salt>$<32-byte hash>");
+    ok(mq_auth::verify(chosen, "Line 3 operator") && !mq_auth::verify(chosen, "Line 3 Operator"),
+       "  checked: the right password only");
+    ok(mq_auth::hashChosen("Line 3 operator") != chosen, "  a new salt each time");
+    // A password is binary [V5:3.1.3.5]: nothing stops at a NUL.
+    const std::string binary = mq_auth::hashChosen(std::string("ab\0cd", 5));
+    ok(mq_auth::verify(binary, std::string("ab\0cd", 5)) && !mq_auth::verify(binary, "ab") &&
+           !mq_auth::verify(binary, std::string("ab\0ce", 5)),
+       "  a password with a NUL in it is checked whole");
+    const std::string secret = mq_auth::generateSecret();
+    equal<size_t>("generateSecret: 32 characters", secret.size(), 32);
+    const std::string generated = mq_auth::hashGenerated(secret);
+    ok(generated.compare(0, 7, "sha256$") == 0 && mq_auth::verify(generated, secret) &&
+           !mq_auth::verify(generated, secret + "x"),
+       "hashGenerated: sha256$<salt>$<hash>, checked");
+    ok(mq_auth::verify(mq_auth::hashChosen("few", 2), "few"), "a chosen number of rounds is kept in the form");
+
+    section("a broker's own hook checks a CONNECT against a kept hash");
+    struct Hashed {
+        std::map<std::string, std::string> users;   // user name: stored form
+        static bool hook(void* context, const MqttBrokerRequest& request, uint8_t& reasonCode) {
+            if (request.action != MqttBrokerAction::Connect) return true;
+            const Hashed& self = *(const Hashed*)context;
+            const auto found = self.users.find(std::string((const char*)request.userName.data, request.userName.length));
+            if (found != self.users.end() &&
+                mq_auth::verify(found->second, request.password.data, request.password.length)) {
+                return true;
+            }
+            reasonCode = MQ_REASON_BAD_USER_NAME_OR_PASSWORD;
+            return false;
+        }
+    } hashed;
+    hashed.users["hmi"] = mq_auth::hashChosen("panel-pass");
+    Bench bench;
+    bench.broker.onAuthorise(&Hashed::hook, &hashed);
+    Clients clients(bench);
+    Client& wrong = clients.make("hmi-1");
+    wrong.login("hmi", "panel-Pass");
+    ok(!clients.connected(wrong, 1500), "a wrong password is refused");
+    equal<int>("  0x86 Bad user name or password", wrong.mqtt.status().connectReasonCode, 0x86);
+    Client& stranger = clients.make("hmi-2");
+    stranger.login("nobody", "panel-pass");
+    ok(!clients.connected(stranger, 1500), "an unknown user is refused");
+    Client& right = clients.make("hmi-3");
+    right.login("hmi", "panel-pass");
+    ok(clients.connected(right), "the right one connects");
+}
 } // namespace
 
 int main() {
@@ -667,5 +830,6 @@ int main() {
     stampsAfterNow();
     keptAcrossRestart();
     keptCopyDamaged();
+    passwordHashes();
     return check::report("broker_tests");
 }

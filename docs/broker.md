@@ -47,7 +47,11 @@ messages.
   an `MqttFileStorage` (src/broker/MqttBrokerKeeper.h): retained messages and
   persistent sessions - subscriptions, queued QoS 1 and 2 messages, Wills -
   are written to two files (temporary file, flushed, renamed) and put back at
-  the next start.
+  the next start. A file found damaged at the start is not used at all: it is
+  renamed to `<name>.mqs.damaged-<UTC time>` (so the next save does not write
+  over it), the broker starts without what it held, and
+  `MqttBrokerKeeperStatus` counts it (`unreadable`), lists where it went
+  (`setAside`) and says so in `lastError`.
 - **No clustering.** One process, one box.
 - **No enhanced authentication.** AUTH is decoded and refused with `0x8C`. A
   client that asks for SCRAM is told no rather than told nothing.
@@ -480,6 +484,29 @@ static bool byCertificate(void*, const MqttBrokerRequest& request, uint8_t& reas
 ```
 
 **Its spans are valid only for the call.** Copy anything you keep.
+
+**Passwords kept as hashes** (host only, src/broker/MqttPasswordHash.h). A
+program that keeps its users' passwords on its own disk keeps them hashed and
+checks a CONNECT against the hash in its hook - the same code and the same
+stored forms as `modbee-mqtt serve`'s logins:
+
+```cpp
+std::string stored = mq_auth::hashChosen("panel-pass");
+// "pbkdf2-sha256$4096$<16-byte salt, hex>$<32-byte PBKDF2-HMAC-SHA256, hex>"
+
+static bool byHash(void* context, const MqttBrokerRequest& request, uint8_t& reason) {
+    if (request.action != MqttBrokerAction::Connect) return true;
+    const std::string* hash = lookUp(context, request.userName);   // the program's own table
+    if (hash && mq_auth::verify(*hash, request.password.data, request.password.length)) return true;
+    reason = MQ_REASON_BAD_USER_NAME_OR_PASSWORD;
+    return false;
+}
+```
+
+`hashGenerated(secret)` is the cheap form, `sha256$<salt>$<hash>`, for a
+long random secret a program made (`generateSecret()`), which cannot be
+guessed. `verify()` takes the same time right or wrong, and refuses a form it
+does not know and more than 10,000,000 rounds.
 
 ```cpp
 typedef void (*MqttBrokerTapFn)(void* context, const MqttSpan& clientId,

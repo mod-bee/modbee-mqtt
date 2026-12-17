@@ -79,7 +79,7 @@ target_include_directories(modbee-server PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(modbee-server PUBLIC cxx_std_17)
 
 # --- device logins, live: authentication: database: (server/auth/) ---
-add_library(modbee-auth STATIC auth/AuthHash.cpp auth/Json.cpp auth/AuthStore.cpp auth/AuthGate.cpp auth/TopicRules.cpp
+add_library(modbee-auth STATIC auth/Json.cpp auth/AuthStore.cpp auth/AuthGate.cpp auth/TopicRules.cpp
     auth/AuthGateSettings.cpp auth/TlsSettings.cpp)
 target_link_libraries(modbee-auth PUBLIC modbee-server modbee-sqlite modbee-config)
 target_include_directories(modbee-auth PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/auth)

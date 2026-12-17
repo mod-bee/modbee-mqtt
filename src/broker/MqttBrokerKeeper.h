@@ -42,7 +42,8 @@
 // writes them, whole, if any changed. Each write goes to a temporary file that
 // is flushed to the disk and then renamed over the old one, so the disk always
 // holds one complete copy, the old or the new; a torn or damaged file is found
-// by its checksum and not used.
+// by its checksum, not used at all, and moved aside (not written over) so it
+// can still be looked at.
 //
 // THE PUBLISHER'S ACKNOWLEDGEMENT. With egress() as the broker's egress hook
 // (or hold() called from the program's own), a QoS 1 or 2 PUBLISH that was
@@ -85,11 +86,22 @@ public:
     // when there is none yet.
     virtual bool load(const char* name, std::string& into, bool& found, std::string& error) = 0;
     virtual bool save(const char* name, const std::string& data, std::string& error) = 0;
+    // A copy begin() found damaged: kept for a look rather than written over
+    // by the next save, under a name of its own (`movedTo` says which). False
+    // with `error` set when it could not be moved; a storage that cannot keep
+    // one leaves this as it is.
+    virtual bool setAside(const char* name, std::string& movedTo, std::string& error) {
+        (void)name;
+        movedTo.clear();
+        error = "this storage cannot keep a damaged copy";
+        return false;
+    }
 };
 
 // Files in one directory: <directory>/<name>.mqs, written as <name>.mqs.tmp,
 // flushed (fsync unless `sync` is false) and renamed over it. The directory
-// is made if missing.
+// is made if missing. A damaged copy is renamed to
+// <name>.mqs.damaged-<UTC yyyymmdd-hhmmss> (with -2, -3... if that is taken).
 class MqttFileStorage : public MqttBrokerStorage {
 public:
     explicit MqttFileStorage(const std::string& directory, size_t maxBytes = 64u * 1024u * 1024u,
@@ -98,6 +110,7 @@ public:
 
     bool load(const char* name, std::string& into, bool& found, std::string& error) override;
     bool save(const char* name, const std::string& data, std::string& error) override;
+    bool setAside(const char* name, std::string& movedTo, std::string& error) override;
 
     const std::string& directory() const { return _directory; }
     std::string pathOf(const char* name) const;
@@ -114,7 +127,8 @@ struct MqttBrokerKeeperStatus {
     uint32_t sessionsExpired = 0;    // found at begin(), expired while it was down
     uint32_t sessionsRefused = 0;    // found at begin(), no room for them
     uint32_t willsDue = 0;           // Wills of clients connected when it stopped
-    uint32_t unreadable = 0;         // copies found damaged at begin() and not used
+    uint32_t unreadable = 0;         // copies found damaged at begin(): none of it used
+    std::vector<std::string> setAside;   // where each damaged copy was moved (empty if it could not be)
     uint32_t saves = 0;              // copies written
     uint32_t failures = 0;           // copies that could not be written
     uint32_t sessionsKept = 0;       // sessions in the copy now
@@ -129,8 +143,10 @@ public:
 
     // Reads what was kept and puts it back into `broker`, which has had
     // begin() and has no clients yet; then follows it. False only when the
-    // storage cannot be reached at all (`error` says why); a damaged copy is
-    // counted and passed over.
+    // storage cannot be reached at all (`error` says why). A damaged copy is
+    // not used at all - the broker starts without what it held - and is set
+    // aside (MqttBrokerStorage::setAside) so the next save does not write
+    // over it; status() counts it, says where it went, and lastError says so.
     bool begin(MqttBroker& broker, MqttBrokerStorage& storage, std::string& error);
 
     // After each broker.poll(): writes what changed.
@@ -203,6 +219,7 @@ private:
     void saveSessions();
     void saveRetained();
     void failed(const std::string& error);
+    void damaged(const char* name, const char* what);
 };
 
 #endif  // MQTT_PLATFORM_HOST

@@ -2,16 +2,32 @@
 //
 // Licensed under the GNU Affero General Public License, Version 3, WITH
 // ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
+//
+// Deliberately no SPDX-License-Identifier: the additional terms mean this is
+// not plain AGPL-3.0, and stamping that identifier on it would tell automated
+// tooling the opposite of what LICENSE says.
 
-#include "AuthHash.h"
+// rand_s() is declared only when this comes before <stdlib.h>.
+#if defined(_WIN32) && !defined(_CRT_RAND_S)
+#define _CRT_RAND_S
+#endif
 
+#include "MqttPasswordHash.h"
+
+#if defined(MQTT_PLATFORM_HOST)
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <sys/random.h>
+#include <sys/types.h>
+#endif
 
-#include "ServerOs.h"
-
-namespace auth {
+namespace mq_auth {
 
 namespace {
 
@@ -211,7 +227,31 @@ void pbkdf2Sha256(const uint8_t* password, size_t passwordLength, const uint8_t*
 }
 
 bool randomBytes(uint8_t* out, size_t length) {
-    return server_os::randomBytes(out, length);
+#if defined(_WIN32)
+    // rand_s: the CRT's RtlGenRandom, nothing more to link than the CRT.
+    while (length > 0) {
+        unsigned int value = 0;
+        if (rand_s(&value) != 0) return false;
+        const size_t take = length < sizeof value ? length : sizeof value;
+        std::memcpy(out, &value, take);
+        out += take;
+        length -= take;
+    }
+    return true;
+#elif defined(__linux__) && !defined(__ANDROID__)
+    size_t got = 0;
+    while (got < length) {
+        const ssize_t n = getrandom(out + got, length - got, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        got += (size_t)n;
+    }
+    return true;
+#else
+    // Android (bionic has getrandom() only from API 28), macOS, the BSDs.
+    arc4random_buf(out, length);
+    return true;
+#endif
 }
 
 std::string generateSecret(size_t length) {
@@ -239,7 +279,7 @@ std::string toHex(const uint8_t* data, size_t length) {
 
 std::string hashGenerated(const std::string& secret) {
     uint8_t salt[16];
-    randomBytes(salt, sizeof salt);
+    if (!randomBytes(salt, sizeof salt)) return std::string();
     Sha256 s;
     s.update(salt, sizeof salt);
     s.update((const uint8_t*)secret.data(), secret.size());
@@ -250,7 +290,8 @@ std::string hashGenerated(const std::string& secret) {
 
 std::string hashChosen(const std::string& password, uint32_t iterations) {
     uint8_t salt[16];
-    randomBytes(salt, sizeof salt);
+    if (!randomBytes(salt, sizeof salt)) return std::string();
+    if (iterations == 0) iterations = 1;
     uint8_t hash[32];
     pbkdf2Sha256((const uint8_t*)password.data(), password.size(), salt, sizeof salt, iterations,
                  hash, sizeof hash);
@@ -279,4 +320,6 @@ bool verify(const std::string& stored, const uint8_t* offered, size_t offeredLen
     return sameBytes(actual, expected.data(), 32);
 }
 
-} // namespace auth
+} // namespace mq_auth
+
+#endif // MQTT_PLATFORM_HOST

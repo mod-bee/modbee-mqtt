@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -381,9 +382,53 @@ bool MqttFileStorage::save(const char* name, const std::string& data, std::strin
     return true;
 }
 
+bool MqttFileStorage::setAside(const char* name, std::string& movedTo, std::string& error) {
+    movedTo.clear();
+    const std::string path = pathOf(name);
+    const std::time_t now = std::time(nullptr);
+    std::tm utc;
+#if defined(_WIN32)
+    gmtime_s(&utc, &now);
+#else
+    gmtime_r(&now, &utc);
+#endif
+    char stamp[32];
+    std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &utc);
+    const std::string base = path + ".damaged-" + stamp;
+    // Never over another damaged copy: a second one within the same second
+    // gets a number.
+    for (int n = 1; n <= 100; n++) {
+        const std::string target = n == 1 ? base : base + "-" + std::to_string(n);
+        FILE* existing = fopen(target.c_str(), "rb");
+        if (existing != nullptr) {
+            fclose(existing);
+            continue;
+        }
+        if (rename(path.c_str(), target.c_str()) != 0) {
+            error = path + ": could not be moved aside: " + strerror(errno);
+            return false;
+        }
+        movedTo = target;
+        return true;
+    }
+    error = path + ": could not be moved aside: too many damaged copies";
+    return false;
+}
+
 // =============================================================================
 // MqttBrokerKeeper
 // =============================================================================
+
+void MqttBrokerKeeper::damaged(const char* name, const char* what) {
+    _status.unreadable++;
+    std::string movedTo, error;
+    if (_storage->setAside(name, movedTo, error)) {
+        _status.setAside.push_back(movedTo);
+        _status.lastError = std::string("the kept ") + what + " were damaged and not used; moved to " + movedTo;
+    } else {
+        _status.lastError = std::string("the kept ") + what + " were damaged and not used (" + error + ")";
+    }
+}
 
 void MqttBrokerKeeper::failed(const std::string& error) {
     _status.failures++;
@@ -393,6 +438,7 @@ void MqttBrokerKeeper::failed(const std::string& error) {
 bool MqttBrokerKeeper::begin(MqttBroker& broker, MqttBrokerStorage& storage, std::string& error) {
     _broker = nullptr;
     _storage = &storage;
+    _status = MqttBrokerKeeperStatus();
     _sessions.clear();
     _held.clear();
     _dirty = false;
@@ -404,34 +450,45 @@ bool MqttBrokerKeeper::begin(MqttBroker& broker, MqttBrokerStorage& storage, std
     bool found = false;
     if (!storage.load("retained", data, found, error)) return false;
     if (found) {
+        // Read whole before anything is put back: a damaged copy is used not
+        // at all, rather than in part.
+        struct Kept {
+            std::string topic, payload, encoded;
+            uint8_t qos;
+            uint64_t expiresAt;
+        };
+        std::vector<Kept> kept;
         In in(data);
-        bool readable = in.open(kRetained);
+        const bool readable = in.open(kRetained);
         const uint32_t count = readable ? in.count(17) : 0;
         for (uint32_t i = 0; i < count && in.ok; i++) {
-            const std::string topic = in.str();
-            const std::string payload = in.str();
-            const uint8_t qos = in.u8();
-            const std::string encoded = in.str();
-            const uint64_t expiresAt = in.u64();
-            if (!in.ok) break;
+            Kept k;
+            k.topic = in.str();
+            k.payload = in.str();
+            k.qos = in.u8();
+            k.encoded = in.str();
+            k.expiresAt = in.u64();
+            if (in.ok) kept.push_back(std::move(k));
+        }
+        if (!readable || !in.ok || in.at != in.n) {
+            damaged("retained", "retained messages");
+            kept.clear();
+        }
+        for (const Kept& k : kept) {
             MqttProperties properties;
-            if (!decodeProperties(encoded, properties)) continue;
-            if (expiresAt != 0) {
-                if (expiresAt <= now) continue;
-                const uint64_t left = (expiresAt - now + 999u) / 1000u;
+            if (!decodeProperties(k.encoded, properties)) continue;
+            if (k.expiresAt != 0) {
+                if (k.expiresAt <= now) continue;
+                const uint64_t left = (k.expiresAt - now + 999u) / 1000u;
                 properties.messageExpiryInterval = left < 0xFFFFFFFFull ? (uint32_t)left : 0xFFFFFFFFu;
                 properties.markPresent(MQ_PROP_MESSAGE_EXPIRY_INTERVAL);
             }
             MqttSpan topicSpan, payloadSpan;
-            topicSpan.data = (const uint8_t*)topic.data();
-            topicSpan.length = (uint32_t)topic.size();
-            payloadSpan.data = (const uint8_t*)payload.data();
-            payloadSpan.length = (uint32_t)payload.size();
-            if (broker.restoreRetained(topicSpan, payloadSpan, qos, properties)) _status.retainedRestored++;
-        }
-        if (!in.ok || in.at != in.n) {
-            _status.unreadable++;
-            _status.lastError = "the kept retained messages are damaged; what could be read was put back";
+            topicSpan.data = (const uint8_t*)k.topic.data();
+            topicSpan.length = (uint32_t)k.topic.size();
+            payloadSpan.data = (const uint8_t*)k.payload.data();
+            payloadSpan.length = (uint32_t)k.payload.size();
+            if (broker.restoreRetained(topicSpan, payloadSpan, k.qos, properties)) _status.retainedRestored++;
         }
     }
     _retainedSequence = broker.retained().sequence();
@@ -442,8 +499,7 @@ bool MqttBrokerKeeper::begin(MqttBroker& broker, MqttBrokerStorage& storage, std
     std::map<std::string, Session> loaded;
     if (!storage.load("sessions", data, found, error)) return false;
     if (found && !decodeSessions(data, loaded)) {
-        _status.unreadable++;
-        _status.lastError = "the kept sessions are damaged and were not used";
+        damaged("sessions", "sessions");
         loaded.clear();
     }
     _kept = 0;

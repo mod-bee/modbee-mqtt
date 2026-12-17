@@ -106,6 +106,7 @@
 #include "broker/MqttBroker.h"
 #include "broker/MqttBrokerAccounts.h"
 #include "broker/MqttBrokerKeeper.h"      // a host broker's state across a restart
+#include "broker/MqttPasswordHash.h"      // passwords kept as hashes, checked in onAuthorise (host)
 
 #include "bridge/MqttBridge.h"
 
