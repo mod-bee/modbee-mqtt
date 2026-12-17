@@ -348,8 +348,6 @@ host on a broker you do not own that passes the Eclipse TCK
 
 ## Licence
 
-GNU Affero General Public License, Version 3, **with additional ModBee terms**
-(see [LICENSE](LICENSE)). Use is non-commercial; **commercial use requires a
-separate licence**, and the LICENSE says how to ask for one.
+GNU Affero General Public License, Version 3 only (see [LICENSE](LICENSE)).
 
 To report a security defect, see [SECURITY.md](SECURITY.md).

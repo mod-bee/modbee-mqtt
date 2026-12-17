@@ -1,11 +1,7 @@
 // ModBee MQTT.
 //
-// Licensed under the GNU Affero General Public License, Version 3, WITH
-// ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
-//
-// Deliberately no SPDX-License-Identifier: the additional terms mean this is
-// not plain AGPL-3.0, and stamping that identifier on it would tell automated
-// tooling the opposite of what LICENSE says.
+// Licensed under the GNU Affero General Public License, Version 3 - see LICENSE.
+// SPDX-License-Identifier: AGPL-3.0-only
 
 #include "MqttTypes.h"
 #include "MqttNoExcept.h"

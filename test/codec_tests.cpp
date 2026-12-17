@@ -1,7 +1,7 @@
 // ModBee MQTT.
 //
-// Licensed under the GNU Affero General Public License, Version 3, WITH
-// ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
+// Licensed under the GNU Affero General Public License, Version 3 - see LICENSE.
+// SPDX-License-Identifier: AGPL-3.0-only
 
 // THE WIRE FORMAT: every packet type through both codecs and back, and the
 // malformed input each must refuse - with the error it must refuse it with.

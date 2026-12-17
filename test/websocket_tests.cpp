@@ -1,7 +1,7 @@
 // ModBee MQTT.
 //
-// Licensed under the GNU Affero General Public License, Version 3, WITH
-// ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
+// Licensed under the GNU Affero General Public License, Version 3 - see LICENSE.
+// SPDX-License-Identifier: AGPL-3.0-only
 
 // MQTT OVER WEBSOCKETS [V5:6] [RFC6455], the broker's end, over real TCP (and
 // TLS where an engine is compiled in) on loopback: the accept key against

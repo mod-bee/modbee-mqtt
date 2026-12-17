@@ -614,26 +614,4 @@ an absolute waiver of all civil liability in connection with the
 Program, unless a warranty or assumption of liability accompanies a
 copy of the Program in return for a fee.
 
----
-END OF GNU AFFERO GENERAL PUBLIC LICENSE TERMS AND CONDITIONS
----
-
-## Additional Terms & Conditions for ModBee
-
-The ModBee Protocol software is provided under the terms of the GNU Affero General Public License, Version 3, as stated above. The following additional terms are provided as a supplement and clarification for all users.
-
-### 1. Use and Liability
-
-This software is provided "as is" for educational, experimental, and non-commercial purposes. The developers, contributors, and the ModBee team provide no warranties of any kind, express or implied.
-
-**You, the user, assume all and complete responsibility for the application, integration, and operation of this software.** This includes, but is not limited to, ensuring the safety of any system in which this software is used.
-
-In no event shall the developers or contributors be liable for any claim, damages, or other liability, whether in an action of contract, tort, or otherwise, arising from, out of, or in connection with the software or the use or other dealings in the software. This includes any direct, indirect, incidental, special, exemplary, or consequential damages (including, but not limited to, procurement of substitute goods or services; loss of use, data, or profits; business interruption; personal injury; or property damage) however caused and on any theory of liability, whether in contract, strict liability, or tort (including negligence or otherwise) arising in any way out of the use of this software, even if advised of the possibility of such damage.
-
-### 2. Commercial Use
-
-This software is licensed for non-commercial use only. "Non-commercial" means any use that does not involve financial gain, either directly or indirectly, for any person or entity.
-
-For any and all commercial applications, a separate commercial license is required. Commercial licensing provides for different terms that may be better suited to a commercial environment and allows for the sustainable development of this project.
-
-To inquire about a commercial license, please contact us at: **info@modbee.org**
+                     END OF TERMS AND CONDITIONS

@@ -1,7 +1,7 @@
 // ModBee MQTT.
 //
-// Licensed under the GNU Affero General Public License, Version 3, WITH
-// ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
+// Licensed under the GNU Affero General Public License, Version 3 - see LICENSE.
+// SPDX-License-Identifier: AGPL-3.0-only
 
 // MqttIdentity ON DISK: saveFiles() writes each file whole (a temporary,
 // flushed and renamed over it), the key created owner-only from the start;

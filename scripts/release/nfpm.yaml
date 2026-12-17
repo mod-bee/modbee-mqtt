@@ -11,7 +11,7 @@ priority: optional
 maintainer: ModBee <info@modbee.org>
 vendor: ModBee
 homepage: https://github.com/mod-bee/modbee-mqtt
-license: AGPL-3.0 with additional ModBee terms
+license: AGPL-3.0-only
 description: |
   MQTT 5.0 and 3.1.1 broker, with a Kafka pipe and an Application API.
   One static binary: the broker, the Kafka pipe, the Application API and the

@@ -1,8 +1,8 @@
 #!/bin/sh
 # ModBee MQTT.
 #
-# Licensed under the GNU Affero General Public License, Version 3, WITH
-# ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
+# Licensed under the GNU Affero General Public License, Version 3 - see LICENSE.
+# SPDX-License-Identifier: AGPL-3.0-only
 #
 # THE ANDROID PACKAGE OF ONE ABI. Two ways in, one tarball:
 #
@@ -246,7 +246,7 @@ cat > "$stage/README.md" <<EOF
 
 The calls, the threads and what an app must do: https://github.com/mod-bee/modbee-mqtt/blob/main/docs/android.md
 
-ModBee MQTT is under the GNU Affero General Public License, Version 3, with additional terms
+ModBee MQTT is under the GNU Affero General Public License, Version 3 only
 (\`LICENSE\`); wolfSSL is under its own licence (\`wolfssl-COPYING\`, \`wolfssl-LICENSING\`).
 EOF
 mkdir -p "$root/dist"

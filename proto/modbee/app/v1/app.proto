@@ -1,7 +1,7 @@
 // ModBee MQTT - the Application API, version 1.
 //
-// Licensed under the GNU Affero General Public License, Version 3, WITH
-// ADDITIONAL TERMS - see LICENSE.
+// Licensed under the GNU Affero General Public License, Version 3 - see LICENSE.
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Devices speak MQTT to the broker. An APPLICATION speaks this: gRPC over a
 // local socket (or TCP with TLS), served by `modbee serve`. It needs no MQTT

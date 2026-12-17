@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # ModBee MQTT.
 #
-# Licensed under the GNU Affero General Public License, Version 3, WITH
-# ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
+# Licensed under the GNU Affero General Public License, Version 3 - see LICENSE.
+# SPDX-License-Identifier: AGPL-3.0-only
 
 """The CycloneDX SBOM of one release binary: what is linked into it.
 
@@ -108,7 +108,7 @@ def main():
                 "name": "modbee-mqtt",
                 "version": args.version,
                 "description": f"modbee-mqtt {args.version} for {args.platform}: the broker, the Kafka pipe, the Application API and the CLI",
-                "licenses": [{"license": {"name": "AGPL-3.0 with additional ModBee terms (see LICENSE)"}}],
+                "licenses": [{"license": {"id": "AGPL-3.0-only"}}],
                 "purl": f"pkg:github/mod-bee/modbee-mqtt@v{args.version}",
             },
         },

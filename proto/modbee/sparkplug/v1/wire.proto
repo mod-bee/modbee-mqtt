@@ -1,7 +1,7 @@
 // ModBee MQTT - the Sparkplug B payload, as it is on the wire.
 //
-// Licensed under the GNU Affero General Public License, Version 3, WITH
-// ADDITIONAL TERMS - see LICENSE.
+// Licensed under the GNU Affero General Public License, Version 3 - see LICENSE.
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // The bytes of a Sparkplug B 3.0 payload (specification section 6.4), written
 // out here so the server can read and write every part of one - templates,

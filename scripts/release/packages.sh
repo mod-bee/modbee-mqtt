@@ -1,8 +1,8 @@
 #!/bin/sh
 # ModBee MQTT.
 #
-# Licensed under the GNU Affero General Public License, Version 3, WITH
-# ADDITIONAL TERMS - see LICENSE. Commercial use requires a separate licence.
+# Licensed under the GNU Affero General Public License, Version 3 - see LICENSE.
+# SPDX-License-Identifier: AGPL-3.0-only
 #
 # THE .deb AND .rpm PACKAGES, for x86-64 and ARM64, from the static binaries
 # build-linux.sh left in dist/: /usr/bin/modbee-mqtt and nothing else to set up
