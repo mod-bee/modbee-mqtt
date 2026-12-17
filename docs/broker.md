@@ -52,8 +52,20 @@ messages.
   list of wildcard ones, with the bucket array sized from config and taken once
   in `begin()`, so nothing is allocated per message. Measured at 1000 clients
   it is flat rather than growing with the session count.
-- **No WebSocket listener.** The transport interface is narrow enough that one
-  would be additive — see [extending.md](extending.md) — but none ships.
+- **WebSockets on a host only.** `MqttWebSocketListener` wraps an
+  `MqttTcpListener` (`ws://`) or an `MqttTlsListener` (`wss://`) and serves MQTT
+  over WebSockets as RFC 6455 and MQTT 5 section 6 say, subprotocol `mqtt`:
+
+  ```cpp
+  MqttTcpListener web;
+  web.configure(nullptr, 8080);
+  MqttWebSocketListener ws(web);
+  ws.setPath("/mqtt");          // optional; empty answers any path
+  ws.begin();
+  broker.addListener(ws);
+  ```
+
+  It does not check `Origin`, and has no extensions (no compression).
 
 ---
 

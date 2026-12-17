@@ -45,8 +45,8 @@
 //     [V5:4.1] permits this; docs/broker.md says so where an operator reads.
 //   - No clustering, no bridging between listeners (MqttBridge does that).
 //   - No enhanced authentication mechanism. AUTH is decoded and refused.
-//   - No WebSocket listener. The transport interface is narrow enough that
-//     one would be additive, but none ships.
+//   - WebSockets come from a listener around a listener, not from here:
+//     MqttWebSocketListener (transport/MqttWebSocketListener.h).
 //
 // ROUTING IS NO LONGER A LINEAR SCAN, and this comment used to say it was. A
 // hash over literal filters plus a short list of wildcard ones, chained

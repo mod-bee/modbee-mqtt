@@ -9,7 +9,7 @@
 #
 # Listed explicitly, so adding one is a deliberate act.
 
-set(MODBEE_TESTS codec_tests broker_tests)
+set(MODBEE_TESTS codec_tests broker_tests websocket_tests)
 
 foreach(name IN LISTS MODBEE_TESTS)
     add_executable(${name} ${name}.cpp)

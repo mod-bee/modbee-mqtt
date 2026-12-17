@@ -169,6 +169,7 @@ list(APPEND MQTT_SOURCES
     src/transport/MqttTlsListener.cpp
     src/transport/MqttPollSet.cpp
     src/transport/MqttTlsAccept.cpp
+    src/transport/MqttWebSocketListener.cpp
     src/bridge/MqttBridge.cpp
     src/typed/MqttValue.cpp
     src/typed/MqttTypedBindings.cpp

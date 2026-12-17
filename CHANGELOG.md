@@ -11,6 +11,16 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Added
+
+- **MQTT over WebSockets for the broker** (`MqttWebSocketListener`, host only): wraps any listener, an
+  `MqttTcpListener` for `ws://` or an `MqttTlsListener` for `wss://`, and upgrades each connection it accepted as
+  RFC 6455 and MQTT 5 section 6 say - the HTTP upgrade with `Sec-WebSocket-Accept`, the subprotocol `mqtt` (or
+  `mqttv3.1` when only that is offered), masked client frames, fragments, Ping answered with Pong, Close answered
+  with Close; text frames, unmasked frames and the like close the connection with 1003 or 1002. A request path can
+  be required (`setPath("/mqtt")`; any other is answered 404). Nothing blocks: the upgrade is read inside `read()`,
+  and a write is a frame header and the caller's own bytes, never copied.
+
 ## [0.1.29]
 
 TLS on a board builds on ESP-IDF 6 (Arduino-ESP32 4, mbedTLS 4) as well as on ESP-IDF 5 (Arduino-ESP32 3,
