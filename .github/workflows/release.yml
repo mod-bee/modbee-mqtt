@@ -221,7 +221,7 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/vcpkg/scripts/buildsystems/vcpkg.cmake" \
             -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} -DVCPKG_HOST_TRIPLET=${{ matrix.triplet }} \
-            -DMQTT_BUILD_APP_API=ON -DMQTT_BUILD_EXAMPLES=OFF -DMQTT_BUILD_DEV_TESTS=OFF | tee configure.txt
+            -DMQTT_BUILD_SERVER=ON -DMQTT_BUILD_APP_API=ON -DMQTT_BUILD_EXAMPLES=OFF -DMQTT_BUILD_DEV_TESTS=OFF | tee configure.txt
           for part in 'librdkafka .* found' 'gRPC .* found' 'OpenSSL found'; do
             grep -q "$part" configure.txt || { echo "::error::not found: $part"; exit 1; }
           done
