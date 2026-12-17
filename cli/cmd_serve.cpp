@@ -1585,7 +1585,9 @@ int cmdServe(int argc, char** argv) {
     const mq_time_t started = mq_millis();
     mq_time_t lastStatus = started;
     const long long every = b.statusEvery;
-    mq_time_t lastTrim = started;
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+    mq_time_t lastTrim = started;   // glibc only: see the trim below
+#endif
     // THE MEMORY GUARD (broker.memory-limit-percent): watched every 200 ms -
     // its own memory against what it may use (broker.memory), AND its
     // container's, every process in it together, against the container's
