@@ -27,8 +27,10 @@
 # Run by hand (Actions > release > Run workflow) it does everything except
 # publish: the files are left on the run to download. That is how a release
 # is tried before it is tagged. The build caches it restores are kept warm
-# by ci.yml's linux-server and windows-server jobs on main: a tag's run can
-# restore only what main (or the tag itself) saved.
+# by ci.yml's linux-server, windows-server and macos-server jobs on main: a
+# tag's run can restore only what main (or the tag itself) saved. It saves
+# none itself - a 2 GB copy per tag, that no later run could read, pushed
+# the others out of GitHub's 10 GB.
 #
 # The Docker image is released by docker.yml from the same tag.
 
@@ -87,13 +89,6 @@ jobs:
           docker run --rm -v "$PWD":/src -w /src -v "$PWD/vcpkg-cache":/cache \
             -e VCPKG_DEFAULT_BINARY_CACHE=/cache alpine:3.22 sh scripts/release/build-linux.sh
       # Saved even when a later step fails: an hour of gRPC is never thrown away.
-      - name: vcpkg packages, saved
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: vcpkg-cache
-          # By what is in it, so an unchanged set is not saved again (ci.yml).
-          key: vcpkg-${{ matrix.triplet }}-${{ hashFiles('vcpkg-cache/**') }}
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}
@@ -124,13 +119,6 @@ jobs:
             --overlay-triplets=.github/vcpkg-triplets --triplet $env:TRIPLET --host-triplet $env:TRIPLET `
             --x-buildtrees-root=D:\vcpkg-bt --x-packages-root=D:\vcpkg-pk --clean-after-build
           if ($LASTEXITCODE -ne 0) { exit 1 }
-      - name: vcpkg packages, saved
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: vcpkg-cache
-          # By what is in it, so an unchanged set is not saved again (ci.yml).
-          key: vcpkg-${{ env.TRIPLET }}-${{ hashFiles('vcpkg-cache/**') }}
       - name: Build and test
         shell: pwsh
         run: |
@@ -189,12 +177,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: arm64, runner: macos-latest, triplet: arm64-osx-release }
-          - { arch: x86_64, runner: macos-15-intel, triplet: x64-osx-release }
+          - { arch: arm64, runner: macos-latest, triplet: arm64-osx-static-release }
+          - { arch: x86_64, runner: macos-15-intel, triplet: x64-osx-static-release }
     env:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
-      # runs on macOS 12 and later
-      MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@v4
       - name: vcpkg packages, restored
@@ -203,49 +189,8 @@ jobs:
           path: vcpkg-cache
           key: vcpkg-${{ matrix.triplet }}-${{ github.run_id }}
           restore-keys: vcpkg-${{ matrix.triplet }}-
-      - name: Dependencies (vcpkg)
-        run: |
-          mkdir -p vcpkg-cache
-          git clone --depth 1 https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
-          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
-          packages=$(grep -v '^#' .github/vcpkg-packages.txt | tr '\n' ' ')
-          "$RUNNER_TEMP/vcpkg/vcpkg" install $packages --triplet ${{ matrix.triplet }} --host-triplet ${{ matrix.triplet }} --clean-after-build
-      - name: vcpkg packages, saved
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: vcpkg-cache
-          key: vcpkg-${{ matrix.triplet }}-${{ hashFiles('vcpkg-cache/**') }}
-      - name: Build and test
-        run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/vcpkg/scripts/buildsystems/vcpkg.cmake" \
-            -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} -DVCPKG_HOST_TRIPLET=${{ matrix.triplet }} \
-            -DMQTT_BUILD_APP_API=ON -DMQTT_BUILD_EXAMPLES=OFF -DMQTT_BUILD_DEV_TESTS=OFF | tee configure.txt
-          for part in 'librdkafka .* found' 'gRPC .* found' 'OpenSSL found'; do
-            grep -q "$part" configure.txt || { echo "::error::not found: $part"; exit 1; }
-          done
-          cmake --build build -j 4
-          ctest --test-dir build --output-on-failure
-      - name: Check and package
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          exe=build/cli/modbee-mqtt
-          "$exe" --version | tee version.txt
-          for part in 'Kafka pipe: librdkafka.*ssl' 'sasl_scram' 'zstd' 'Application API: gRPC'; do
-            grep -q "$part" version.txt || { echo "::error::--version lacks: $part"; exit 1; }
-          done
-          # one file: it needs only what every Mac has
-          otool -L "$exe"
-          foreign=$(otool -L "$exe" | tail -n +2 | awk '{print $1}' | grep -v -E '^(/usr/lib/|/System/Library/)' || true)
-          test -z "$foreign" || { echo "::error::modbee-mqtt needs libraries not part of macOS: $foreign"; exit 1; }
-          name="modbee-mqtt-$VERSION-macos-${{ matrix.arch }}"
-          mkdir -p dist
-          cp "$exe" "dist/$name"
-          python3 scripts/release/sbom.py --installed "$RUNNER_TEMP/vcpkg/installed/${{ matrix.triplet }}" \
-            --version "$VERSION" --platform "macos-${{ matrix.arch }}" --out "dist/$name.cdx.json"
-          ls -l dist
+      - name: Build, test and package
+        run: sh scripts/release/build-macos.sh
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}

@@ -93,7 +93,8 @@ jobs:
   # ARM, with its tests.
   #
   # And the release's cache. GitHub lets a tag's run restore only what its own
-  # ref or the default branch saved, and nothing on main built these packages:
+  # ref or the default branch saved - so only main saves (a 2 GB copy per
+  # branch pushed the rest out of the 10 GB) - and nothing on main built these packages:
   # every release built gRPC from source again - 41 of the Linux job's 44
   # minutes. Saved here, under the names release.yml restores, a release takes
   # minutes, and the build it ships has been tried on every push before it.
@@ -122,7 +123,39 @@ jobs:
       # Saved even when a later step fails, and named by what is in it: an
       # unchanged set is not saved again (see the Windows job's note).
       - name: vcpkg packages, saved
-        if: always()
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-${{ matrix.triplet }}-${{ hashFiles('vcpkg-cache/**') }}
+
+  # THE macOS RELEASE BUILD, on every push: the script release.yml runs
+  # (scripts/release/build-macos.sh), on Apple silicon and Intel, with its
+  # tests - and, saved from main, the packages the release restores (gRPC
+  # from source is half an hour on a Mac).
+  macos-server:
+    name: macOS ${{ matrix.arch }} - the release build, with Kafka and the API
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, runner: macos-latest, triplet: arm64-osx-static-release }
+          - { arch: x86_64, runner: macos-15-intel, triplet: x64-osx-static-release }
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
+    steps:
+      - uses: actions/checkout@v4
+      - name: vcpkg packages, restored
+        uses: actions/cache/restore@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-${{ matrix.triplet }}-${{ github.run_id }}
+          restore-keys: vcpkg-${{ matrix.triplet }}-
+      - name: Build and test, as the release does
+        run: sh scripts/release/build-macos.sh
+      - name: vcpkg packages, saved
+        if: always() && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
         with:
           path: vcpkg-cache
@@ -248,7 +281,7 @@ jobs:
       # pushed the release's Linux packages out. An unchanged set has the same
       # name, so it is not saved again.
       - name: vcpkg packages, saved
-        if: always()
+        if: always() && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
         with:
           path: vcpkg-cache
