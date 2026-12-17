@@ -11,6 +11,11 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.32]
+
+`MqttIdentity` makes a new certificate for the key it already holds, so a device whose addresses or name change
+keeps the fingerprint its clients pinned.
+
 ### Added
 
 - **`MqttIdentity::reissue(validDays = 3650)`**: a new self-signed certificate for the key the identity already
@@ -1877,7 +1882,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.31...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.32...HEAD
+[0.1.32]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.31...v0.1.32
 [0.1.31]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.30...v0.1.31
 [0.1.30]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.29...v0.1.30
 [0.1.29]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.28...v0.1.29
