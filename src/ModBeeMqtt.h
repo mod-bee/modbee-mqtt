@@ -77,6 +77,7 @@
 #include "transport/MqttTcpListener.h"
 #include "transport/MqttTlsTransport.h"
 #include "transport/MqttTlsListener.h"
+#include "transport/MqttWebSocketListener.h"   // MQTT over WebSockets, a broker on a host
 #include "transport/MqttStreamListener.h"      // a board serving plain MQTT
 #include "transport/MqttStreamTlsListener.h"   // a board serving TLS
 #include "transport/MqttStreamTransport.h"
