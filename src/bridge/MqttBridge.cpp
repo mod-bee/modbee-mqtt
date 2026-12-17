@@ -73,8 +73,14 @@ bool MqttBridge::wouldLoop(std::string& explanation) const {
 MqttResult MqttBridge::begin(MqttTransport& localTransport,
                              MqttTransport& remoteTransport,
                              const MqttBridgeConfig& config) {
+    // A rule is the context of its subscribe's completion, and the rules are
+    // about to go: no completion may reach one after this.
+    for (Rule& rule : _outbound) _local.forgetCompletions(&rule);
+    for (Rule& rule : _inbound) _remote.forgetCompletions(&rule);
+
     _config = config;
     _lastError.clear();
+    _lastRefusedSubscription.clear();
     _outbound.clear();
     _inbound.clear();
     _status = MqttBridgeStatus();
@@ -138,6 +144,8 @@ MqttResult MqttBridge::begin(MqttTransport& localTransport,
             rule.targetSpace = topic.remotePrefix + topic.filter;
             rule.qos = topic.qos;
             rule.forwardRetain = topic.forwardRetain;
+            rule.bridge = this;
+            rule.onRemote = false;      // subscribed on the local end
             _outbound.push_back(rule);
         }
         if (carriesIn) {
@@ -148,6 +156,8 @@ MqttResult MqttBridge::begin(MqttTransport& localTransport,
             rule.targetSpace = topic.localPrefix + topic.filter;
             rule.qos = topic.qos;
             rule.forwardRetain = topic.forwardRetain;
+            rule.bridge = this;
+            rule.onRemote = true;       // subscribed on the remote end
             _inbound.push_back(rule);
         }
     }
@@ -209,11 +219,13 @@ void MqttBridge::stop() {
     _status.state = MqttBridgeState::Idle;
 }
 
-void MqttBridge::subscribeSide(MqttClient& client, const std::vector<Rule>& rules,
+void MqttBridge::subscribeSide(MqttClient& client, std::vector<Rule>& rules,
                                bool& done) {
     if (done || !client.isConnected()) return;
 
-    for (const Rule& rule : rules) {
+    // The rules are not added to or moved after begin(), so a rule's address
+    // is a context that stays good for its SUBACK.
+    for (Rule& rule : rules) {
         uint8_t options = rule.qos;
 
         // Retain As Published, so the bridge can SEE that a message was
@@ -235,9 +247,29 @@ void MqttBridge::subscribeSide(MqttClient& client, const std::vector<Rule>& rule
             options |= MQ_SUBOPT_NO_LOCAL;
         }
 
-        client.subscribeWithOptions(rule.sourceFilter.c_str(), options);
+        client.subscribeWithOptions(rule.sourceFilter.c_str(), options,
+                                    &MqttBridge::onSubscribed, &rule);
     }
     done = true;
+}
+
+void MqttBridge::onSubscribed(void* context, MqttResult result, uint16_t) {
+    // A subscription the broker refused is a rule that carries nothing, with
+    // both ends up and no other sign of it - so it is counted and named. A
+    // subscribe the connection took with it when it dropped is not a refusal:
+    // it is issued again when the end comes back. Nor is one concluded by
+    // stop() or the client ending - checked before the rule is touched, as the
+    // rules may already be gone then.
+    if (mq_succeeded(result) || result == MqttResult::ConnectionLost ||
+        result == MqttResult::NotConnected || result == MqttResult::Cancelled) {
+        return;
+    }
+    const Rule& rule = *(const Rule*)context;
+    MqttBridge& bridge = *rule.bridge;
+    bridge._status.refusedSubscriptions++;
+    bridge._lastRefusedSubscription =
+        std::string(rule.onRemote ? "remote" : "local") + " \"" +
+        rule.sourceFilter + "\": " + mq_resultName(result);
 }
 
 void MqttBridge::updateState() {

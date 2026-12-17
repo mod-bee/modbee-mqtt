@@ -27,6 +27,15 @@ minor version may change the API or the configuration, and says how here.
   with Close; text frames, unmasked frames and the like close the connection with 1003 or 1002. A request path can
   be required (`setPath("/mqtt")`; any other is answered 404). Nothing blocks: the upgrade is read inside `read()`,
   and a write is a frame header and the caller's own bytes, never copied.
+- The bridge counts a rule's subscription a broker refused
+  (`MqttBridgeStatus::refusedSubscriptions`) and names the last one
+  (`lastRefusedSubscription()`: the end, the filter and the answer). Before,
+  a rule an access list would not let the bridge read carried nothing with
+  both ends up and no sign of why.
+- `test/bridge_tests`: a broker in the process bridged to a second one with a
+  login, both ways under prefixes and with nothing coming back round; a wrong
+  password (degraded, 0x86 to read); the far broker dropping the bridge and
+  the bridge coming back on its own; a refused subscription.
 
 ## [0.1.29]
 
