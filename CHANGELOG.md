@@ -11,6 +11,15 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.31]
+
+The licence is plain AGPL-3.0-only.
+
+### Changed
+
+- **Licence: plain AGPL-3.0-only.** The non-commercial additional terms at the end of `LICENSE` are removed; the
+  sources carry `SPDX-License-Identifier: AGPL-3.0-only`, and the packages and SBOMs say AGPL-3.0-only.
+
 ## [0.1.30]
 
 A host broker keeps its retained messages and persistent sessions across a restart, serves MQTT over WebSockets,
@@ -1856,7 +1865,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.30...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.31...HEAD
+[0.1.31]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.30...v0.1.31
 [0.1.30]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.29...v0.1.30
 [0.1.29]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.28...v0.1.29
 [0.1.28]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.27...v0.1.28
