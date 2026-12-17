@@ -11,6 +11,18 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Added
+
+- The bridge counts a rule's subscription a broker refused
+  (`MqttBridgeStatus::refusedSubscriptions`) and names the last one
+  (`lastRefusedSubscription()`: the end, the filter and the answer). Before,
+  a rule an access list would not let the bridge read carried nothing with
+  both ends up and no sign of why.
+- `test/bridge_tests`: a broker in the process bridged to a second one with a
+  login, both ways under prefixes and with nothing coming back round; a wrong
+  password (degraded, 0x86 to read); the far broker dropping the bridge and
+  the bridge coming back on its own; a refused subscription.
+
 ## [0.1.29]
 
 TLS on a board builds on ESP-IDF 6 (Arduino-ESP32 4, mbedTLS 4) as well as on ESP-IDF 5 (Arduino-ESP32 3,

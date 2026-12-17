@@ -150,6 +150,12 @@ struct MqttBridgeStatus {
     uint32_t localConnects = 0;
     uint32_t remoteConnects = 0;
 
+    // A rule's subscription the broker said no to - an access list that does
+    // not let the bridge's login read that filter, say. Without it the rule
+    // carries nothing and nothing else says so: the end is up, the counters
+    // just never move. lastRefusedSubscription() says which and why.
+    uint32_t refusedSubscriptions = 0;
+
     bool localUp = false;
     bool remoteUp = false;
 };
@@ -195,6 +201,11 @@ public:
     // Why begin() refused, in words an engineer can act on.
     const std::string& lastError() const { return _lastError; }
 
+    // The last subscription a broker refused: which end, the filter and the
+    // answer, as "remote \"cmd/#\": NotAuthorized". Empty while none has
+    // been. Kept until the next begin().
+    const std::string& lastRefusedSubscription() const { return _lastRefusedSubscription; }
+
 private:
     MqttBridgeConfig _config;
     // Scratch for the rewritten topic; see forward(). A member so that a
@@ -202,6 +213,7 @@ private:
     std::string _outgoingTopic;
     MqttBridgeStatus _status;
     std::string _lastError;
+    std::string _lastRefusedSubscription;
 
     MqttClient _local;
     MqttClient _remote;
@@ -224,6 +236,11 @@ private:
 
         uint8_t qos = MQ_QOS_0;
         bool forwardRetain = false;
+
+        // For the SUBACK: the context of the rule's subscribe, which end it
+        // is subscribed on and the bridge to tell.
+        MqttBridge* bridge = nullptr;
+        bool onRemote = false;
     };
     std::vector<Rule> _outbound;    // local -> remote
     std::vector<Rule> _inbound;     // remote -> local
@@ -234,8 +251,9 @@ private:
     void forward(const MqttMessage& message, const std::vector<Rule>& rules,
                  MqttClient& target, uint32_t& forwarded, uint32_t& refused);
 
-    void subscribeSide(MqttClient& client, const std::vector<Rule>& rules,
+    void subscribeSide(MqttClient& client, std::vector<Rule>& rules,
                        bool& done);
+    static void onSubscribed(void* context, MqttResult result, uint16_t packetId);
     void updateState();
 
     // Whether any rule in one direction publishes into a space the other

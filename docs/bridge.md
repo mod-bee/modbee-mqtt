@@ -194,9 +194,17 @@ struct MqttBridgeStatus {
     uint32_t forwardedOut, forwardedIn;
     uint32_t refusedOut, refusedIn;      // counted, never ignored
     uint32_t localConnects, remoteConnects;
+    uint32_t refusedSubscriptions;       // a rule's SUBACK said no
     bool localUp, remoteUp;
 };
 ```
+
+A rule whose subscription a broker refused - an access list that does not
+let the bridge's login read that filter - carries nothing while both ends are
+up, so it is counted too, and `lastRefusedSubscription()` names the last one:
+`remote "site7/secret/#": NotAuthorized`. Why an end is down is its client's:
+`remoteClient().status().connectReasonCode` (0x86 for a wrong password) and
+`.lastError`.
 
 A refusal — the far side down, its queue full, a payload larger than it will
 accept — is a **number**, because inferring it from missing data on a trend is
