@@ -14,9 +14,17 @@
     #define MQ_SEND_FLAGS 0
     #define SOCK_CLOEXEC 0
 #else
+    #include <fcntl.h>
     #define MQ_POLL ::poll
     typedef struct pollfd MqPollFd;
-    #define MQ_SEND_FLAGS MSG_NOSIGNAL
+    #if defined(MSG_NOSIGNAL)
+        #define MQ_SEND_FLAGS MSG_NOSIGNAL
+    #else
+        #define MQ_SEND_FLAGS 0   // macOS: SO_NOSIGPIPE on each connection instead (suppressSigPipe)
+    #endif
+    #if !defined(SOCK_CLOEXEC)
+        #define SOCK_CLOEXEC 0    // macOS: FD_CLOEXEC set after socket()
+    #endif
 #endif
 
 #include <cctype>
@@ -30,6 +38,9 @@ bool MetricsEndpoint::start(const std::string& address, uint16_t port, RenderFn 
     _context = context;
     mq_socket::ensureWinsock();
     _listen = (int)::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#if !defined(_WIN32) && !defined(__linux__)
+    if (_listen >= 0) ::fcntl(_listen, F_SETFD, FD_CLOEXEC);
+#endif
     if (_listen < 0) { error = "metrics: no socket"; return false; }
     const int one = 1;
     setsockopt(_listen, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof one);
@@ -140,6 +151,7 @@ void MetricsEndpoint::serve() {
         fds[1].events = POLLIN;
         if (MQ_POLL(fds, 2, 1000) <= 0 || !(fds[0].revents & POLLIN)) continue;
         const int client = (int)::accept(_listen, nullptr, nullptr);
+        if (client >= 0) mq_socket::suppressSigPipe(client);
         if (client < 0) continue;
         // A client that dribbles its request gets two seconds a read, then
         // the door.
