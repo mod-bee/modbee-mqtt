@@ -298,6 +298,17 @@ size_t MqttRetainedStore::visitMatchingFrom(const MqttSpan& filter, mq_time_t no
     return exact || last >= end ? kDone : last;
 }
 
+void MqttRetainedStore::visitAll(mq_time_t now, VisitFn visit, void* context) const {
+    if (visit == nullptr) return;
+    for (size_t index = 0; index < _messages.size(); index++) {
+        const MqttRetainedMessage& message = _messages[index];
+        if (!message.inUse() || hasExpired(message, now)) continue;
+        uint32_t remaining = 0;
+        const bool hasRemaining = remainingExpiryOf(message, now, remaining);
+        visit(context, message, remaining, hasRemaining);
+    }
+}
+
 void MqttRetainedStore::visitMatching(const MqttSpan& filter, mq_time_t now,
                                       VisitFn visit, void* context) {
     if (visit == nullptr) return;

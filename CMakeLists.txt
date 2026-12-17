@@ -163,6 +163,7 @@ list(APPEND MQTT_SOURCES
     src/broker/MqttBroker.cpp
     src/broker/MqttBrokerAccounts.cpp
     src/broker/MqttBrokerSession.cpp
+    src/broker/MqttBrokerKeeper.cpp
     src/broker/MqttRetainedStore.cpp
     src/broker/MqttRouteIndex.cpp
     src/transport/MqttTcpListener.cpp

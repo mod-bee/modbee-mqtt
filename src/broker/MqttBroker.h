@@ -41,8 +41,9 @@
 // actually needs and what a cloud broker cannot provide when the link is down.
 //
 // WHAT IT DOES NOT DO, stated plainly rather than discovered:
-//   - No persistence. A restart loses sessions and retained messages.
-//     [V5:4.1] permits this; docs/broker.md says so where an operator reads.
+//   - No persistence of its own. A restart loses sessions and retained
+//     messages. [V5:4.1] permits this; docs/broker.md says so where an
+//     operator reads. On a host, MqttBrokerKeeper keeps them in files.
 //   - No clustering, no bridging between listeners (MqttBridge does that).
 //   - No enhanced authentication mechanism. AUTH is decoded and refused.
 //   - No WebSocket listener. The transport interface is narrow enough that
