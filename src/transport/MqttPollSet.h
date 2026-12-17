@@ -51,7 +51,8 @@ public:
     bool isOpen() const;
 
     // =========================================================================
-    // PERSISTENT MODE - epoll, Linux only, and only when asked for
+    // PERSISTENT MODE - epoll (Linux, and Windows by wepoll) or kqueue (macOS and
+    // the BSDs), and only when asked for
     // =========================================================================
     //
     // The mode above rebuilds the whole list every round, which is right for
@@ -75,7 +76,7 @@ public:
     //     recognised and ignored.
     // MqttBroker does both (MqttBrokerConnection::generation).
     //
-    // False where there is no epoll; the caller then uses begin() instead.
+    // False where there is neither; the caller then uses begin() instead.
     bool beginPersistent();
     bool persistent() const { return _epoll != kNoEpoll; }
 
@@ -140,9 +141,10 @@ private:
     bool _open;
 
     // Persistent mode. The event array is raw bytes for the same reason _fds
-    // is: so this header does not pull <sys/epoll.h> into everything that
-    // includes the broker. The set itself is a descriptor on Linux and a
-    // HANDLE on Windows (wepoll): kept in an integer that holds either.
+    // is: so this header does not pull <sys/epoll.h> or <sys/event.h> into
+    // everything that includes the broker. The set itself is a descriptor on
+    // Linux and macOS and a HANDLE on Windows (wepoll): kept in an integer
+    // that holds either.
     static constexpr intptr_t kNoEpoll = -1;
     intptr_t _epoll = kNoEpoll;
     std::vector<unsigned char> _events;

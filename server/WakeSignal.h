@@ -9,8 +9,8 @@
 // thread: how a thread with work for a shard wakes it.
 //
 //   Linux     an eventfd
-//   Windows   a UDP socket on loopback, sent to itself - the readiness set
-//             (wepoll) watches sockets only
+//   Windows,  a UDP socket on loopback, sent to itself - the readiness set
+//   macOS     (wepoll) watches sockets only, and macOS has no eventfd
 //
 // signal() from any thread; drain() on the thread that waits, before it
 // looks for the work, so a signal that arrives after the drain wakes it again.

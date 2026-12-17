@@ -167,7 +167,9 @@ void wrongPassword() {
     ok(rig.until([&] { return rig.bridge.remoteClient().status().connectReasonCode != 0; }, 3000),
        "  the site answers the login");
     equal<int>("  0x86 Bad user name or password", rig.bridge.remoteClient().status().connectReasonCode, 0x86);
-    ok(rig.bridge.state() == MqttBridgeState::Degraded, "  degraded, not down");
+    // The panel's end may still be connecting when the site answers: waited
+    // for, not read at that moment.
+    ok(rig.until([&] { return rig.bridge.state() == MqttBridgeState::Degraded; }, 3000), "  degraded, not down");
     ok(rig.bridge.status().localUp && !rig.bridge.status().remoteUp, "  local up, remote not");
 }
 

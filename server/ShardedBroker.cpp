@@ -83,6 +83,8 @@ void shardTicketDrop(const std::function<bool(ShardTicket*)>& which) {
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
 #endif
 
 namespace {
@@ -972,6 +974,12 @@ void ShardedBroker::run(Shard& shard) {
         std::snprintf(name, sizeof name, "mqtt-shard-%u", shard.index);
         pthread_setname_np(pthread_self(), name);
     }
+#elif defined(__APPLE__)
+    {
+        char name[32];
+        std::snprintf(name, sizeof name, "mqtt-shard-%u", shard.index);
+        pthread_setname_np(name);   // macOS names only the calling thread
+    }
 #endif
 
     while (!_stopping.load(std::memory_order_acquire)) {
@@ -1343,7 +1351,7 @@ bool ShardedBroker::start(const ShardedBrokerConfig& config) {
 #if MQTT_TLS_SOCKETS
         if (config.tls.enabled && listens) s.broker.addListener(s.tlsListener);
 #endif
-        if (!s.readiness.beginPersistent()) return abandon("could not create an epoll set");
+        if (!s.readiness.beginPersistent()) return abandon("could not create a readiness set (epoll or kqueue)");
         s.broker.useReadiness(s.readiness);
         if (!s.wake.open()) return abandon("could not create a wake-up descriptor");
         s.readiness.add(s.wake.handle(), kWakeToken, false);

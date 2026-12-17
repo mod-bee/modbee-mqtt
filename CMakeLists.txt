@@ -41,7 +41,7 @@ else()
     set(_mqtt_top_level OFF)
 endif()
 
-if(_mqtt_top_level AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32))
+if(_mqtt_top_level AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32 OR APPLE))
     option(MQTT_BUILD_SERVER "Build the multi-core server tier" ON)
 else()
     option(MQTT_BUILD_SERVER "Build the multi-core server tier" OFF)

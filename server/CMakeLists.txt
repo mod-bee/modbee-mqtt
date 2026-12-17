@@ -1,7 +1,8 @@
 # The server tier: one MqttBroker per core behind one port (ShardedBroker),
 # its configuration file (modbee.yaml), and the Kafka pipe.
 #
-# Linux only (SO_REUSEPORT, epoll, eventfd), never part of the Arduino library,
+# Linux, Windows and macOS (epoll, wepoll or kqueue; every shard listens on
+# Linux, shard 0 elsewhere), never part of the Arduino library,
 # and outside src/ so no sketch ever sees it. C++17 like the tests; exceptions
 # and RTTI off like everything else (R8).
 #

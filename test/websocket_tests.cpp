@@ -318,10 +318,10 @@ void upgradeAndMqtt(bool tls) {
     plc.publish("hmi/temperature", "21.5", MQ_QOS_1);
     plc.publish("hmi/big", big, MQ_QOS_0);
     // Two topics, two QoS: the order between them is not the broker's to keep.
-    std::string small, large;
+    std::string smallOne, largeOne;   // not small: <windows.h> defines it
     for (int i = 0; i < 2 && a.packet(type, p) && type == MQ_PKT_PUBLISH; i++) {
-        if (text(p.publish.topic) == "hmi/temperature") small = text(p.publish.payload);
-        if (text(p.publish.topic) == "hmi/big") large = text(p.publish.payload);
+        if (text(p.publish.topic) == "hmi/temperature") smallOne = text(p.publish.payload);
+        if (text(p.publish.topic) == "hmi/big") largeOne = text(p.publish.payload);
         if (p.publish.qos == MQ_QOS_1) {
             MqttPacket ack;
             ack.header.type = MQ_PKT_PUBACK;
@@ -329,8 +329,8 @@ void upgradeAndMqtt(bool tls) {
             a.frame(0x2, true, a.encode(ack));
         }
     }
-    ok(small == "21.5", "  the browser receives the TCP client's PUBLISH");
-    ok(large == big, "  and a 70,000-byte one, in a frame with a 64-bit length");
+    ok(smallOne == "21.5", "  the browser receives the TCP client's PUBLISH");
+    ok(largeOne == big, "  and a 70,000-byte one, in a frame with a 64-bit length");
 
     // The browser publishes, in one frame with a 16-bit length, two packets in it.
     MqttPacket pub;

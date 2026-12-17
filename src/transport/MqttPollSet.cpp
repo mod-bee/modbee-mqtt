@@ -67,9 +67,36 @@
     }
     void closeEpoll(intptr_t stored) { epoll_close((HANDLE)stored); }
     }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+    // macOS and the BSDs: kqueue, which keeps its membership as epoll does.
+    // A descriptor is one read filter, always there, and a write filter only
+    // while output is waiting; both carry the token. Level-triggered (no
+    // EV_CLEAR), as the epoll set is.
+    #include <sys/types.h>
+    #include <sys/event.h>
+    #include <sys/time.h>
+    #include <fcntl.h>
+    #include <unistd.h>
+    #include <algorithm>
+    #define MQ_HAVE_KQUEUE 1
+    namespace {
+    intptr_t createKqueue() {
+        const int made = ::kqueue();
+        if (made < 0) return -1;
+        ::fcntl(made, F_SETFD, FD_CLOEXEC);
+        return (intptr_t)made;
+    }
+    void closeKqueue(intptr_t stored) { ::close((int)stored); }
+    // One change, applied at once; false if the kernel refused it.
+    bool change(intptr_t queue, int handle, int16_t filter, uint16_t flags, uint64_t token) {
+        struct kevent event;
+        EV_SET(&event, (uintptr_t)handle, filter, flags, 0, 0, (void*)(uintptr_t)token);
+        return ::kevent((int)queue, &event, 1, nullptr, 0, nullptr) == 0;
+    }
+    }
 #endif
 
-#if defined(MQ_HAVE_EPOLL)
+#if defined(MQ_HAVE_EPOLL) || defined(MQ_HAVE_KQUEUE)
 namespace {
 // Events collected per wait. Level-triggered, so anything beyond this is
 // simply reported on the next wait rather than lost.
@@ -91,6 +118,8 @@ void MqttPollSet::end() {
     _ready.clear();
 #if defined(MQ_HAVE_EPOLL)
     if (_epoll != kNoEpoll) closeEpoll(_epoll);
+#elif defined(MQ_HAVE_KQUEUE)
+    if (_epoll != kNoEpoll) closeKqueue(_epoll);
 #endif
     _epoll = kNoEpoll;
     _open = false;
@@ -102,6 +131,14 @@ bool MqttPollSet::beginPersistent() {
     _epoll = createEpoll();
     if (_epoll == kNoEpoll) return false;
     _events.resize(kEventsPerWait * sizeof(struct epoll_event));
+    _ready.reserve(kEventsPerWait);
+    _open = true;
+    return true;
+#elif defined(MQ_HAVE_KQUEUE)
+    end();
+    _epoll = createKqueue();
+    if (_epoll == kNoEpoll) return false;
+    _events.resize(kEventsPerWait * sizeof(struct kevent));
     _ready.reserve(kEventsPerWait);
     _open = true;
     return true;
@@ -118,6 +155,14 @@ bool MqttPollSet::add(int handle, uint64_t token, bool wantWrite) {
     event.events = EPOLLIN | EPOLLRDHUP | (wantWrite ? (uint32_t)EPOLLOUT : 0u);
     event.data.u64 = token;
     return epoll_ctl(epollOf(_epoll), EPOLL_CTL_ADD, handle, &event) == 0;
+#elif defined(MQ_HAVE_KQUEUE)
+    if (_epoll == kNoEpoll || handle < 0) return false;
+    if (!change(_epoll, handle, EVFILT_READ, EV_ADD | EV_ENABLE, token)) return false;
+    if (wantWrite && !change(_epoll, handle, EVFILT_WRITE, EV_ADD | EV_ENABLE, token)) {
+        change(_epoll, handle, EVFILT_READ, EV_DELETE, 0);
+        return false;
+    }
+    return true;
 #else
     (void)handle; (void)token; (void)wantWrite;
     return false;
@@ -132,6 +177,14 @@ bool MqttPollSet::update(int handle, uint64_t token, bool wantWrite) {
     event.events = EPOLLIN | EPOLLRDHUP | (wantWrite ? (uint32_t)EPOLLOUT : 0u);
     event.data.u64 = token;
     return epoll_ctl(epollOf(_epoll), EPOLL_CTL_MOD, handle, &event) == 0;
+#elif defined(MQ_HAVE_KQUEUE)
+    if (_epoll == kNoEpoll || handle < 0) return false;
+    // EV_ADD on a filter already there replaces its token. A write filter
+    // that is not there to delete is no failure.
+    if (!change(_epoll, handle, EVFILT_READ, EV_ADD | EV_ENABLE, token)) return false;
+    if (wantWrite) return change(_epoll, handle, EVFILT_WRITE, EV_ADD | EV_ENABLE, token);
+    change(_epoll, handle, EVFILT_WRITE, EV_DELETE, 0);
+    return true;
 #else
     (void)handle; (void)token; (void)wantWrite;
     return false;
@@ -146,6 +199,10 @@ void MqttPollSet::remove(int handle) {
     struct epoll_event event;
     std::memset(&event, 0, sizeof event);
     epoll_ctl(epollOf(_epoll), EPOLL_CTL_DEL, handle, &event);
+#elif defined(MQ_HAVE_KQUEUE)
+    if (_epoll == kNoEpoll || handle < 0) return;
+    change(_epoll, handle, EVFILT_READ, EV_DELETE, 0);
+    change(_epoll, handle, EVFILT_WRITE, EV_DELETE, 0);
 #else
     (void)handle;
 #endif
@@ -178,6 +235,30 @@ int MqttPollSet::wait(int timeoutMs) {
             _ready.push_back(events[index].data.u64);
         }
         return count;
+    }
+#elif defined(MQ_HAVE_KQUEUE)
+    if (_epoll != kNoEpoll) {
+        _ready.clear();
+        _fresh = true;
+        struct kevent* events = (struct kevent*)_events.data();
+        struct timespec limit;
+        limit.tv_sec = timeoutMs < 0 ? 0 : timeoutMs / 1000;
+        limit.tv_nsec = timeoutMs < 0 ? 0 : (long)(timeoutMs % 1000) * 1000000L;
+        const int count = ::kevent((int)_epoll, nullptr, 0, events, (int)kEventsPerWait,
+                                   timeoutMs < 0 ? nullptr : &limit);
+        if (count <= 0) return 0;
+        for (int index = 0; index < count; index++) {
+            // EV_EOF and EV_ERROR are readiness, as EPOLLHUP is: a dead
+            // socket has something to say.
+            _ready.push_back((uint64_t)(uintptr_t)events[index].udata);
+        }
+        // A descriptor ready to read and to write is two events here and
+        // one under epoll; the broker is told of it once.
+        if (_ready.size() > 1) {
+            std::sort(_ready.begin(), _ready.end());
+            _ready.erase(std::unique(_ready.begin(), _ready.end()), _ready.end());
+        }
+        return (int)_ready.size();
     }
 #endif
     for (size_t index = 0; index < _watched.size(); index++) _watched[index].ready = false;
