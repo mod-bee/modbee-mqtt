@@ -80,7 +80,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--installed", required=True, help="vcpkg's installed/<triplet> directory")
     parser.add_argument("--version", required=True)
-    parser.add_argument("--platform", required=True, help="linux-x86_64, linux-arm64, windows-x86_64")
+    parser.add_argument("--platform", required=True, help="linux-x86_64, linux-arm64, windows-x86_64, macos-x86_64, macos-arm64")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
 

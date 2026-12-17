@@ -1,5 +1,5 @@
-# THE RELEASE: push a tag v1.2.3 and this builds modbee for Linux (x64, arm64)
-# and Windows (x64), and the library for Android, tests each build, signs
+# THE RELEASE: push a tag v1.2.3 and this builds modbee for Linux (x64, arm64),
+# Windows (x64) and macOS (arm64, x64), and the library for Android, tests each build, signs
 # every file, and publishes a GitHub release with the notes from CHANGELOG.md
 # and the files to download.
 #
@@ -7,6 +7,7 @@
 #   modbee-mqtt-<v>-1.x86_64.rpm, modbee-mqtt-<v>-1.aarch64.rpm RHEL, Rocky, Alma, Fedora: the same
 #   modbee-mqtt-<v>-linux-x86_64, modbee-mqtt-<v>-linux-arm64  one static binary (musl), any Linux
 #   modbee-mqtt-<v>-windows-x86_64.exe                    one file, also a Windows service
+#   modbee-mqtt-<v>-macos-x86_64, modbee-mqtt-<v>-macos-arm64   one file each, macOS 12 and later
 #   modbee-mqtt-<v>-android-<abi>.tar.gz             the library for an Android app (arm64-v8a,
 #                                                    armeabi-v7a, x86_64): headers, static libraries, wolfSSL
 #   *.cdx.json                                       each binary's CycloneDX SBOM
@@ -180,6 +181,77 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  macos:
+    name: macOS ${{ matrix.arch }}
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, runner: macos-15, triplet: arm64-osx-release }
+          - { arch: x86_64, runner: macos-15-intel, triplet: x64-osx-release }
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
+      # runs on macOS 12 and later
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: vcpkg packages, restored
+        uses: actions/cache/restore@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-${{ matrix.triplet }}-${{ github.run_id }}
+          restore-keys: vcpkg-${{ matrix.triplet }}-
+      - name: Dependencies (vcpkg)
+        run: |
+          mkdir -p vcpkg-cache
+          git clone --depth 1 https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          packages=$(grep -v '^#' .github/vcpkg-packages.txt | tr '\n' ' ')
+          "$RUNNER_TEMP/vcpkg/vcpkg" install $packages --triplet ${{ matrix.triplet }} --host-triplet ${{ matrix.triplet }} --clean-after-build
+      - name: vcpkg packages, saved
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-${{ matrix.triplet }}-${{ hashFiles('vcpkg-cache/**') }}
+      - name: Build and test
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} -DVCPKG_HOST_TRIPLET=${{ matrix.triplet }} \
+            -DMQTT_BUILD_APP_API=ON -DMQTT_BUILD_EXAMPLES=OFF -DMQTT_BUILD_DEV_TESTS=OFF | tee configure.txt
+          for part in 'librdkafka .* found' 'gRPC .* found' 'OpenSSL found'; do
+            grep -q "$part" configure.txt || { echo "::error::not found: $part"; exit 1; }
+          done
+          cmake --build build -j 4
+          ctest --test-dir build --output-on-failure
+      - name: Check and package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          exe=build/cli/modbee-mqtt
+          "$exe" --version | tee version.txt
+          for part in 'Kafka pipe: librdkafka.*ssl' 'sasl_scram' 'zstd' 'Application API: gRPC'; do
+            grep -q "$part" version.txt || { echo "::error::--version lacks: $part"; exit 1; }
+          done
+          # one file: it needs only what every Mac has
+          otool -L "$exe"
+          foreign=$(otool -L "$exe" | tail -n +2 | awk '{print $1}' | grep -v -E '^(/usr/lib/|/System/Library/)' || true)
+          test -z "$foreign" || { echo "::error::modbee-mqtt needs libraries not part of macOS: $foreign"; exit 1; }
+          name="modbee-mqtt-$VERSION-macos-${{ matrix.arch }}"
+          mkdir -p dist
+          cp "$exe" "dist/$name"
+          python3 scripts/release/sbom.py --installed "$RUNNER_TEMP/vcpkg/installed/${{ matrix.triplet }}" \
+            --version "$VERSION" --platform "macos-${{ matrix.arch }}" --out "dist/$name.cdx.json"
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
   # THE LIBRARY FOR ANDROID: per ABI, by the NDK (pinned, as ci.yml's android
   # job), with wolfSSL - the same script anyone can run
   # (scripts/release/build-android.sh). Its tests run on an emulator in ci.yml.
@@ -224,7 +296,7 @@ jobs:
   # published.
   publish:
     name: sign and publish
-    needs: [version, linux, windows, android]
+    needs: [version, linux, windows, macos, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write        # the release
@@ -293,6 +365,7 @@ jobs:
           | **RHEL, Rocky, Alma, Fedora** | \`modbee-mqtt-$VERSION-1.x86_64.rpm\` | \`modbee-mqtt-$VERSION-1.aarch64.rpm\` |
           | **Any Linux**: one file, nothing to install | \`modbee-mqtt-$VERSION-linux-x86_64\` | \`modbee-mqtt-$VERSION-linux-arm64\` |
           | **Windows**: one file, also a Windows service | \`modbee-mqtt-$VERSION-windows-x86_64.exe\` | |
+          | **macOS** (12 and later): one file | \`modbee-mqtt-$VERSION-macos-x86_64\` | \`modbee-mqtt-$VERSION-macos-arm64\` (Apple silicon) |
           | **Docker** | \`ghcr.io/mod-bee/modbee-mqtt:$VERSION\` | the same tag |
 
           **Android**, the client library for an app to link (headers, static libraries, wolfSSL;
