@@ -118,8 +118,7 @@ changed, but at most once per gap, and the gap follows the changes:
 - `end()` writes whatever is owed, paced or not.
 
 So a copy that changes all the time is written a handful of times an hour
-(10 s, 60 s, 5 min, then every 10 min) instead of thousands. This is the rule
-the ModBee PLC uses for its RETAIN variables.
+(10 s, 60 s, 5 min, then every 10 min) instead of thousands.
 
 **What pacing costs.** A paced write may be minutes away, so nothing waits for
 it: QoS 1 and 2 messages to kept sessions go on the wire at once, and `hold()`
