@@ -98,7 +98,7 @@ bool MqttTlsAcceptContext::loadIdentity() {
     if (certOk != 1) { _lastError = "the certificate was refused"; return false; }
 
     BIO* keyBio = BIO_new_mem_buf(keyPem.data(), (int)keyPem.size());
-    EVP_PKEY* key = keyBio ? PEM_read_bio_PrivateKey(keyBio, nullptr, nullptr, nullptr) : nullptr;
+    EVP_PKEY* key = keyBio ? PEM_read_bio_PrivateKey(keyBio, nullptr, &mq_tls::refusePassword, nullptr) : nullptr;
     if (keyBio) BIO_free(keyBio);
     if (key == nullptr) { _lastError = "the private key would not parse"; return false; }
 

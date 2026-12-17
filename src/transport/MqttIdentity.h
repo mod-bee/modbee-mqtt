@@ -75,11 +75,20 @@ public:
     // controller keeps its identity in flash, or in a retained variable, which
     // is the caller's business and not this class's. load() and
     // certificatePem() are the whole interface there.
+    //
+    // A key protected by a password is refused - lastError() says so - and
+    // never asked for on a terminal: an unattended controller has nobody to
+    // type one.
 #if defined(MQTT_PLATFORM_HOST)
     bool loadFiles(const char* certificatePath, const char* keyPath);
+    // Each file written whole to <path>.tmp, flushed and renamed over <path>,
+    // so a crash leaves the old file or the new one. The key's file is created
+    // 0600 (owner only) from the start, never widened and narrowed after.
+    // False with lastError() set.
     bool saveFiles(const char* certificatePath, const char* keyPath) const;
 
-    // Load if it is there, otherwise make one and write it down. The ordinary
+    // Load if it is there, otherwise make one and write it down (a key file
+    // with a password is not replaced: false, lastError() says why). The ordinary
     // way to start on a runtime: the first boot mints an identity, every later
     // boot finds the same one, and the fingerprint does not move underneath
     // anybody.
@@ -111,7 +120,8 @@ private:
     std::string _certPem;
     std::string _keyPem;
     std::string _fingerprint;
-    std::string _lastError;
+    bool _keyHasPassword = false;    // loadFiles() met a key with a password
+    mutable std::string _lastError;   // saveFiles() is const and says why it failed
 };
 
 // The same fingerprint, computed from a certificate the caller did not make -

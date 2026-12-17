@@ -423,6 +423,11 @@ void* MqttTlsListener::createContext() {
             fail("the certificate at " + _certFile + " would not load");
             return nullptr;
         }
+#if !MQTT_TLS_ENGINE_WOLFSSL
+        // Never a prompt on the terminal for a key with a password (wolfSSL
+        // has none to give).
+        SSL_CTX_set_default_passwd_cb(ctx, &mq_tls::refusePassword);
+#endif
         if (SSL_CTX_use_PrivateKey_file(ctx, _keyFile.c_str(), SSL_FILETYPE_PEM) != 1) {
             fail("the private key at " + _keyFile + " would not load");
             return nullptr;
@@ -444,7 +449,7 @@ void* MqttTlsListener::createContext() {
         mq_tls::clearErrors();   // the end of the text, reported as "no start line"
 
         BIO* keyBio = BIO_new_mem_buf(_keyPem.data(), (int)_keyPem.size());
-        EVP_PKEY* key = keyBio ? PEM_read_bio_PrivateKey(keyBio, nullptr, nullptr, nullptr) : nullptr;
+        EVP_PKEY* key = keyBio ? PEM_read_bio_PrivateKey(keyBio, nullptr, &mq_tls::refusePassword, nullptr) : nullptr;
         if (keyBio) BIO_free(keyBio);
         if (!key) { fail("the private key would not parse"); return nullptr; }
 

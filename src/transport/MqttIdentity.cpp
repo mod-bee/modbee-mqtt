@@ -21,10 +21,23 @@
 #endif
 
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
-#if !defined(_WIN32)
+#if defined(MQTT_PLATFORM_HOST)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #include <sys/stat.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #endif
 #include "../MqttNoExcept.h"
 
@@ -495,8 +508,11 @@ bool MqttIdentity::load(const char* certificatePem, const char* keyPem) {
     _cert = cert;
 
     BIO* keyBio = BIO_new_mem_buf(keyPem, (int)strlen(keyPem));
-    EVP_PKEY* key = keyBio ? PEM_read_bio_PrivateKey(keyBio, nullptr, nullptr, nullptr) : nullptr;
+    mq_tls::KeyPassword password;
+    EVP_PKEY* key = keyBio ? PEM_read_bio_PrivateKey(keyBio, nullptr, &mq_tls::refusePassword, &password)
+                           : nullptr;
     if (keyBio) BIO_free(keyBio);
+    if (key == nullptr && password.asked) { clear(); mq_tls::clearErrors(); _lastError = mq_tls::kKeyHasPassword; return false; }
     if (key == nullptr) { clear(); return fail("the private key would not parse"); }
     _key = key;
 
@@ -514,6 +530,7 @@ bool MqttIdentity::load(const char* certificatePem, const char* keyPem) {
 
 bool MqttIdentity::loadFiles(const char* certificatePath, const char* keyPath) {
     mq_tls::ensureEngine();
+    _keyHasPassword = false;
     if (certificatePath == nullptr || keyPath == nullptr) {
         _lastError = "no certificate or key path was given";
         return false;
@@ -537,8 +554,17 @@ bool MqttIdentity::loadFiles(const char* certificatePath, const char* keyPath) {
         _lastError = std::string("cannot read ") + keyPath;
         return false;
     }
-    EVP_PKEY* key = PEM_read_PrivateKey(keyFile, nullptr, nullptr, nullptr);
+    // Never a prompt on the terminal: a key with a password fails, and says so.
+    mq_tls::KeyPassword password;
+    EVP_PKEY* key = PEM_read_PrivateKey(keyFile, nullptr, &mq_tls::refusePassword, &password);
     fclose(keyFile);
+    if (key == nullptr && password.asked) {
+        clear();
+        mq_tls::clearErrors();
+        _keyHasPassword = true;
+        _lastError = std::string(keyPath) + ": " + mq_tls::kKeyHasPassword;
+        return false;
+    }
     if (key == nullptr) { clear(); return fail("the private key would not parse"); }
     _key = key;
 
@@ -550,28 +576,99 @@ bool MqttIdentity::loadFiles(const char* certificatePath, const char* keyPath) {
     return capture();
 }
 
-bool MqttIdentity::saveFiles(const char* certificatePath, const char* keyPath) const {
-    if (!valid() || certificatePath == nullptr || keyPath == nullptr) return false;
+namespace {
 
-    FILE* certFile = fopen(certificatePath, "wb");
-    if (certFile == nullptr) return false;
-    const size_t certWritten = fwrite(_certPem.data(), 1, _certPem.size(), certFile);
-    fclose(certFile);
-    if (certWritten != _certPem.size()) return false;
-
-    FILE* keyFile = fopen(keyPath, "wb");
-    if (keyFile == nullptr) return false;
-    const size_t keyWritten = fwrite(_keyPem.data(), 1, _keyPem.size(), keyFile);
-    fclose(keyFile);
-    if (keyWritten != _keyPem.size()) return false;
-
-    // The key is readable by its owner and by nobody else. Not fatal where the
-    // platform has no such notion - a board with no file permissions still
-    // gets a key written - but on a runtime this is the difference between a
-    // private key and a published one.
-#if !defined(_WIN32)
-    chmod(keyPath, 0600);
+// <path> written whole: to <path>.tmp, created new with `mode` - so a key is
+// never readable by anybody else, not for a moment - flushed to the disk, and
+// renamed over <path>. After a crash the old file or the new one is there,
+// never part of either. False with `error` set.
+bool writeWhole(const std::string& path, const std::string& data, int mode, std::string& error) {
+    const std::string temporary = path + ".tmp";
+#if defined(_WIN32)
+    _unlink(temporary.c_str());
+    const int fd = _open(temporary.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+                         (mode & 0200) ? (_S_IREAD | _S_IWRITE) : _S_IREAD);
+#else
+    // A stale temporary, or a link somebody put there, is removed rather than
+    // written through: O_EXCL makes the file new, with this mode, or fails.
+    unlink(temporary.c_str());
+    const int fd = open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, (mode_t)mode);
 #endif
+    if (fd < 0) {
+        error = temporary + ": " + strerror(errno);
+        return false;
+    }
+    size_t written = 0;
+    bool ok = true;
+    while (ok && written < data.size()) {
+#if defined(_WIN32)
+        const int n = _write(fd, data.data() + written, (unsigned)(data.size() - written));
+#else
+        const ssize_t n = write(fd, data.data() + written, data.size() - written);
+        if (n < 0 && errno == EINTR) continue;
+#endif
+        if (n <= 0) ok = false;
+        else written += (size_t)n;
+    }
+#if defined(_WIN32)
+    ok = ok && _commit(fd) == 0;
+    const int saved = errno;
+    ok = _close(fd) == 0 && ok;
+#else
+    ok = ok && fsync(fd) == 0;
+    const int saved = errno;
+    ok = close(fd) == 0 && ok;
+#endif
+    if (!ok) {
+        error = temporary + ": " + strerror(saved ? saved : errno);
+        remove(temporary.c_str());
+        return false;
+    }
+#if defined(_WIN32)
+    if (!MoveFileExA(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        error = path + ": could not be replaced";
+        remove(temporary.c_str());
+        return false;
+    }
+#else
+    if (rename(temporary.c_str(), path.c_str()) != 0) {
+        error = path + ": " + strerror(errno);
+        remove(temporary.c_str());
+        return false;
+    }
+    // The rename itself reaches the disk with its directory.
+    const size_t slash = path.find_last_of('/');
+    const std::string directory = slash == std::string::npos ? "." : slash == 0 ? "/" : path.substr(0, slash);
+    const int dir = open(directory.c_str(), O_RDONLY | O_CLOEXEC);
+    if (dir >= 0) {
+        fsync(dir);
+        close(dir);
+    }
+#endif
+    return true;
+}
+
+}  // namespace
+
+bool MqttIdentity::saveFiles(const char* certificatePath, const char* keyPath) const {
+    if (!valid()) {
+        _lastError = "there is no identity to write";
+        return false;
+    }
+    if (certificatePath == nullptr || keyPath == nullptr) {
+        _lastError = "no certificate or key path was given";
+        return false;
+    }
+    // The key is readable by its owner and by nobody else, from the moment
+    // it is created: a file made with the default mode and narrowed after
+    // could be opened by another user in between. The certificate is public.
+    // The key goes first: should the certificate then fail, the pair on disk
+    // no longer matches, and loadFiles() says so rather than serving one.
+    std::string error;
+    if (!writeWhole(keyPath, _keyPem, 0600, error) || !writeWhole(certificatePath, _certPem, 0644, error)) {
+        _lastError = error;
+        return false;
+    }
     return true;
 }
 
@@ -581,6 +678,9 @@ bool MqttIdentity::loadOrGenerate(const char* certificatePath, const char* keyPa
         loadFiles(certificatePath, keyPath)) {
         return true;
     }
+    // A key someone protected with a password is theirs: not replaced by a
+    // new one, and not asked about - this fails, and lastError() says why.
+    if (_keyHasPassword) return false;
     if (!generate(validDays)) return false;
     if (certificatePath != nullptr && keyPath != nullptr) {
         // A generated identity that cannot be written down is still usable for

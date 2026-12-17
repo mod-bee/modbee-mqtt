@@ -429,7 +429,7 @@ bool mqttCertificateMatchesKey(const char* certificatePem, const char* keyPem,
     X509* cert = certBio ? PEM_read_bio_X509(certBio, nullptr, nullptr, nullptr) : nullptr;
     if (certBio) BIO_free(certBio);
     BIO* keyBio = BIO_new_mem_buf(keyPem, (int)strlen(keyPem));
-    EVP_PKEY* key = keyBio ? PEM_read_bio_PrivateKey(keyBio, nullptr, nullptr, nullptr) : nullptr;
+    EVP_PKEY* key = keyBio ? PEM_read_bio_PrivateKey(keyBio, nullptr, &mq_tls::refusePassword, nullptr) : nullptr;
     if (keyBio) BIO_free(keyBio);
     mq_tls::clearErrors();
 

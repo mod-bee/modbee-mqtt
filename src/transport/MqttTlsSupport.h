@@ -172,6 +172,25 @@ inline std::string engineError() {
     return std::string(buffer);
 }
 
+/** The password callback for every private key this library reads: it never
+ *  asks. Without one, OpenSSL's default reads a password from the terminal -
+ *  and a PLC runtime or a broker under a service manager would sit there,
+ *  waiting on a prompt nobody sees. A key protected by a password fails to
+ *  load instead; `asked` (when given) says that was the reason, so the error
+ *  can say so. Same signature as OpenSSL's pem_password_cb and wolfSSL's. */
+struct KeyPassword {
+    bool asked = false;
+};
+inline int refusePassword(char* buffer, int size, int writing, void* context) {
+    (void)buffer;
+    (void)size;
+    (void)writing;
+    if (context != nullptr) static_cast<KeyPassword*>(context)->asked = true;
+    return -1;
+}
+static const char* const kKeyHasPassword =
+    "the private key is protected by a password, which is not supported - store it without one";
+
 /** SHA-256 of a certificate's DER SubjectPublicKeyInfo, as 64 lowercase
  *  hexadecimal characters. Empty if there is no certificate.
  *

@@ -172,6 +172,11 @@ bool MqttTlsTransport::begin() {
     }
 
     if (!_certFile.empty()) {
+#if !MQTT_TLS_ENGINE_WOLFSSL
+        // Never a prompt on the terminal for a key with a password (wolfSSL
+        // has none to give).
+        SSL_CTX_set_default_passwd_cb((SSL_CTX*)_context, &mq_tls::refusePassword);
+#endif
         if (SSL_CTX_use_certificate_file((SSL_CTX*)_context, _certFile.c_str(), SSL_FILETYPE_PEM) != 1 ||
             SSL_CTX_use_PrivateKey_file((SSL_CTX*)_context, _keyFile.c_str(), SSL_FILETYPE_PEM) != 1 ||
             SSL_CTX_check_private_key((SSL_CTX*)_context) != 1) {

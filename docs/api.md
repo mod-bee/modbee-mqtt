@@ -1437,6 +1437,12 @@ system; on a board `load()` and `certificatePem()` are the whole interface, and
 where the identity is kept — flash, a retained variable — is the caller's
 business.
 
+`saveFiles` writes each file whole - to `<path>.tmp`, flushed, renamed over
+`<path>` - so a crash leaves the old file or the new one; the key's file is
+created `0600` from the start. A private key protected by a password is
+refused with that reason in `lastError()`, never asked for on a terminal, and
+`loadOrGenerate` does not replace such a key.
+
 `mqttKeyFingerprint(pem)` computes the same 64 characters for a certificate the
 caller did not make.
 
