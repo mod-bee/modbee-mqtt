@@ -144,7 +144,8 @@ bool MqttIdentity::capture() {
 //
 // The PEM it produces is then handed to load(), so everything after this point
 // - the handles, the fingerprint, valid() - is the same code on both engines
-// and cannot drift apart.
+// and cannot drift apart. reissue() makes its certificate with the same
+// function, for the key it reads back out of the identity's own PEM.
 
 namespace {
 
@@ -231,36 +232,19 @@ bool buildAltNames(const std::string& spec, std::string& der) {
     return der.size() <= CTC_MAX_ALT_SIZE;
 }
 
-}  // namespace
-
-bool MqttIdentity::generate(uint32_t validDays) {
-    mq_tls::ensureEngine();
-    clear();
-    _lastError.clear();
-
-    WC_RNG rng;
-    if (wc_InitRng(&rng) != 0) return fail("no randomness");
-
-    ecc_key key;
-    if (wc_ecc_init(&key) != 0) { wc_FreeRng(&rng); return fail("no key"); }
-
-    // P-256, for the reason in the header: about a second on an ESP32 where
-    // RSA-2048 is minutes, and minutes of a blocked scan is not a thing a PLC
-    // can do.
-    if (wc_ecc_make_key_ex(&rng, 32, &key, ECC_SECP256R1) != 0) {
-        wc_ecc_free(&key);
-        wc_FreeRng(&rng);
-        return fail("the key would not generate");
-    }
-
+// A self-signed certificate for `key`, as PEM - the one part generate() and
+// reissue() share, so a reissued certificate cannot drift from a generated
+// one. False with `error` set.
+bool makeCertificatePem(ecc_key& key, WC_RNG& rng, uint32_t validDays,
+                        const std::string& commonName, const std::string& altNames,
+                        std::string& pem, std::string& error) {
     Cert cert;
     if (wc_InitCert(&cert) != 0) {
-        wc_ecc_free(&key);
-        wc_FreeRng(&rng);
-        return fail("no certificate");
+        error = "no certificate";
+        return false;
     }
 
-    strncpy(cert.subject.commonName, _commonName.c_str(), CTC_NAME_SIZE - 1);
+    strncpy(cert.subject.commonName, commonName.c_str(), CTC_NAME_SIZE - 1);
     cert.subject.commonName[CTC_NAME_SIZE - 1] = '\0';
     strncpy(cert.subject.org, "ModBee", CTC_NAME_SIZE - 1);
     cert.subject.org[CTC_NAME_SIZE - 1] = '\0';
@@ -284,21 +268,22 @@ bool MqttIdentity::generate(uint32_t validDays) {
         // Names a verifying client may match. Without at least one, modern
         // clients refuse on hostname grounds alone - CN has not been consulted
         // for that since RFC 2818 was replaced.
-        std::string names = _altNames.empty() ? ("DNS:" + _commonName) : _altNames;
+        std::string names = altNames.empty() ? ("DNS:" + commonName) : altNames;
         std::string der;
         ok = buildAltNames(names, der);
         if (ok) {
             memcpy(cert.altNames, der.data(), der.size());
             cert.altNamesSz = (int)der.size();
         } else {
-            _lastError = "the subject alternative names could not be encoded: " + names;
+            error = "the subject alternative names could not be encoded: " + names;
         }
     }
 
     if (ok) {
         // A random serial, positive per RFC 5280. Two devices generating in
         // the same second must not present the same one to something that
-        // caches by issuer and serial.
+        // caches by issuer and serial - nor one device its old certificate
+        // and its reissued one.
         ok = wc_RNG_GenerateBlock(&rng, cert.serial, 16) == 0;
         // Positive (top bit clear) AND never a leading zero byte. With only
         // the 0x7F mask, one serial in 256 started 0x00 with the next byte
@@ -310,9 +295,6 @@ bool MqttIdentity::generate(uint32_t validDays) {
         cert.serialSz = 16;
     }
 
-    std::string certPem;
-    std::string keyPem;
-
     if (ok) {
         unsigned char der[4096];
         const int bodySz = wc_MakeCert(&cert, der, (word32)sizeof der, nullptr, &key, &rng);
@@ -322,15 +304,55 @@ bool MqttIdentity::generate(uint32_t validDays) {
                                           (word32)sizeof der, nullptr, &key, &rng);
             ok = derSz > 0;
             if (ok) {
-                unsigned char pem[8192];
-                const int pemSz = wc_DerToPem(der, (word32)derSz, pem,
-                                              (word32)sizeof pem, CERT_TYPE);
+                unsigned char text[8192];
+                const int pemSz = wc_DerToPem(der, (word32)derSz, text,
+                                              (word32)sizeof text, CERT_TYPE);
                 ok = pemSz > 0;
-                if (ok) certPem.assign((const char*)pem, (size_t)pemSz);
+                if (ok) pem.assign((const char*)text, (size_t)pemSz);
             }
         }
-        if (!ok && _lastError.empty()) _lastError = "the certificate would not be made";
+        if (!ok && error.empty()) error = "the certificate would not be made";
     }
+
+    return ok;
+}
+
+// Key material off the stack once it is used. A plain memset before a buffer
+// goes out of scope may be removed as a dead store; through a volatile
+// pointer it may not.
+void wipe(void* data, size_t length) {
+    volatile unsigned char* p = (volatile unsigned char*)data;
+    while (length--) *p++ = 0;
+}
+
+}  // namespace
+
+bool MqttIdentity::generate(uint32_t validDays) {
+    mq_tls::ensureEngine();
+    clear();
+    _lastError.clear();
+
+    WC_RNG rng;
+    if (wc_InitRng(&rng) != 0) return fail("no randomness");
+
+    ecc_key key;
+    if (wc_ecc_init(&key) != 0) { wc_FreeRng(&rng); return fail("no key"); }
+
+    // P-256, for the reason in the header: about a second on an ESP32 where
+    // RSA-2048 is minutes, and minutes of a blocked scan is not a thing a PLC
+    // can do.
+    if (wc_ecc_make_key_ex(&rng, 32, &key, ECC_SECP256R1) != 0) {
+        wc_ecc_free(&key);
+        wc_FreeRng(&rng);
+        return fail("the key would not generate");
+    }
+
+    std::string certPem;
+    std::string keyPem;
+    std::string error;
+
+    bool ok = makeCertificatePem(key, rng, validDays, _commonName, _altNames, certPem, error);
+    if (!ok) _lastError = error;
 
     if (ok) {
         // PKCS#8 rather than SEC1, because that is what every other tool hands
@@ -360,6 +382,71 @@ bool MqttIdentity::generate(uint32_t validDays) {
     return load(certPem.c_str(), keyPem.c_str());
 }
 
+bool MqttIdentity::reissue(uint32_t validDays) {
+    mq_tls::ensureEngine();
+    if (!valid()) {
+        _lastError = "there is no identity to reissue - load or generate one first";
+        return false;
+    }
+    _lastError.clear();
+
+    // wolfCrypt signs with an ecc_key, not with the EVP_PKEY the identity
+    // holds, so the key is read back out of its own PEM: PKCS#8 as written
+    // here, or SEC1 ("EC PRIVATE KEY") as other tools write it - the decoder
+    // takes both.
+    unsigned char der[1024];
+    const int derSz = wc_KeyPemToDer((const unsigned char*)_keyPem.data(), (int)_keyPem.size(),
+                                     der, (int)sizeof der, nullptr);
+    if (derSz <= 0) {
+        wipe(der, sizeof der);
+        _lastError = "the private key would not decode";
+        return false;
+    }
+
+    ecc_key key;
+    if (wc_ecc_init(&key) != 0) {
+        wipe(der, sizeof der);
+        return fail("no key");
+    }
+    word32 at = 0;
+    const int decoded = wc_EccPrivateKeyDecode(der, &at, &key, (word32)derSz);
+    wipe(der, sizeof der);
+    if (decoded != 0) {
+        wc_ecc_free(&key);
+        _lastError = "only an EC key can be reissued with wolfSSL";
+        return false;
+    }
+    // A key written without its public half (SEC1 allows that) has it
+    // computed, because the certificate carries the public key.
+    if (key.type == ECC_PRIVATEKEY_ONLY && wc_ecc_make_pub(&key, nullptr) != 0) {
+        wc_ecc_free(&key);
+        _lastError = "the public key would not be derived from the private key";
+        return false;
+    }
+
+    WC_RNG rng;
+    if (wc_InitRng(&rng) != 0) {
+        wc_ecc_free(&key);
+        return fail("no randomness");
+    }
+
+    std::string certPem;
+    std::string error;
+    const bool made = makeCertificatePem(key, rng, validDays, _commonName, _altNames, certPem, error);
+    wc_ecc_free(&key);
+    wc_FreeRng(&rng);
+    if (!made) {
+        _lastError = error;
+        return false;
+    }
+
+    BIO* bio = BIO_new_mem_buf(certPem.c_str(), (int)certPem.size());
+    X509* cert = bio ? PEM_read_bio_X509(bio, nullptr, nullptr, nullptr) : nullptr;
+    if (bio) BIO_free(bio);
+    if (cert == nullptr) return fail("the new certificate would not parse");
+    return adopt(cert);
+}
+
 #else  // MQTT_TLS_ENGINE_OPENSSL
 
 namespace {
@@ -380,6 +467,110 @@ bool addExtension(X509* cert, int nid, const char* value) {
     const int added = X509_add_ext(cert, extension, -1);
     X509_EXTENSION_free(extension);
     return added == 1;
+}
+
+// A self-signed certificate for `key` - the one part generate() and reissue()
+// share, so a reissued certificate cannot drift from a generated one. Null
+// with `error` naming the step that failed; the engine's own words are still
+// on its error queue for fail() to add.
+X509* makeCertificate(EVP_PKEY* key, uint32_t validDays, const std::string& commonName,
+                      const std::string& altNames, const char*& error) {
+    X509* cert = X509_new();
+    if (cert == nullptr) { error = "no certificate"; return nullptr; }
+
+    // Version 3. The number stored is one less than the name, which is an
+    // ASN.1 convention rather than an off-by-one.
+    X509_set_version(cert, 2);
+
+    // A random serial. Two devices that generate on the same second must not
+    // present the same serial to something that caches by issuer and serial -
+    // nor one device its old certificate and its reissued one.
+    {
+        unsigned char bytes[16];
+        if (RAND_bytes(bytes, (int)sizeof bytes) != 1) { X509_free(cert); error = "no randomness"; return nullptr; }
+        bytes[0] &= 0x7F;                       // positive, per RFC 5280
+        BIGNUM* serial = BN_bin2bn(bytes, (int)sizeof bytes, nullptr);
+        if (serial == nullptr) { X509_free(cert); error = "no serial"; return nullptr; }
+        BN_to_ASN1_INTEGER(serial, X509_get_serialNumber(cert));
+        BN_free(serial);
+    }
+
+    // Valid from yesterday. A controller whose clock has not been set yet, or
+    // whose clock is a few hours out, must not be holding a certificate that
+    // is not valid quite yet - which looks identical to an attack and is
+    // impossible to diagnose from the client's end.
+    if (X509_gmtime_adj(X509_getm_notBefore(cert), -24L * 60L * 60L) == nullptr ||
+        X509_gmtime_adj(X509_getm_notAfter(cert),
+                        (long)validDays * 24L * 60L * 60L) == nullptr) {
+        X509_free(cert);
+        error = "the validity period would not be set";
+        return nullptr;
+    }
+
+    if (X509_set_pubkey(cert, key) != 1) {
+        X509_free(cert);
+        error = "the public key would not attach";
+        return nullptr;
+    }
+
+    // A name of its own, set as the subject: OpenSSL 4 hands out the
+    // certificate's own one read-only.
+    X509_NAME* name = X509_NAME_new();
+    if (name == nullptr ||
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                   (const unsigned char*)commonName.c_str(),
+                                   -1, -1, 0) != 1) {
+        X509_NAME_free(name);
+        X509_free(cert);
+        error = "the common name would not be set";
+        return nullptr;
+    }
+    X509_NAME_add_entry_by_txt(name, "O", MBSTRING_ASC,
+                               (const unsigned char*)"ModBee", -1, -1, 0);
+
+    // Self-signed: the issuer IS the subject.
+    const bool named = X509_set_subject_name(cert, name) == 1 && X509_set_issuer_name(cert, name) == 1;
+    X509_NAME_free(name);
+    if (!named) {
+        X509_free(cert);
+        error = "the subject and issuer would not be set";
+        return nullptr;
+    }
+
+    // CA:TRUE because this certificate is also the only trust anchor there is.
+    // A client that would rather validate a chain than pin a key loads this
+    // very file as its CA, and an end-entity certificate cannot be loaded that
+    // way.
+    if (!addExtension(cert, NID_basic_constraints, "critical,CA:TRUE") ||
+        !addExtension(cert, NID_key_usage,
+                      "critical,digitalSignature,keyEncipherment,keyCertSign") ||
+        !addExtension(cert, NID_ext_key_usage, "serverAuth,clientAuth") ||
+        !addExtension(cert, NID_subject_key_identifier, "hash")) {
+        X509_free(cert);
+        error = "a certificate extension would not be added";
+        return nullptr;
+    }
+
+    // Names a verifying client may match. Without at least one, modern clients
+    // refuse on hostname grounds alone - CN has not been consulted for that
+    // since RFC 2818 was replaced - so the common name is repeated here as a
+    // DNS name when the caller named nothing else.
+    {
+        std::string alt = altNames;
+        if (alt.empty()) alt = "DNS:" + commonName;
+        if (!addExtension(cert, NID_subject_alt_name, alt.c_str())) {
+            X509_free(cert);
+            error = "the subject alternative names would not be added";
+            return nullptr;
+        }
+    }
+
+    if (X509_sign(cert, key, EVP_sha256()) == 0) {
+        X509_free(cert);
+        error = "the certificate would not sign";
+        return nullptr;
+    }
+    return cert;
 }
 
 }  // namespace
@@ -403,87 +594,30 @@ bool MqttIdentity::generate(uint32_t validDays) {
     _key = key;
 
     // --- the certificate ---------------------------------------------------
-    X509* cert = X509_new();
-    if (cert == nullptr) { clear(); return fail("no certificate"); }
+    const char* error = nullptr;
+    X509* cert = makeCertificate(key, validDays, _commonName, _altNames, error);
+    if (cert == nullptr) {
+        const bool failed = fail(error);
+        clear();
+        return failed;
+    }
     _cert = cert;
 
-    // Version 3. The number stored is one less than the name, which is an
-    // ASN.1 convention rather than an off-by-one.
-    X509_set_version(cert, 2);
-
-    // A random serial. Two devices that generate on the same second must not
-    // present the same serial to something that caches by issuer and serial.
-    {
-        unsigned char bytes[16];
-        if (RAND_bytes(bytes, (int)sizeof bytes) != 1) { clear(); return fail("no randomness"); }
-        bytes[0] &= 0x7F;                       // positive, per RFC 5280
-        BIGNUM* serial = BN_bin2bn(bytes, (int)sizeof bytes, nullptr);
-        if (serial == nullptr) { clear(); return fail("no serial"); }
-        BN_to_ASN1_INTEGER(serial, X509_get_serialNumber(cert));
-        BN_free(serial);
-    }
-
-    // Valid from yesterday. A controller whose clock has not been set yet, or
-    // whose clock is a few hours out, must not be holding a certificate that
-    // is not valid quite yet - which looks identical to an attack and is
-    // impossible to diagnose from the client's end.
-    if (X509_gmtime_adj(X509_getm_notBefore(cert), -24L * 60L * 60L) == nullptr ||
-        X509_gmtime_adj(X509_getm_notAfter(cert),
-                        (long)validDays * 24L * 60L * 60L) == nullptr) {
-        clear();
-        return fail("the validity period would not be set");
-    }
-
-    if (X509_set_pubkey(cert, key) != 1) { clear(); return fail("the public key would not attach"); }
-
-    // A name of its own, set as the subject: OpenSSL 4 hands out the
-    // certificate's own one read-only.
-    X509_NAME* name = X509_NAME_new();
-    if (name == nullptr ||
-        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                                   (const unsigned char*)_commonName.c_str(),
-                                   -1, -1, 0) != 1) {
-        X509_NAME_free(name);
-        clear();
-        return fail("the common name would not be set");
-    }
-    X509_NAME_add_entry_by_txt(name, "O", MBSTRING_ASC,
-                               (const unsigned char*)"ModBee", -1, -1, 0);
-
-    // Self-signed: the issuer IS the subject.
-    const bool named = X509_set_subject_name(cert, name) == 1 && X509_set_issuer_name(cert, name) == 1;
-    X509_NAME_free(name);
-    if (!named) { clear(); return fail("the subject and issuer would not be set"); }
-
-    // CA:TRUE because this certificate is also the only trust anchor there is.
-    // A client that would rather validate a chain than pin a key loads this
-    // very file as its CA, and an end-entity certificate cannot be loaded that
-    // way.
-    if (!addExtension(cert, NID_basic_constraints, "critical,CA:TRUE") ||
-        !addExtension(cert, NID_key_usage,
-                      "critical,digitalSignature,keyEncipherment,keyCertSign") ||
-        !addExtension(cert, NID_ext_key_usage, "serverAuth,clientAuth") ||
-        !addExtension(cert, NID_subject_key_identifier, "hash")) {
-        clear();
-        return fail("a certificate extension would not be added");
-    }
-
-    // Names a verifying client may match. Without at least one, modern clients
-    // refuse on hostname grounds alone - CN has not been consulted for that
-    // since RFC 2818 was replaced - so the common name is repeated here as a
-    // DNS name when the caller named nothing else.
-    {
-        std::string alt = _altNames;
-        if (alt.empty()) alt = "DNS:" + _commonName;
-        if (!addExtension(cert, NID_subject_alt_name, alt.c_str())) {
-            clear();
-            return fail("the subject alternative names would not be added");
-        }
-    }
-
-    if (X509_sign(cert, key, EVP_sha256()) == 0) { clear(); return fail("the certificate would not sign"); }
-
     return capture();
+}
+
+bool MqttIdentity::reissue(uint32_t validDays) {
+    mq_tls::ensureEngine();
+    if (!valid()) {
+        _lastError = "there is no identity to reissue - load or generate one first";
+        return false;
+    }
+    _lastError.clear();
+
+    const char* error = nullptr;
+    X509* cert = makeCertificate((EVP_PKEY*)_key, validDays, _commonName, _altNames, error);
+    if (cert == nullptr) return fail(error);
+    return adopt(cert);
 }
 
 #endif // MQTT_TLS_ENGINE_WOLFSSL
@@ -520,6 +654,35 @@ bool MqttIdentity::load(const char* certificatePem, const char* keyPem) {
     }
 
     return capture();
+}
+
+bool MqttIdentity::adopt(void* certificate) {
+    X509* cert = (X509*)certificate;
+
+    // The same check load() makes. A certificate for another key would serve
+    // a handshake no client can finish, and the fingerprint would move.
+    if (!mq_tls::keyMatchesCertificate(cert, (EVP_PKEY*)_key)) {
+        X509_free(cert);
+        return fail("the new certificate does not match the key");
+    }
+
+    // The old one stays until the new one is written out: a reissue that
+    // fails leaves the identity as it was, still serving.
+    void* const old = _cert;
+    const std::string oldCertPem = _certPem;
+    const std::string oldKeyPem = _keyPem;
+    const std::string oldFingerprint = _fingerprint;
+    _cert = cert;
+    if (!capture()) {
+        X509_free(cert);
+        _cert = old;
+        _certPem = oldCertPem;
+        _keyPem = oldKeyPem;
+        _fingerprint = oldFingerprint;
+        return false;
+    }
+    X509_free((X509*)old);
+    return true;
 }
 
 #if defined(MQTT_PLATFORM_HOST)

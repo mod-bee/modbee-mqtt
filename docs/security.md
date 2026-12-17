@@ -357,7 +357,9 @@ broker.addListener(secure);
 
 `identity.fingerprint()` is what clients pin against. `loadOrGenerate` mints one
 on the first start and finds the same one every start after, so the number
-somebody wrote down stays true.
+somebody wrote down stays true. When the device's addresses or name change,
+`reissue()` makes a certificate with the new names for the same key, so the
+pinned fingerprint still holds ([api.md](api.md#mqttidentity)).
 
 ### Three ways to hold a certificate, and self-signed is the default not the ceiling
 

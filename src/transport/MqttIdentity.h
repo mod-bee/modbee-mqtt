@@ -46,7 +46,8 @@ public:
     MqttIdentity& operator=(const MqttIdentity&) = delete;
 
     // The name the certificate carries, and the names a verifying client may
-    // match against it. Both are optional; call them before generate().
+    // match against it. Both are optional; call them before generate() or
+    // reissue().
     //
     // Alternative names are given in OpenSSL's own spelling so there is no
     // half-guessing about whether something is a host name or an address:
@@ -58,6 +59,25 @@ public:
     // alternative is a controller that stops being able to talk to itself on a
     // date nobody has in a diary.
     bool generate(uint32_t validDays = 3650);
+
+    // A new certificate for the key already held - loaded or generated - with
+    // the names set now, a new random serial, and the same extensions and
+    // validity rules as generate().
+    //
+    // WHY NOT generate() AGAIN. A device whose addresses or name change needs
+    // a certificate that carries the new ones, but every client that pinned
+    // it pinned the KEY: generate() makes a new key, the fingerprint moves,
+    // and they all stop connecting. reissue() keeps the key, so fingerprint()
+    // is the same afterwards and only certificatePem() changes.
+    //
+    // Nothing held is lost on a failure: with no identity, or if the new
+    // certificate cannot be made, it returns false with lastError() set and
+    // the old certificate is still the one served. Writing the new one down
+    // (saveFiles(), or wherever the caller keeps it) is the caller's to do.
+    //
+    // wolfSSL makes certificates for an EC key only; an RSA key loaded from
+    // elsewhere is refused there, with that reason.
+    bool reissue(uint32_t validDays = 3650);
 
     // Take an identity that already exists, from PEM text or from files. Both
     // forms exist because where the identity is kept is the caller's business:
@@ -106,6 +126,10 @@ private:
     void clear();
     bool fail(const char* what);
     bool capture();            // PEM text and fingerprint, from the loaded pair
+    // reissue()'s last step: `certificate` (an X509*, owned from here on) in
+    // place of the one held, which is kept until the new one has been checked
+    // against the key and written out as PEM.
+    bool adopt(void* certificate);
 
     void* _key = nullptr;      // EVP_PKEY*
     void* _cert = nullptr;     // X509*

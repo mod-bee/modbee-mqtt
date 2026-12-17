@@ -1443,6 +1443,22 @@ created `0600` from the start. A private key protected by a password is
 refused with that reason in `lastError()`, never asked for on a terminal, and
 `loadOrGenerate` does not replace such a key.
 
+`reissue()` makes a new certificate for the key already held - loaded or
+generated - with the names set now (`setCommonName`, `setSubjectAltNames`), a
+new random serial, and the same extensions and validity as `generate()`. It is
+for a device whose addresses or name change: `generate()` would make a new
+key, move the fingerprint and break every client that pinned it, where after
+`reissue()` `fingerprint()` is the same and only `certificatePem()` changes.
+With no identity, or when the certificate cannot be made, it returns false with
+`lastError()` set and the old certificate is kept. Writing the new one down is
+the caller's (`saveFiles`, or wherever it keeps it). On wolfSSL it takes an EC
+key only.
+
+```cpp
+identity.setSubjectAltNames("DNS:device-01,IP:10.0.0.11");   // the address moved
+if (identity.reissue()) identity.saveFiles(certificatePath, keyPath);
+```
+
 `mqttKeyFingerprint(pem)` computes the same 64 characters for a certificate the
 caller did not make.
 

@@ -11,6 +11,18 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Added
+
+- **`MqttIdentity::reissue(validDays = 3650)`**: a new self-signed certificate for the key the identity already
+  holds, loaded or generated - the names set now (`setCommonName`, `setSubjectAltNames`), a new random serial, and
+  the same extensions and validity rules as `generate()`, which it shares the certificate-making code with on both
+  engines. For a device whose addresses or name change: `fingerprint()` (of the key) stays the same, so clients that
+  pinned it keep connecting, and only `certificatePem()` changes. With no identity, or when the certificate cannot be
+  made, it returns false with `lastError()` set and the old certificate is kept. On wolfSSL it takes an EC key
+  (PKCS#8 or SEC1); an RSA key is refused with that reason. test/identity_tests: the fingerprint kept, a new PEM and
+  serial, the new names in and the old ones out, after `load()` (PKCS#8 and SEC1) and `loadFiles()`, refused with no
+  identity, a failed reissue keeping the old certificate.
+
 ## [0.1.31]
 
 The licence is plain AGPL-3.0-only.
