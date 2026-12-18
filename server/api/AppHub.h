@@ -417,6 +417,7 @@ private:
     void pushAhead(Group& group, uint64_t id, uint64_t disk);
     std::pair<uint64_t, uint64_t> popAhead(Group& group);   // its oldest read ahead: id, disk
     void wantReadAhead(Group& group);            // the timer to read ahead, when it is worth it
+    void trimToAllowance(Group& group);          // over its disk allowance, its oldest read back: they go
     void droppedOldest(Group& group, uint64_t n);
     void refill(std::unique_lock<std::mutex>& guard);   // the timer: what was promoted, read back
     bool _refillWanted = false;                  // under _lock

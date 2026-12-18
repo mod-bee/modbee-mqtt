@@ -680,6 +680,24 @@ void AppHub::wantReadAhead(Group& group) {
     }
 }
 
+// OVER ITS ALLOWANCE ONLY UNTIL THE TIMER HAS ITS OLDEST: keep() could not
+// drop what the file had not given back yet (a slow writer, a burst), and
+// took what came meanwhile. Read back now, they go here - not only with the
+// group's next message, which may not come for a long time.
+void AppHub::trimToAllowance(Group& group) {
+    if (!canSpill(group) || group.onDisk() == 0) return;
+    const uint64_t limit = diskLimitOf(group);
+    uint64_t names = 0, allNames = 0;
+    _store->namesBytes(group.name, group.connection, nullptr, names, allNames);
+    uint64_t dropped = 0;
+    while (group.onDisk() != 0 && group.diskBytes + names > limit && group.ahead.size() != group.promoted) {
+        if (!dropOldestInMemory(group)) dropOldestOnDisk(group);
+        dropped++;
+        promote(group);
+    }
+    if (dropped) droppedOldest(group, dropped);
+}
+
 bool AppHub::dropOldestInMemory(Group& group) {
     // Each queue is in the order taken: the oldest of their fronts. Sent and
     // not acknowledged stays - its member has it.
@@ -867,6 +885,7 @@ void AppHub::refill(std::unique_lock<std::mutex>& guard) {
             if (group.pastCount == 0) group.pastBytes = 0;
         }
         promote(group);
+        trimToAllowance(group);
     }
     if (lost) {
         diagnostics::warning("messages", "consumer groups: %llu message(s) kept on disk could not be read back\n",

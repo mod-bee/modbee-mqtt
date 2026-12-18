@@ -18,6 +18,7 @@
 // own queue (Authority::Shard), so a shard never waits on the API, and the API
 // never touches a broker.
 
+#include <cstdint>
 #include <memory>
 #include <functional>
 #include <string>

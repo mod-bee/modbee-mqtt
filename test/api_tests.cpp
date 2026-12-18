@@ -2951,12 +2951,18 @@ void spillBoundedWhileHeld() {
         measured = measured && writerWork(after);
         std::error_code ignored;
         largest = std::max<uint64_t>(largest, (uint64_t)fs::file_size(file, ignored));
-        for (const AppGroupInfo& g : hub.groups()) {
-            if (g.group == "held") {
-                diskBytes = g.diskBytes;
-                diskLimit = g.diskLimit;
-                dropped = g.droppedOldest;
+        // Over its allowance only until the timer has read its oldest back
+        // (a slow writer's commits came after the last messages): a moment.
+        for (int i = 0; i < 100; i++) {
+            for (const AppGroupInfo& g : hub.groups()) {
+                if (g.group == "held") {
+                    diskBytes = g.diskBytes;
+                    diskLimit = g.diskLimit;
+                    dropped = g.droppedOldest;
+                }
             }
+            if (diskBytes <= diskLimit) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         held = holder.got.load();
         names = tables("SELECT count(*) FROM names");
