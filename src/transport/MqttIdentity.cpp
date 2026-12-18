@@ -687,6 +687,26 @@ bool MqttIdentity::adopt(void* certificate) {
 
 #if defined(MQTT_PLATFORM_HOST)
 
+namespace {
+
+// A whole file into `out`; false if it cannot be read. The PEM is then parsed
+// from memory: OpenSSL's FILE* readers take a FILE* of the program's C
+// runtime, and a Windows OpenSSL DLL built against another one stops the
+// process ("OPENSSL_Uplink: no OPENSSL_Applink").
+bool readWhole(const char* path, std::string& out) {
+    FILE* file = fopen(path, "rb");
+    if (file == nullptr) return false;
+    out.clear();
+    char chunk[4096];
+    size_t got;
+    while ((got = fread(chunk, 1, sizeof chunk, file)) > 0) out.append(chunk, got);
+    const bool failed = ferror(file) != 0;
+    fclose(file);
+    return !failed;
+}
+
+} // namespace
+
 bool MqttIdentity::loadFiles(const char* certificatePath, const char* keyPath) {
     mq_tls::ensureEngine();
     _keyHasPassword = false;
@@ -697,26 +717,28 @@ bool MqttIdentity::loadFiles(const char* certificatePath, const char* keyPath) {
     clear();
     _lastError.clear();
 
-    FILE* certFile = fopen(certificatePath, "rb");
-    if (certFile == nullptr) {
+    std::string text;
+    if (!readWhole(certificatePath, text)) {
         _lastError = std::string("cannot read ") + certificatePath;
         return false;
     }
-    X509* cert = PEM_read_X509(certFile, nullptr, nullptr, nullptr);
-    fclose(certFile);
+    BIO* certBio = BIO_new_mem_buf(text.data(), (int)text.size());
+    X509* cert = certBio ? PEM_read_bio_X509(certBio, nullptr, nullptr, nullptr) : nullptr;
+    if (certBio) BIO_free(certBio);
     if (cert == nullptr) return fail("the certificate would not parse");
     _cert = cert;
 
-    FILE* keyFile = fopen(keyPath, "rb");
-    if (keyFile == nullptr) {
+    if (!readWhole(keyPath, text)) {
         clear();
         _lastError = std::string("cannot read ") + keyPath;
         return false;
     }
     // Never a prompt on the terminal: a key with a password fails, and says so.
     mq_tls::KeyPassword password;
-    EVP_PKEY* key = PEM_read_PrivateKey(keyFile, nullptr, &mq_tls::refusePassword, &password);
-    fclose(keyFile);
+    BIO* keyBio = BIO_new_mem_buf(text.data(), (int)text.size());
+    EVP_PKEY* key = keyBio ? PEM_read_bio_PrivateKey(keyBio, nullptr, &mq_tls::refusePassword, &password)
+                           : nullptr;
+    if (keyBio) BIO_free(keyBio);
     if (key == nullptr && password.asked) {
         clear();
         mq_tls::clearErrors();

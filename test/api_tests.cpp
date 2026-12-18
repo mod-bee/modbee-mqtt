@@ -2985,9 +2985,10 @@ void spillBoundedWhileHeld() {
     // What a commit adds before the next one drops as much: a second of
     // messages here (write-batch-ms), about 300 bytes each on disk - two
     // under a sanitizer, whose writer is several times slower, and on
-    // Windows, whose flush to the disk is: a slower writer's commit carries
-    // more before the oldest go (5.40 MB here on a CI machine, for 5.14).
-#if defined(MODBEE_TEST_ASAN) || defined(_WIN32)
+    // Windows and macOS, whose flush to the disk is: a slower writer's commit
+    // carries more before the oldest go (5.40 MB on a Windows CI machine and
+    // 5.16 MB on a macOS one, for 5.14).
+#if defined(MODBEE_TEST_ASAN) || defined(_WIN32) || defined(__APPLE__)
     const uint64_t kCommits = 2;
 #else
     const uint64_t kCommits = 1;
