@@ -11,6 +11,28 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.33]
+
+The server runs on macOS, and the release publishes it for Apple silicon and Intel Macs. On Windows, loading a
+certificate and key from files no longer stops the program.
+
+### Added
+
+- **The server on macOS**: `modbee-mqtt-<version>-macos-arm64` and `-macos-x86_64`, static builds for macOS 12
+  and later, with Kafka and the Application API, signed ad hoc. The readiness set the shards wait on uses kqueue
+  on macOS and the BSDs (epoll on Linux, wepoll on Windows), and the shard threads carry their names there too.
+  CI builds and tests both on every push.
+
+### Fixed
+
+- **`MqttIdentity::loadFiles` on Windows**: it read the PEM files through OpenSSL with the program's own `FILE*`,
+  which a separately built OpenSSL DLL cannot use - the program stopped with "OPENSSL_Uplink: no OPENSSL_Applink".
+  Each file is now read whole and parsed from memory, on every system.
+- **A consumer group over its disk allowance** - while its oldest on disk were not read back yet, it takes what
+  comes meanwhile - goes back within it when the timer reads them back, not only when its next message comes.
+- The server builds where `<cstdint>` is not included by another header (`server/api/ApiServer.h`), and with
+  `-Werror` where glibc does not trim (`modbee-mqtt serve`); the tests build with MSVC's `<windows.h>`.
+
 ## [0.1.32]
 
 `MqttIdentity` makes a new certificate for the key it already holds, so a device whose addresses or name change
@@ -1882,7 +1904,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.32...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.33...HEAD
+[0.1.33]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.32...v0.1.33
 [0.1.32]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.31...v0.1.32
 [0.1.31]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.30...v0.1.31
 [0.1.30]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.29...v0.1.30

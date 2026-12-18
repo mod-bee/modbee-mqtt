@@ -30,7 +30,7 @@ claiming it.
 
 ## Running a server
 
-The broker as a server on Linux or Windows, one broker per CPU core, with a
+The broker as a server on Linux, Windows or macOS, one broker per CPU core, with a
 pass-through pipe to Apache Kafka. Published as a Docker image, and as
 downloads that `modbee-mqtt service install` runs as a service on Linux or
 Windows; none of it is part of the Arduino library.
@@ -38,7 +38,7 @@ Windows; none of it is part of the Arduino library.
 | | |
 | --- | --- |
 | [docker.md](docker.md) | **Running it**: one command, a stack with a Let's Encrypt certificate, or that stack with Kafka included |
-| [releases.md](releases.md) | **Downloads**: `.deb`, `.rpm`, and `modbee-mqtt` for any Linux or Windows, ready to run - installing it, and checking a download is genuine |
+| [releases.md](releases.md) | **Downloads**: `.deb`, `.rpm`, and `modbee-mqtt` for any Linux, Windows or macOS, ready to run - installing it, and checking a download is genuine |
 | [windows.md](windows.md) | **On Windows**: `modbee-mqtt.exe service install` and `modbee-mqtt.exe admin`, and it is running |
 | [kafka.md](kafka.md) | `modbee.yaml`, and the Kafka pipe: MQTT to Kafka and back, untouched, and exactly what an acknowledgement means |
 | [app-api.md](app-api.md) | The Application API: your application talks to the server over gRPC - every device's messages, connections to other brokers or over Kafka, Sparkplug B decoded, administration - and decides who may log in |

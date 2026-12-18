@@ -10,6 +10,7 @@ and the Docker image is published under the same version.
 | **RHEL, Rocky, Alma, Fedora** | `modbee-mqtt-<version>-1.x86_64.rpm` | `modbee-mqtt-<version>-1.aarch64.rpm` |
 | **Any Linux**: one file, nothing to install | `modbee-mqtt-<version>-linux-x86_64` | `modbee-mqtt-<version>-linux-arm64` |
 | **Windows**: one file, also a Windows service | `modbee-mqtt-<version>-windows-x86_64.exe` | |
+| **macOS 12 or later**: one file | `modbee-mqtt-<version>-macos-x86_64` (Intel) | `modbee-mqtt-<version>-macos-arm64` (Apple silicon) |
 | **Docker** ([docker.md](docker.md)) | `ghcr.io/mod-bee/modbee-mqtt:<version>` | the same tag |
 
 Beside them: `*.cdx.json`, each binary's SBOM (CycloneDX) - every library
@@ -44,6 +45,18 @@ sudo install modbee-mqtt-0.1.18-linux-x86_64 /usr/local/bin/modbee-mqtt     # an
 
 On Windows, rename `modbee-mqtt-0.1.18-windows-x86_64.exe` to `modbee-mqtt.exe` and put
 it where it is to live ([windows.md](windows.md)).
+
+On macOS the binary is signed ad hoc, not by a registered developer, so a copy a
+browser downloaded is quarantined until that mark is taken off; then it runs
+with `serve` like on any system (`service` is Linux and Windows only - run it
+from launchd, or by hand, for now):
+
+```sh
+xattr -d com.apple.quarantine modbee-mqtt-0.1.33-macos-arm64
+sudo install modbee-mqtt-0.1.33-macos-arm64 /usr/local/bin/modbee-mqtt
+modbee-mqtt admin --data ~/modbee-mqtt    # the admin login: asks for its password
+modbee-mqtt serve --data ~/modbee-mqtt
+```
 
 Then the same two commands everywhere (Windows: in an Administrator prompt,
 without `sudo`):

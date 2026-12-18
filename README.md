@@ -10,7 +10,7 @@ not start. Those two constraints shaped everything else in it.
 
 ```
  library:  esp32 · esp8266 · mbed (Portenta, Opta, Nano 33) · rp2040 · stm32 · Linux · macOS
- server:   Linux (x86-64, ARM64) and Windows (x86-64), as a download or a Docker image
+ server:   Linux (x86-64, ARM64), Windows (x86-64) and macOS (Apple silicon, Intel), as a download or a Docker image
 ```
 
 ---
@@ -44,9 +44,9 @@ on Wi-Fi, Ethernet and a modem, with key pinning); and `WiFiClientSecure` or
 
 ### The server: the broker at scale
 
-`server/`, `cli/` and `docker/`. Linux and Windows, run as a service on both
-(`modbee-mqtt service install`, [releases.md](docs/releases.md)), and not part of
-the Arduino library.
+`server/`, `cli/` and `docker/`. Linux, Windows and macOS; run as a service on
+Linux and Windows (`modbee-mqtt service install`, [releases.md](docs/releases.md)),
+and not part of the Arduino library.
 
 | | |
 | --- | --- |
@@ -57,7 +57,7 @@ the Arduino library.
 | **Retained messages that survive a restart** | Kept in memory as always, and in a file or a compacted Kafka topic as well, with one setting |
 | **Application API** | Your application beside the server, over gRPC (and REST for admin): consumer groups sharing devices' messages, publishing to devices, connections to other brokers or over Kafka with store and forward, a Sparkplug B host or edge node in the server, and managing sessions, logins, listeners and the Kafka pipe live ([app-api.md](docs/app-api.md)) |
 | **`modbee-mqtt` command** | Publish, subscribe, request/response - to a broker or to Kafka - and benchmark from a terminal; every Application API call as a command ([cli.md](docs/cli.md)) |
-| **Downloads** | `.deb` and `.rpm` packages, `modbee-mqtt` for any Linux (x86-64, ARM64) as one static binary, and `modbee-mqtt.exe` for Windows - attested, with an SBOM. Then `modbee-mqtt service install` and `modbee-mqtt admin`, and it is running ([releases.md](docs/releases.md)) |
+| **Downloads** | `.deb` and `.rpm` packages, `modbee-mqtt` for any Linux (x86-64, ARM64) as one static binary, and `modbee-mqtt.exe` for Windows, `modbee-mqtt` for macOS (Apple silicon, Intel) - attested, with an SBOM. Then `modbee-mqtt service install` and `modbee-mqtt admin`, and it is running ([releases.md](docs/releases.md)) |
 | **Docker image** | `ghcr.io/mod-bee/modbee-mqtt`: the server and the `modbee-mqtt` command, for amd64 and arm64 |
 
 ---
@@ -218,7 +218,7 @@ the Arduino library. [cli.md](docs/cli.md) covers both.
 | `src/codec/`, `src/transport/` | The MQTT 3.1.1 and 5.0 codecs, and TCP, TLS, the Arduino `Client` adapter and the listeners |
 | `examples/arduino/` | Fifteen sketches, each a real application |
 | `examples/cpp/` | Publish, subscribe, a gateway, a broker, a bridge, a broker serving TLS, and a Sparkplug node and host |
-| `server/` | The server tier: one broker per core (`ShardedBroker`), `modbee.yaml`, the Kafka pipe, the Application API and metrics. Linux and Windows |
+| `server/` | The server tier: one broker per core (`ShardedBroker`), `modbee.yaml`, the Kafka pipe, the Application API and metrics. Linux, Windows and macOS |
 | `cli/` | The `modbee-mqtt` command |
 | `docker/` | The image (`docker/Dockerfile`) and the compose files |
 | `docs/` | Everything below |
