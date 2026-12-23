@@ -1096,14 +1096,6 @@ void MqttBroker::finishDeferred(uint64_t deferral) {
     queueWork(connection);
 }
 
-void MqttBroker::admittedNow(MqttBrokerConnection& connection) {
-    if (!connection.admitting) return;
-    connection.admitting = false;
-#if defined(MQTT_PLATFORM_HOST)
-    if (_acceptLimit != nullptr) _acceptLimit->admitted();
-#endif
-}
-
 void MqttBroker::handOff(MqttBrokerConnection& connection, int target) {
     MqttTransport* transport = connection.transport;
     MqttListener* origin = connection.origin;
@@ -1448,6 +1440,15 @@ void MqttBroker::onTimer(void* context, MqttTimer& timer, mq_time_t now) {
 }
 
 #endif  // MQTT_PLATFORM_HOST
+
+// Every build (MqttBroker.h): closeConnection calls it on every platform.
+void MqttBroker::admittedNow(MqttBrokerConnection& connection) {
+    if (!connection.admitting) return;
+    connection.admitting = false;
+#if defined(MQTT_PLATFORM_HOST)
+    if (_acceptLimit != nullptr) _acceptLimit->admitted();
+#endif
+}
 
 void MqttBroker::poll() {
     const mq_time_t now = mq_millis();

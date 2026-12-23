@@ -11,6 +11,18 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.34]
+
+The broker links in a device build.
+
+### Fixed
+
+- **`MqttBroker` on a device (Arduino, ESP-IDF)**: `admittedNow` was defined only in the host build, but
+  `closeConnection` calls it in every build, so a device program that used the broker did not link
+  ("undefined reference to `MqttBroker::admittedNow`"). It is now defined in every build; only its accept limit
+  stays host-only.
+- The C API tests build where no TLS engine is found (`MqttIdentity` is declared there, not defined).
+
 ## [0.1.33]
 
 The server runs on macOS, and the release publishes it for Apple silicon and Intel Macs. On Windows, loading a
@@ -1904,7 +1916,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.33...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.34...HEAD
+[0.1.34]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.33...v0.1.34
 [0.1.33]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.32...v0.1.33
 [0.1.32]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.31...v0.1.32
 [0.1.31]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.30...v0.1.31
