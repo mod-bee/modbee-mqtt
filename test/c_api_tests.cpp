@@ -26,9 +26,9 @@ using check::ok;
 using check::same;
 using check::section;
 
-namespace {
-
 class MqttIdentity;  // defined only where TLS is (MqttIdentity.h)
+
+namespace {
 
 struct Broker {
     MqttBrokerConfig config;
