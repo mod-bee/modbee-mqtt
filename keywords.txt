@@ -320,6 +320,9 @@ session	KEYWORD2
 sessionCount	KEYWORD2
 sessionWasResumed	KEYWORD2
 setAt	KEYWORD2
+setTimedAt	KEYWORD2
+valueTimeAt	KEYWORD2
+isTransientAt	KEYWORD2
 setContentType	KEYWORD2
 setCorrelationData	KEYWORD2
 setFor	KEYWORD2

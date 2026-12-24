@@ -418,7 +418,8 @@ modbee-mqtt messages consume --group console --filters 'plant/#' --count 10
   whose values are not kept while the node is not born, nor saved with its
   declaration (`sparkplug-nodes put --live-only-devices` names them there). A value's quality
   rides with it: `sparkplug-nodes set --edge-node gw --device plc1 --metrics
-  '{"name":"Flow","value":{"floatValue":0},"properties":[{"key":"Quality","type":"DATATYPE_INT32","value":{"intValue":0}}]}'`.
+  '{"name":"Flow","value":{"floatValue":0},"properties":[{"key":"Quality","type":"DATATYPE_INT32","value":{"intValue":0}}]}'`,
+  and so does `"isTransient":true` (published, never kept).
 - `logins` and `keys` are the same calls as `user` and `key`, over the API
   rather than MQTT; `settings` is `config`'s.
 

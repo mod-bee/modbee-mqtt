@@ -212,6 +212,25 @@ reads no `Quality` as Good and a host that keeps the last one it read agree.
 `MqttSparkplugRecord::quality` does the same for `publishRecords()`, and the
 replay window keeps each value's.
 
+### A value's own time, and a transient one
+
+`set()` and `setAt()` give a value the program reads now, and it carries the
+time of the message it goes in - a birth's too. A value read at another moment
+is given with it:
+
+```cpp
+node.setTimedAt(level, mq_spFloat(4.2f), readAtMs);           // UTC milliseconds
+node.setTimedAt(level, mq_spFloat(4.2f), readAtMs, MQ_SP_QUALITY_GOOD, true);   // transient
+```
+
+Every message that carries it then has that timestamp, a birth hours later
+too: the specification's "time at which the value of a metric was captured".
+So does a value `publishRecords()` sent live. The last argument is
+`is_transient` (`MqttSparkplugRecord::isTransient` for a record): of interest
+now, never to be stored. It goes with the value in every message until the
+next value, a change of it alone is news, and the replay window does not hold
+such a value, so it is never sent again as history.
+
 **Other properties** - a description, a display format, read-only, a key of
 your own, of any type, PropertySets too - go in the birth as an encoded
 PropertySet (`mq_sparkplugEncodePropertySet`), copied:
@@ -638,7 +657,7 @@ characters; it is not any more.)
 ### Records with their own time, and store-and-forward
 
 ```cpp
-struct MqttSparkplugRecord { size_t index; MqttSparkplugValue value; uint64_t timestamp; int32_t quality; };
+struct MqttSparkplugRecord { size_t index; MqttSparkplugValue value; uint64_t timestamp; int32_t quality; bool isTransient; };
 bool publishRecords(const MqttSparkplugRecord* records, size_t count, bool historical);
 uint64_t timestamp() const;   // the stamp the node would use now
 ```

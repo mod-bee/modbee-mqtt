@@ -11,6 +11,36 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+The Sparkplug edge node's births say when each value was read, and carry every value; `is_transient` is carried.
+
+### Added
+
+- **`is_transient` with a value** (`Sparkplug.SetValues`, `sparkplug-nodes set`): it was dropped without a word - the
+  DDATA said false. It is in the value's NDATA or DDATA, and in a birth while that value is the metric's current one.
+  A transient value is never kept: not while the node or its device is not born, not in `outbox.db`, not sent again as
+  history after a link that died unnoticed, not with the current values at a stop. The next value without the flag is
+  ordinary, and a change of the flag alone is news. `Hello` lists `sparkplug.edge.transient`.
+- **`MqttSparkplugNode::setTimedAt()`**: a value with the moment it was read, its quality and `is_transient`;
+  `valueTimeAt()` and `isTransientAt()` read them back, and `MqttSparkplugRecord::isTransient` gives it to
+  `publishRecords()`. 8 bytes more a metric.
+
+### Fixed
+
+- **A birth stamped every value with its own time.** A device back online was born with the value from before,
+  timestamped later than one read meanwhile and given after the birth - and a host that keeps the newest by its
+  timestamp dropped the new value and showed the old one until the next change. Each metric in an NBIRTH and a DBIRTH
+  now carries its value's own timestamp, the one `SetValues` or `publishRecords()` gave it; only the payload (and
+  `bdSeq`, `Node Control/Rebirth` and the Template definitions) has the birth's. A metric never given a value is null
+  since it was declared. A value that could not go live at once, and goes later, has its own time too. `set()` and
+  `setAt()` in a program are as they were: read now, at the message's time.
+- **A value only ever sent live was born null** after `PutEdgeNode` or `PutDevice` changed its device or the node's
+  own metrics, and after a clean restart. It carries over, with its time and quality, as they promise.
+- **`ListNodes` left out a device born with no metrics**, in `devices` and `devices_online`
+  (`MqttSparkplugTrackedNode::deviceOnline()` said false of it). Both follow each device's DBIRTH and DDEATH now,
+  whatever it declares (`MqttSparkplugTrackedNode::devices`).
+- `test/c_api_tests.cpp` compiles where there is TLS - everywhere the CI and the release of 0.1.34 build it, and why
+  both failed.
+
 ## [0.1.34]
 
 The broker links in a device build.
