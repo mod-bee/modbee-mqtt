@@ -285,6 +285,7 @@ bool AppHub::begin(size_t shards, std::string& error) {
         if (!_store->open(kept, _nextStored, [this] {
                 releaseWritten();
                 for (auto& shard : _shards) shard->wake();
+                trimBeforeNextCommit();
             }, error,
                           _config.maxHeldBytes, _config.maxQueued)) {
             _store.reset();
@@ -593,6 +594,7 @@ bool AppHub::keep(Group& group, const std::shared_ptr<const AppMessage>& message
             // the newest dropped for the oldest, nor all it holds in memory
             // for none of the disk's.
             if (group.ahead.size() == group.promoted) {
+                _overAllowance.store(true);
                 wantReadAhead(group);
                 break;
             }
@@ -680,6 +682,20 @@ void AppHub::wantReadAhead(Group& group) {
     }
 }
 
+// How many of its oldest a group over its disk allowance has to drop, about:
+// read ahead past aheadCap(), and dropped as soon as they are (trimToAllowance).
+// A slow disk gives the file to a reader once a commit: a few thousand each
+// time were fewer than came meanwhile, and the group went on growing.
+uint64_t AppHub::overAllowance(const Group& group) const {
+    if (!canSpill(group) || group.pastCount == 0) return 0;
+    const uint64_t limit = diskLimitOf(group);
+    uint64_t names = 0, allNames = 0;
+    _store->namesBytes(group.name, group.connection, nullptr, names, allNames);
+    if (group.diskBytes + names <= limit) return 0;
+    const uint64_t each = std::max<uint64_t>(1, group.pastBytes / group.pastCount);
+    return (group.diskBytes + names - limit) / each + 1;
+}
+
 // OVER ITS ALLOWANCE ONLY UNTIL THE TIMER HAS ITS OLDEST: keep() could not
 // drop what the file had not given back yet (a slow writer, a burst), and
 // took what came meanwhile. Read back now, they go here - not only with the
@@ -696,6 +712,21 @@ void AppHub::trimToAllowance(Group& group) {
         promote(group);
     }
     if (dropped) droppedOldest(group, dropped);
+    if (group.onDisk() != 0 && group.diskBytes + names > limit) _overAllowance.store(true);
+}
+
+// THE FILE MAKES ROOM BEFORE IT TAKES MORE: on the writer's thread, between
+// two commits. A group over its allowance reads its oldest ahead and drops
+// them here, so that the next commit takes them out with what it adds. Left
+// to the timer, a slow disk's writer, a commit behind already, was in the
+// next one before the timer had read anything, and the file grew by it.
+void AppHub::trimBeforeNextCommit() {
+    if (!_overAllowance.exchange(false)) return;
+    std::lock_guard<std::mutex> one(_refillLock);
+    std::unique_lock<std::mutex> guard(_lock);
+    if (_quit) return;
+    _refillWanted = true;
+    refill(guard, true);
 }
 
 bool AppHub::dropOldestInMemory(Group& group) {
@@ -780,10 +811,11 @@ void AppHub::droppedOldest(Group& group, uint64_t n) {
     _droppedSaid.said(now);
 }
 
-// READ BACK what was promoted, and READ AHEAD the ids of what comes after:
+// READ BACK what was promoted, and READ AHEAD the ids of what comes after -
+// the timer, or the store's writer between two commits (trimBeforeNextCommit):
 // off the hub's lock (the shards go on taking), then dealt in order - each
 // still the group's oldest on disk, unless it was dropped meanwhile.
-void AppHub::refill(std::unique_lock<std::mutex>& guard) {
+void AppHub::refill(std::unique_lock<std::mutex>& guard, bool writer) {
     if (!_store || !_refillWanted) return;
     _refillWanted = false;
     struct Job {
@@ -801,8 +833,11 @@ void AppHub::refill(std::unique_lock<std::mutex>& guard) {
     const size_t cap = aheadCap();
     for (auto& named : _groups) {
         Group& group = *named.second;
-        const bool readAhead = group.pastCount != 0 && group.ahead.size() - group.promoted < cap / 2 &&
-                               !(group.readAheadDry && group.readAheadAt == _store->commits());
+        const uint64_t over = overAllowance(group);
+        const bool readAhead = group.pastCount != 0 &&
+                               (writer ? over != 0
+                                       : group.ahead.size() - group.promoted < cap / 2 &&
+                                             !(group.readAheadDry && group.readAheadAt == _store->commits()));
         if (group.promoted == 0 && !readAhead) continue;
         Job job;
         job.key = named.first;
@@ -813,7 +848,7 @@ void AppHub::refill(std::unique_lock<std::mutex>& guard) {
             job.connection = group.connection;
             job.after = group.lastKnown;
             const size_t room = cap > group.ahead.size() ? cap - group.ahead.size() : 0;
-            job.most = (size_t)std::min<uint64_t>(group.pastCount, room);
+            job.most = (size_t)std::min<uint64_t>(group.pastCount, room + over);
             job.commits = _store->commits();
             job.allWritten = _store->committed() >= group.lastSpill;
         }
@@ -826,7 +861,7 @@ void AppHub::refill(std::unique_lock<std::mutex>& guard) {
     for (size_t j = 0; j < jobs.size(); j++) {
         if (!jobs[j].ids.empty()) _store->readMessages(jobs[j].ids, read[j]);
         if (jobs[j].most != 0) {
-            _store->readSpilled(jobs[j].name, jobs[j].connection, jobs[j].after, jobs[j].most, next[j]);
+            _store->readSpilled(jobs[j].name, jobs[j].connection, jobs[j].after, jobs[j].most, next[j], writer);
         }
     }
     guard.lock();
@@ -861,7 +896,7 @@ void AppHub::refill(std::unique_lock<std::mutex>& guard) {
         // changed meanwhile (all of it read back and a new spill begun).
         if (jobs[j].most != 0 && group.lastKnown == jobs[j].after) {
             for (const auto& one : next[j]) {
-                if (group.pastCount == 0 || group.ahead.size() >= cap) break;
+                if (group.pastCount == 0) break;
                 pushAhead(group, one.first, one.second);
                 group.pastCount--;
                 group.pastBytes -= std::min(group.pastBytes, one.second);
@@ -1205,6 +1240,10 @@ void AppHub::timers() {
             }
             ++at;
         }
+        if (!_refillWanted) continue;
+        guard.unlock();
+        std::lock_guard<std::mutex> one(_refillLock);
+        guard.lock();
         refill(guard);
     }
 }

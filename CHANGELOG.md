@@ -11,6 +11,18 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`groups.db` grew past a consumer group's disk allowance, on a slow disk to several times it.** A full group's
+  oldest messages leave the file in the same commit that adds its newest, however much came during the commit before.
+  Three things kept them back: while a message held in memory was not yet due (five seconds, `sessions.write-after-ms`),
+  the new messages went to the file ahead of the drops that made room for them; a commit taking seconds kept the file
+  from being read, so the oldest were not known; and once known, a few thousand went at a time, after the next commit.
+  With a commit of 2.4 seconds and 4,000 messages a second, an allowance of 24 MB became a file of 47 MB; it is 24.
+- **A message kept on disk could be taken for lost** ("could not be read back") when one commit, or several one after
+  the other, held the file for more than 5 seconds: it was not delivered, and its row stayed in the file until a
+  restart. Reading back waits for the commit now.
+
 ## [0.1.35]
 
 The Sparkplug edge node's births say when each value was read, and carry every value; `is_transient` is carried.

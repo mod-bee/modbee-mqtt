@@ -152,9 +152,11 @@ public:
                       std::unordered_map<uint64_t, std::shared_ptr<const AppMessage>>& out);
     // THE NEXT A GROUP KEPT, after id `after`, in order: (id, diskBytes) of
     // at most `most`, from the file - what is still waiting for the writer is
-    // not there yet. From one thread at a time, as readMessages.
+    // not there yet, and comes after it with `waiting`: on the writer's thread
+    // alone (the callback after a commit), where none is on its way between
+    // the two.
     void readSpilled(const std::string& name, const std::string& connection, uint64_t after, size_t most,
-                     std::vector<std::pair<uint64_t, uint64_t>>& out);
+                     std::vector<std::pair<uint64_t, uint64_t>>& out, bool waiting = false);
     // What a message takes in the file, about: its row, its index entry.
     static uint64_t diskCostOf(const AppMessage& message);
     // What an alias table takes in the file, about: its row and its count.

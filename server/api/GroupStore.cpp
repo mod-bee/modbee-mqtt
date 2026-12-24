@@ -1149,7 +1149,11 @@ void GroupStore::write() {
         // KEPT HERE ALONE (`now`) behind a younger message still in its wait:
         // taken out of turn - nothing else holds it, so it is not left in
         // memory for writeAfterMs. Not past a group dropped: a group made
-        // again under its name could have its rows deleted by it.
+        // again under its name could have its rows deleted by it. The drops
+        // among them go too: a full group's oldest, for which these are
+        // taken - left in their turn, the file grew by writeAfterMs of
+        // messages. What a drop names is in the file: one still waiting was
+        // taken out of the queue with it (queue()).
         // Each change is looked at once: the scan goes on from where the
         // last one stopped (_scanFrom), never over the whole queue again.
         std::vector<Change> early;
@@ -1158,10 +1162,13 @@ void GroupStore::write() {
             for (; at < _queue.size(); at++) {
                 Change& c = _queue[at];
                 if (c.kind == Change::DropGroup) break;
-                if (c.kind != Change::PutMessage || !c.now) continue;
-                _pendingPut.erase(c.id);
-                _nowWaiting--;
-                overdue += c.bytes;
+                const bool put = c.kind == Change::PutMessage && c.now;
+                if (!put && c.kind != Change::DropMessage) continue;
+                if (put) {
+                    _pendingPut.erase(c.id);
+                    _nowWaiting--;
+                    overdue += c.bytes;
+                }
                 early.push_back(std::move(c));
                 c.kind = Change::Nothing;      // its place kept, so the positions hold
                 c.pending.reset();
@@ -1205,7 +1212,15 @@ void GroupStore::write() {
             c.pending.reset();
         }
         NamesDone done;
-        if (!apply(batch, done)) _failures++;
+        {
+            // Nothing is read meanwhile: a reader waiting for the file here,
+            // and not in SQLite, has it as soon as this commit is done. In
+            // SQLite it asks again every 100 ms, for 5 seconds: behind a
+            // slow disk's commits, one after the other, it never found the
+            // file free - and what it could not read was taken for lost.
+            std::lock_guard<std::mutex> reading(_readLock);
+            if (!apply(batch, done)) _failures++;
+        }
         _lastCommit = std::chrono::steady_clock::now();
         _commits++;
         _changes += batch.size();
@@ -1632,7 +1647,7 @@ void GroupStore::readMessages(const std::vector<uint64_t>& ids,
 }
 
 void GroupStore::readSpilled(const std::string& name, const std::string& connection, uint64_t after, size_t most,
-                             std::vector<std::pair<uint64_t, uint64_t>>& out) {
+                             std::vector<std::pair<uint64_t, uint64_t>>& out, bool waiting) {
     int64_t key = 0;
     {
         std::lock_guard<std::mutex> guard(_lock);
@@ -1651,10 +1666,20 @@ void GroupStore::readSpilled(const std::string& name, const std::string& connect
     sqlite3_bind_int64(statement, 1, key);
     sqlite3_bind_int64(statement, 2, (sqlite3_int64)after);
     sqlite3_bind_int64(statement, 3, (sqlite3_int64)std::min<uint64_t>(most, (uint64_t)INT64_MAX));
-    while (sqlite3_step(statement) == SQLITE_ROW) {
+    int rc;
+    while ((rc = sqlite3_step(statement)) == SQLITE_ROW) {
         out.emplace_back((uint64_t)sqlite3_column_int64(statement, 0), (uint64_t)sqlite3_column_int64(statement, 1));
     }
     sqlite3_finalize(statement);
+    // Nothing after rows it could not read: they would be passed over.
+    if (!waiting || rc != SQLITE_DONE || out.size() >= most) return;
+    if (!out.empty()) after = out.back().first;
+    std::lock_guard<std::mutex> queued(_lock);
+    for (const Change& c : _queue) {
+        if (c.kind != Change::PutMessage || c.key != key || c.id <= after) continue;
+        out.emplace_back(c.id, c.diskBytes);
+        if (out.size() >= most) break;
+    }
 }
 
 GroupStoreStatus GroupStore::status() const {

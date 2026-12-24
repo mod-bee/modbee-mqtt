@@ -417,9 +417,15 @@ private:
     void pushAhead(Group& group, uint64_t id, uint64_t disk);
     std::pair<uint64_t, uint64_t> popAhead(Group& group);   // its oldest read ahead: id, disk
     void wantReadAhead(Group& group);            // the timer to read ahead, when it is worth it
+    uint64_t overAllowance(const Group& group) const;
     void trimToAllowance(Group& group);          // over its disk allowance, its oldest read back: they go
+    void trimBeforeNextCommit();                 // the store's writer: the same, before it writes more
+    std::atomic<bool> _overAllowance{false};     // a group is over, its oldest not read ahead yet
     void droppedOldest(Group& group, uint64_t n);
-    void refill(std::unique_lock<std::mutex>& guard);   // the timer: what was promoted, read back
+    // The timer: what was promoted, read back. `writer`: on the store's
+    // writer's thread, between two commits.
+    void refill(std::unique_lock<std::mutex>& guard, bool writer = false);
+    std::mutex _refillLock;                      // one refill at a time; taken before _lock
     bool _refillWanted = false;                  // under _lock
     // Into memory, as every group holds a message it has room for.
     void hold(Group& group, const std::shared_ptr<const AppMessage>& message, uint64_t cost, uint64_t* change);

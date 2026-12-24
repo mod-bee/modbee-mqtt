@@ -2832,6 +2832,81 @@ bool writerWork(WriterWork& out) {
     return false;
 }
 
+// A SLOW DISK, on any system: SQLite's own way to its files, whose sync takes
+// `syncMs` longer. For the files opened while there is one.
+class SlowDisk {
+public:
+    explicit SlowDisk(int syncMs) {
+        real() = sqlite3_vfs_find(nullptr);
+        delay() = syncMs;
+        if (syncMs == 0) return;
+        static sqlite3_vfs slow;
+        slow = *real();
+        slow.pNext = nullptr;
+        slow.zName = "slow-disk";
+        slow.xOpen = &SlowDisk::open;
+        _slow = &slow;
+        sqlite3_vfs_register(_slow, 1);
+    }
+    ~SlowDisk() {
+        if (_slow) sqlite3_vfs_unregister(_slow);
+        sqlite3_vfs_register(real(), 1);
+        delay() = 0;
+    }
+
+private:
+    static sqlite3_vfs*& real() {
+        static sqlite3_vfs* vfs = nullptr;
+        return vfs;
+    }
+    static std::atomic<int>& delay() {
+        static std::atomic<int> ms{0};
+        return ms;
+    }
+    // The real methods, and the same with the slow sync: kept for as long as
+    // the program runs, one pair for each kind of file the system has.
+    struct Methods {
+        const sqlite3_io_methods* real;
+        sqlite3_io_methods slow;
+    };
+    static std::vector<std::unique_ptr<Methods>>& kinds() {
+        static std::vector<std::unique_ptr<Methods>> all;
+        return all;
+    }
+    static std::mutex& kindsLock() {
+        static std::mutex lock;
+        return lock;
+    }
+    static int open(sqlite3_vfs*, const char* name, sqlite3_file* file, int flags, int* outFlags) {
+        const int rc = real()->xOpen(real(), name, file, flags, outFlags);
+        if (rc != SQLITE_OK || file->pMethods == nullptr) return rc;
+        std::lock_guard<std::mutex> guard(kindsLock());
+        for (const auto& kind : kinds()) {
+            if (kind->real == file->pMethods) {
+                file->pMethods = &kind->slow;
+                return rc;
+            }
+        }
+        std::unique_ptr<Methods> kind(new Methods{file->pMethods, *file->pMethods});
+        kind->slow.xSync = &SlowDisk::sync;
+        file->pMethods = &kind->slow;
+        kinds().push_back(std::move(kind));
+        return rc;
+    }
+    static int sync(sqlite3_file* file, int flags) {
+        const sqlite3_io_methods* methods = nullptr;
+        {
+            std::lock_guard<std::mutex> guard(kindsLock());
+            for (const auto& kind : kinds()) {
+                if (&kind->slow == file->pMethods) methods = kind->real;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay().load()));
+        return methods->xSync(file, flags);
+    }
+    sqlite3_vfs* _slow = nullptr;
+};
+
 // A MEMBER HOLDING MESSAGES IT NEVER ACKNOWLEDGES DOES NOT GROW THE FILE. A
 // Sparkplug host's alias table was written again every 16,384 messages of
 // its group and went only once the group's oldest message was older than
@@ -2841,9 +2916,15 @@ bool writerWork(WriterWork& out) {
 // that names it and counts against the allowance. And the writer is woken
 // for a commit, not for every message: it was, to look over everything
 // waiting each time - twice the CPU it had before.
-void spillBoundedWhileHeld() {
-    section("a group full on disk, its member holding 100 unacknowledged: the file stays within its allowance, "
-            "each alias table goes with the last message that names it");
+//
+// Nor does a slow disk (`syncMs` more for each sync, some six a commit): what
+// is dropped for the newest leaves the file in the commit that adds them,
+// however much came during the one before.
+void spillBoundedWhileHeld(int syncMs) {
+    section(syncMs == 0 ? "a group full on disk, its member holding 100 unacknowledged: the file stays within its "
+                          "allowance, each alias table goes with the last message that names it"
+                        : "the same on a slow disk, a commit taking seconds");
+    SlowDisk disk(syncMs);
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() /
                          ("modbee-api-tests-held-" +
@@ -2876,11 +2957,11 @@ void spillBoundedWhileHeld() {
     // allowance about 3 seconds of them) from 200 devices, each born again
     // every 4,000.
     const int kDevices = 200, kBirths = 10, kEach = 4000, kRate = 4000;
-    uint64_t fullAt = 0, largest = 0, atHalf = 0, diskBytes = 0, diskLimit = 0, dropped = 0, held = 0;
+    uint64_t fullAt = 0, largest = 0, diskBytes = 0, diskLimit = 0, dropped = 0, refused = 0, held = 0, kept = 0;
     // Tables in the file no message there names.
     const char* const kOrphans =
         "SELECT count(*) FROM names WHERE id NOT IN (SELECT names FROM kept WHERE names IS NOT NULL)";
-    long long names = -1, orphans = -1, namesAfter = -1;
+    long long rows = -1, names = -1, orphans = -1, namesAfter = -1;
     WriterWork before, after;
     bool measured = false;
     {
@@ -2939,13 +3020,14 @@ void spillBoundedWhileHeld() {
             if (n % 40 == 39) {
                 std::this_thread::sleep_until(start + std::chrono::microseconds((long long)(n + 1) * 1000000 / kRate));
             }
-            if (n % 10000 == 9999) {
+            // Looked at ten times a second: the file never gives its pages
+            // back, so its largest is seen whenever that was.
+            if (n % 400 == 399) {
                 for (const AppGroupInfo& g : hub.groups()) {
                     if (g.group == "held" && g.droppedOldest > 0 && fullAt == 0) fullAt = (uint64_t)n;
                 }
                 std::error_code ignored;
-                if (fullAt != 0) largest = std::max<uint64_t>(largest, (uint64_t)fs::file_size(file, ignored));
-                if (n + 1 == kBirths * kEach / 2) atHalf = largest;
+                largest = std::max<uint64_t>(largest, (uint64_t)fs::file_size(file, ignored));
             }
         }
         hub.flushStore(30000);
@@ -2960,12 +3042,16 @@ void spillBoundedWhileHeld() {
                     diskBytes = g.diskBytes;
                     diskLimit = g.diskLimit;
                     dropped = g.droppedOldest;
+                    refused = g.refused;
+                    kept = g.queued;
                 }
             }
             if (diskBytes <= diskLimit) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         held = holder.got.load();
+        hub.flushStore(30000);
+        rows = tables("SELECT count(*) FROM kept");
         names = tables("SELECT count(*) FROM names");
         orphans = tables(kOrphans);
         // The member acknowledges what it held, and goes: the tables only
@@ -2983,25 +3069,18 @@ void spillBoundedWhileHeld() {
     const double seconds = (double)(kBirths * kEach) / kRate;
     std::printf("  %d messages of %d devices, %d births each; %llu held by the member, %llu oldest dropped\n",
                 kBirths * kEach, kDevices, kBirths, (unsigned long long)held, (unsigned long long)dropped);
-    std::printf("  file %.2f MB halfway, at most %.2f MB for an allowance of %.2f MB; the group counts %.2f MB of %.2f; %lld alias "
-                "tables in the file, %lld named by no message\n",
-                atHalf / 1048576.0, largest / 1048576.0, allowance / 1048576.0, diskBytes / 1048576.0, diskLimit / 1048576.0, names, orphans);
+    std::printf("  file at most %.2f MB for an allowance of %.2f MB; the group counts %.2f MB of %.2f, %llu messages, %lld "
+                "in the file; %lld alias tables there, %lld named by no message\n",
+                largest / 1048576.0, allowance / 1048576.0, diskBytes / 1048576.0, diskLimit / 1048576.0,
+                (unsigned long long)kept, rows, names, orphans);
     ok(fullAt != 0 && held == 100, "  full past its allowance, the member holding 100 it never acknowledges");
-    ok(fullAt != 0 && fullAt < (uint64_t)(kBirths * kEach / 2) && largest <= atHalf + allowance / 32,
-       "  full, the file grows no more (before: by every table written while the member held its messages)");
-    // What a commit adds before the next one drops as much: a second of
-    // messages here (write-batch-ms), about 300 bytes each on disk - two
-    // under a sanitizer, whose writer is several times slower, and on
-    // Windows and macOS, whose flush to the disk is: a slower writer's commit
-    // carries more before the oldest go (5.40 MB on a Windows CI machine and
-    // 5.16 MB on a macOS one, for 5.14).
-#if defined(MODBEE_TEST_ASAN) || defined(_WIN32) || defined(__APPLE__)
-    const uint64_t kCommits = 2;
-#else
-    const uint64_t kCommits = 1;
-#endif
-    ok(largest <= allowance + kCommits * (uint64_t)kRate * 300,
-       "  and stays within its allowance and about a commit's worth of messages");
+    // Beside the allowance: what the group holds in memory (300 messages, in
+    // the file too after a while), and pages part full.
+    ok(largest <= allowance + allowance / 8,
+       "  full, the file grows no more (before: by every table written while the member held its messages, by five "
+       "seconds of messages while one in memory was not yet due, and by all that came during a slow disk's commit)");
+    ok(refused == 0 && dropped + kept == (uint64_t)(kBirths * kEach) && rows == (long long)kept,
+       "  every message kept, or dropped as the oldest; the file holds the kept ones, all and alone");
     ok(diskBytes <= diskLimit, "  what the group counts on disk, its alias tables too, within its allowance");
     ok(names > 0 && orphans == 0,
        "  only the tables messages still name, the 100 held ones' among them (before: every table written since "
@@ -5119,7 +5198,8 @@ int main() {
     largeCallsAtOnce();
     spillWritesWhatItKeeps();
     spillMemoryFlat();
-    spillBoundedWhileHeld();
+    spillBoundedWhileHeld(0);
+    spillBoundedWhileHeld(400);
     Server server;
     helloAndToken(server);
     if (server.started) consumeAndPublish(server);
