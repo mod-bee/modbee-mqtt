@@ -256,6 +256,13 @@ struct MqttSparkplugTrackedMetric {
     MqttSparkplugBytes owned;
 };
 
+// A device of a tracked node: one with a DBIRTH since the node's NBIRTH,
+// whether or not it declared a metric.
+struct MqttSparkplugTrackedDevice {
+    std::string id;
+    bool online = false;      // no DDEATH since; see MqttSparkplugTrackedNode::deviceOnline()
+};
+
 struct MqttSparkplugTrackedNode {
     std::string group;
     std::string node;
@@ -264,6 +271,11 @@ struct MqttSparkplugTrackedNode {
     // device's part of it.
     MqttGrowList<MqttSparkplugTrackedMetric> metrics;
     size_t metricCount = 0;
+
+    // Its devices, in the order they were first born: emptied by each NBIRTH,
+    // no more of them than metricLimit().
+    MqttGrowList<MqttSparkplugTrackedDevice> devices;
+    size_t deviceCount = 0;
 
     // Metrics a birth declared that the table could not take: past
     // metricLimit(), or out of memory. Their data arrives unnamed.
@@ -289,9 +301,9 @@ struct MqttSparkplugTrackedNode {
     // ([tck-id-operational-behavior-edge-node-termination-host-action-ndeath-node-offline]).
     uint64_t offlineAt = 0;
 
-    // Whether a device of this node is online: born (it has metrics from a
-    // DBIRTH) and neither it nor its node has died since. False for a device
-    // this node never birthed.
+    // Whether a device of this node is online: born, with metrics or without,
+    // and neither it nor its node has died since. False for a device this node
+    // never birthed.
     bool deviceOnline(const char* device) const;
 
     // [tck-id-topics-nbirth-bdseq-matching] correlates a death with its birth.
@@ -592,6 +604,7 @@ private:
                          const MqttSparkplugPayload& payload,
                          const char* deviceId);
     void forgetDevice(MqttSparkplugTrackedNode& tracked, const char* deviceId);
+    void deviceBorn(MqttSparkplugTrackedNode& tracked, const char* deviceId);
     void compactMetrics(MqttSparkplugTrackedNode& tracked);
     void indexMetrics(MqttSparkplugTrackedNode& tracked);
     long findAlias(const MqttSparkplugTrackedNode& tracked, uint64_t alias) const;

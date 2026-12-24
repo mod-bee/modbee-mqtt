@@ -540,13 +540,10 @@ bool MqttSparkplugHost::read(const char* group, const char* node,
 
 bool MqttSparkplugTrackedNode::deviceOnline(const char* device) const {
     if (!online || device == nullptr || *device == '\0') return false;
-    bool any = false;
-    for (size_t m = 0; m < metricCount; m++) {
-        if (metrics[m].device != device) continue;
-        if (metrics[m].stale) return false;
-        any = true;
+    for (size_t index = 0; index < deviceCount; index++) {
+        if (devices[index].id == device) return devices[index].online;
     }
-    return any;
+    return false;
 }
 
 bool MqttSparkplugHost::readDevice(const char* group, const char* node,
@@ -1028,6 +1025,26 @@ void MqttSparkplugHost::forgetDevice(MqttSparkplugTrackedNode& tracked,
     indexMetrics(tracked);
 }
 
+// ITS DBIRTH IS WHAT MAKES A DEVICE ONE, not its metrics: it may have none.
+void MqttSparkplugHost::deviceBorn(MqttSparkplugTrackedNode& tracked,
+                                   const char* deviceId) {
+    if (deviceId == nullptr) return;
+    for (size_t index = 0; index < tracked.deviceCount; index++) {
+        if (tracked.devices[index].id != deviceId) continue;
+        tracked.devices[index].online = true;
+        return;
+    }
+    // Bounded as the metrics are: a peer can name devices without end.
+    if (tracked.deviceCount >= _metricLimit) return;
+    if (!tracked.devices.reserve(tracked.deviceCount + 1)) {
+        _outOfMemory = true;
+        return;
+    }
+    MqttSparkplugTrackedDevice& device = tracked.devices[tracked.deviceCount++];
+    device.id = deviceId;
+    device.online = true;
+}
+
 void MqttSparkplugHost::rememberMetrics(MqttSparkplugTrackedNode& tracked,
                                        const MqttSparkplugPayload& payload,
                                        const char* deviceId) {
@@ -1336,9 +1353,11 @@ void MqttSparkplugHost::handleMessage(const MqttMessage& message) {
         // other devices' are untouched.
         if (parts.type == MqttSparkplugType::NBirth) {
             tracked.metricCount = 0;
+            tracked.deviceCount = 0;
             indexMetrics(tracked);
         } else if (parts.type == MqttSparkplugType::DBirth) {
             forgetDevice(tracked, deviceId);
+            deviceBorn(tracked, deviceId);
         }
         if (parts.type == MqttSparkplugType::NBirth ||
             parts.type == MqttSparkplugType::DBirth) {
@@ -1418,6 +1437,9 @@ void MqttSparkplugHost::handleMessage(const MqttMessage& message) {
                 if (entry.device != wanted || entry.stale) continue;
                 entry.stale = true;
                 entry.staleAt = at;
+            }
+            for (size_t d = 0; d < tracked.deviceCount; d++) {
+                if (tracked.devices[d].id == wanted) tracked.devices[d].online = false;
             }
             if (_inbound.hasSeq) {
                 trackSequence(tracked, (uint8_t)_inbound.seq, parts.group,

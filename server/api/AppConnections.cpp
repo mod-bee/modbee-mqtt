@@ -3823,14 +3823,12 @@ bool AppConnections::nodes(const std::string& host, const std::string& group, co
                         break;
                     }
                 }
-                if (!tracked.device.empty() &&
-                    std::find(info.devices.begin(), info.devices.end(), tracked.device) == info.devices.end()) {
-                    info.devices.push_back(tracked.device);
-                }
                 info.metrics.push_back(metric);
             }
-            for (const std::string& d : info.devices) {
-                if (n->deviceOnline(d.c_str())) info.devicesOnline.push_back(d);
+            // By their births: a device may have no metric.
+            for (size_t d = 0; d < n->deviceCount; d++) {
+                info.devices.push_back(n->devices[d].id);
+                if (n->online && n->devices[d].online) info.devicesOnline.push_back(n->devices[d].id);
             }
             auto births = at->second->host->births.find(Host::keyOf(n->group.c_str(), n->node.c_str()));
             if (births != at->second->host->births.end()) {
