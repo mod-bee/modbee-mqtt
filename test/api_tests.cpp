@@ -92,7 +92,8 @@ struct Server {
     std::string target;     // host:port for a gRPC channel
     bool started = false;
 
-    explicit Server(uint32_t largeCalls = 0) {
+    // `directory`: where the connections keep their state ("": nowhere).
+    explicit Server(uint32_t largeCalls = 0, const std::string& directory = "") {
         chain.add(&hub);
         chain.add(&admin);
         chain.add(&aware);
@@ -111,7 +112,7 @@ struct Server {
         a.largeCalls = largeCalls;
         // Connections - one to this server itself among them, which is where a
         // Sparkplug host on its own devices runs.
-        connections.reset(new AppConnections(hub, ""));
+        connections.reset(new AppConnections(hub, directory));
         connections->reachThisServer([this](AppConnections::ThisServer& where) {
             where.port = broker.port();
             return where.port != 0;
@@ -4440,6 +4441,665 @@ void perDeviceHistoryThroughKill() {
 #endif
 
 
+namespace {
+
+// ===========================================================================
+// AN EDGE NODE'S VALUES, EACH WITH ITS OWN TIME
+// ===========================================================================
+
+// What the tests below share: calls as an application makes them, and what a
+// watcher on the group saw.
+struct EdgeCalls {
+    std::unique_ptr<v1::Connections::Stub> connections;
+    std::unique_ptr<v1::Sparkplug::Stub> sparkplug;
+
+    explicit EdgeCalls(Server& server)
+        : connections(v1::Connections::NewStub(server.channel())), sparkplug(v1::Sparkplug::NewStub(server.channel())) {}
+
+    // `port`: another broker's (0: this server itself).
+    bool connection(const std::string& id, uint16_t port = 0) {
+        grpc::ClientContext c;
+        authorize(c);
+        v1::ConnectionSpec spec;
+        spec.set_id(id);
+        spec.set_client_id(id + "-client");
+        if (port == 0) {
+            spec.set_this_server(true);
+        } else {
+            v1::Endpoint* at = spec.add_servers();
+            at->set_host("127.0.0.1");
+            at->set_port(port);
+        }
+        v1::ConnectionInfo info;
+        return connections->Put(&c, spec, &info).ok();
+    }
+    // What is born before a host is online, it does not hear.
+    bool hostOnline(const std::string& id, Fleet& fleet) {
+        return fleet.until([&] {
+            grpc::ClientContext c;
+            authorize(c);
+            v1::SparkplugHostRef ref;
+            ref.set_id(id);
+            v1::SparkplugHostInfo info;
+            return sparkplug->GetHost(&c, ref, &info).ok() && info.online();
+        });
+    }
+    bool host(const std::string& id, const std::string& connection, const std::string& hostId, const std::string& group,
+              Fleet& fleet) {
+        {
+            grpc::ClientContext c;
+            authorize(c);
+            v1::SparkplugHostSpec host;
+            host.set_id(id);
+            host.set_connection(connection);
+            host.set_host_id(hostId);
+            host.add_groups(group);
+            v1::SparkplugHostInfo info;
+            if (!sparkplug->PutHost(&c, host, &info).ok()) return false;
+        }
+        return hostOnline(id, fleet);
+    }
+    bool put(const v1::SparkplugEdgeNodeSpec& spec) {
+        grpc::ClientContext c;
+        authorize(c);
+        v1::SparkplugEdgeNodeInfo info;
+        return sparkplug->PutEdgeNode(&c, spec, &info).ok();
+    }
+    v1::SparkplugEdgeNodeInfo info(const std::string& id) {
+        grpc::ClientContext c;
+        authorize(c);
+        v1::SparkplugEdgeNodeRef ref;
+        ref.set_id(id);
+        v1::SparkplugEdgeNodeInfo out;
+        sparkplug->GetEdgeNode(&c, ref, &out);
+        return out;
+    }
+    bool device(const std::string& id, const std::string& device, bool online) {
+        grpc::ClientContext c;
+        authorize(c);
+        v1::SparkplugDeviceStateRequest request;
+        request.set_edge_node(id);
+        request.set_device(device);
+        request.set_online(online);
+        v1::Empty none;
+        return sparkplug->SetDeviceState(&c, request, &none).ok();
+    }
+    bool rebirth(const std::string& id) {
+        grpc::ClientContext c;
+        authorize(c);
+        v1::SparkplugEdgeNodeRef ref;
+        ref.set_id(id);
+        v1::Empty none;
+        return sparkplug->RebirthEdgeNode(&c, ref, &none).ok();
+    }
+    v1::SparkplugNode node(const std::string& host, const std::string& group) {
+        grpc::ClientContext c;
+        authorize(c);
+        v1::SparkplugNodesRequest request;
+        request.set_host(host);
+        request.set_group(group);
+        v1::SparkplugNodesReply reply;
+        sparkplug->ListNodes(&c, request, &reply);
+        return reply.nodes_size() == 1 ? reply.nodes(0) : v1::SparkplugNode();
+    }
+    v1::SparkplugMessage decode(const check::Got& g) {
+        grpc::ClientContext c;
+        authorize(c);
+        v1::SparkplugDecodeRequest request;
+        request.set_topic(g.topic);
+        request.set_payload(g.payload);
+        v1::SparkplugMessage out;
+        sparkplug->Decode(&c, request, &out);
+        return out;
+    }
+    v1::SparkplugValuesReply set(const std::string& id, const std::string& device,
+                                 const std::vector<v1::SparkplugMetric>& metrics) {
+        grpc::ClientContext c;
+        authorize(c);
+        v1::SparkplugValuesRequest request;
+        request.set_edge_node(id);
+        request.set_device(device);
+        for (const v1::SparkplugMetric& m : metrics) *request.add_metrics() = m;
+        v1::SparkplugValuesReply reply;
+        sparkplug->SetValues(&c, request, &reply);
+        return reply;
+    }
+    static v1::SparkplugMetric value(const std::string& name, double v, uint64_t at, bool transient = false) {
+        v1::SparkplugMetric m;
+        m.set_name(name);
+        m.set_timestamp(at);
+        m.set_is_transient(transient);
+        m.mutable_value()->set_double_value(v);
+        return m;
+    }
+    static v1::SparkplugMetricDeclaration declared(const std::string& name, const std::string& device = "",
+                                                   const std::string& units = "") {
+        v1::SparkplugMetricDeclaration m;
+        m.set_name(name);
+        m.set_device(device);
+        m.set_datatype(v1::DATATYPE_DOUBLE);
+        m.set_units(units);
+        return m;
+    }
+};
+
+uint64_t nowMs() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// The messages on one topic, decoded, oldest first.
+std::vector<v1::SparkplugMessage> messagesOn(EdgeCalls& calls, const Client& watcher, const std::string& topic) {
+    std::vector<v1::SparkplugMessage> out;
+    for (const check::Got& g : watcher.got) {
+        if (g.topic == topic) out.push_back(calls.decode(g));
+    }
+    return out;
+}
+
+size_t countOn(const Client& watcher, const std::string& topic) {
+    return (size_t)std::count_if(watcher.got.begin(), watcher.got.end(),
+                                 [&](const check::Got& g) { return g.topic == topic; });
+}
+
+v1::SparkplugMetric metricOf(const v1::SparkplugMessage& m, const std::string& name) {
+    for (const v1::SparkplugMetric& one : m.payload().metrics()) {
+        if (one.name() == name) return one;
+    }
+    return v1::SparkplugMetric();
+}
+
+int qualityIn(const v1::SparkplugMetric& m) {
+    for (const v1::SparkplugProperty& p : m.properties()) {
+        if (p.key() == "Quality") return (int)p.value().int_value();
+    }
+    return -1;
+}
+
+// A BIRTH SAYS WHEN EACH VALUE WAS READ, not when it was sent. Stamped with
+// the birth's own time, the value before the last came out later than the
+// last - read while its device was offline, given after the DBIRTH - and a
+// host that keeps the newest by its timestamp kept the old one for good.
+void birthsCarryValueTimes(Server& server) {
+    section("an edge node's births: every value with its own timestamp, the payload alone with the birth's");
+    EdgeCalls calls(server);
+    Fleet fleet(server.broker.port());
+    Client& watcher = fleet.make("birth-times-watcher");
+    watcher.subscribe("spBv1.0/plantb/#", MQ_QOS_1);
+    ok(fleet.connected(watcher) && fleet.until([&] { return watcher.subscribed >= 1; }), "a watcher on the group");
+    const std::string nbirth = "spBv1.0/plantb/NBIRTH/gw-b", dbirth = "spBv1.0/plantb/DBIRTH/gw-b/d",
+                      ddata = "spBv1.0/plantb/DDATA/gw-b/d";
+    v1::SparkplugEdgeNodeSpec spec;
+    spec.set_id("gwb");
+    spec.set_connection("upb");
+    spec.set_group("plantb");
+    spec.set_node("gw-b");
+    spec.add_devices("d");
+    *spec.add_metrics() = EdgeCalls::declared("Uptime");
+    for (const char* name : {"speed", "never", "gone", "bad"}) *spec.add_metrics() = EdgeCalls::declared(name, "d");
+    ok(calls.connection("upb") && calls.put(spec), "a node with a device of four metrics");
+    ok(fleet.until([&] { return countOn(watcher, dbirth) == 1; }), "  born");
+    if (countOn(watcher, dbirth) != 1) return;
+
+    // Read some time ago, each at its own moment.
+    const uint64_t t = nowMs() - 60000;
+    calls.set("gwb", "", {EdgeCalls::value("Uptime", 7, t)});
+    v1::SparkplugMetric gone = EdgeCalls::value("gone", 0, t + 2);
+    gone.clear_value();
+    gone.set_is_null(true);
+    v1::SparkplugMetric bad = EdgeCalls::value("bad", 9, t + 3);
+    v1::SparkplugProperty* q = bad.add_properties();
+    q->set_key("Quality");
+    q->set_type(v1::DATATYPE_INT32);
+    q->mutable_value()->set_int_value(0);
+    calls.set("gwb", "d", {EdgeCalls::value("speed", 20, t + 1), gone, bad});
+    calls.device("gwb", "d", false);
+    fleet.until([] { return false; }, 50);
+    const uint64_t read = nowMs();                       // a new value read while it is offline...
+    fleet.until([] { return false; }, 50);
+    calls.device("gwb", "d", true);
+    calls.set("gwb", "d", {EdgeCalls::value("speed", 1, read), EdgeCalls::value("never", 2, read)});   // ...given after its DBIRTH
+    fleet.until([&] { return countOn(watcher, dbirth) == 2 && countOn(watcher, ddata) == 2; });
+    std::vector<v1::SparkplugMessage> births = messagesOn(calls, watcher, dbirth);
+    if (!ok(births.size() == 2, "a device offline and online again: its DBIRTH")) return;
+    const v1::SparkplugMessage& second = births[1];
+    ok(second.payload().timestamp() > read, "  the payload's timestamp is the birth's");
+    const v1::SparkplugMetric speed = metricOf(second, "speed");
+    ok(speed.value().double_value() == 20 && speed.timestamp() == t + 1,
+       "  a value: the timestamp it was given with");
+    ok(speed.timestamp() < read, "  so the one read before the birth and given after it is the newer");
+    ok(metricOf(second, "gone").is_null() && metricOf(second, "gone").timestamp() == t + 2,
+       "  a null given: when it was given");
+    ok(metricOf(second, "bad").value().double_value() == 9 && qualityIn(metricOf(second, "bad")) == 0 &&
+           metricOf(second, "bad").timestamp() == t + 3,
+       "  a value whose quality is Bad: the timestamp it was given with");
+    const v1::SparkplugMetric never = metricOf(second, "never");
+    ok(never.is_null() && never.timestamp() > t && never.timestamp() < read,
+       "  one never given: null, since it was declared - older than any value read of it");
+    const std::vector<v1::SparkplugMessage> data = messagesOn(calls, watcher, ddata);
+    ok(data.size() == 2 && data[1].payload().metrics_size() == 2 && data[1].payload().metrics(0).timestamp() == read,
+       "  and the DDATA after it with the value's own, as before");
+
+    // Not news, so not sent: read again all the same, and the birth says so.
+    calls.set("gwb", "", {EdgeCalls::value("Uptime", 7, t + 100)});
+    ok(calls.rebirth("gwb") && fleet.until([&] { return countOn(watcher, dbirth) == 3; }), "born again as a whole");
+    const std::vector<v1::SparkplugMessage> nbirths = messagesOn(calls, watcher, nbirth);
+    births = messagesOn(calls, watcher, dbirth);
+    if (nbirths.size() != 2 || births.size() != 3) return;
+    ok(metricOf(nbirths[1], "Uptime").value().double_value() == 7 && metricOf(nbirths[1], "Uptime").timestamp() == t + 100,
+       "  the node's own metric: when the same value was last read");
+    ok(metricOf(nbirths[1], "bdSeq").timestamp() == nbirths[1].payload().timestamp() &&
+           metricOf(nbirths[1], "Node Control/Rebirth").timestamp() == nbirths[1].payload().timestamp(),
+       "  bdSeq and Node Control/Rebirth, the birth's own: the birth's");
+    ok(metricOf(births[2], "speed").value().double_value() == 1 && metricOf(births[2], "speed").timestamp() == read,
+       "  and the device's value with its own, unchanged by another birth");
+}
+
+// A VALUE ONLY EVER SENT LIVE IS A VALUE GIVEN: it was not marked so - the
+// library had taken it as the metric's current value first, "unchanged" when
+// the server looked - and a declaration changed births the metric null.
+void redeclaredValuesCarryOver(Server& server) {
+    section("an edge node declared again: a value only ever sent live is in the births");
+    EdgeCalls calls(server);
+    Fleet fleet(server.broker.port());
+    Client& watcher = fleet.make("redeclared-watcher");
+    watcher.subscribe("spBv1.0/plantr/#", MQ_QOS_1);
+    ok(fleet.connected(watcher) && fleet.until([&] { return watcher.subscribed >= 1; }), "a watcher on the group");
+    const std::string nbirth = "spBv1.0/plantr/NBIRTH/gw-r", dbirth = "spBv1.0/plantr/DBIRTH/gw-r/d";
+    auto spec = [](const char* deviceUnits, const char* nodeUnits) {
+        v1::SparkplugEdgeNodeSpec s;
+        s.set_id("gwr");
+        s.set_connection("upr");
+        s.set_group("plantr");
+        s.set_node("gw-r");
+        s.add_devices("d");
+        *s.add_metrics() = EdgeCalls::declared("Uptime", "", nodeUnits);
+        *s.add_metrics() = EdgeCalls::declared("speed", "d", deviceUnits);
+        return s;
+    };
+    ok(calls.connection("upr") && calls.put(spec("a", "s")) &&
+           fleet.until([&] { return countOn(watcher, dbirth) == 1; }), "a node and its device, born");
+    const uint64_t t = nowMs() - 5000;
+    calls.set("gwr", "d", {EdgeCalls::value("speed", 20, t)});
+    calls.set("gwr", "", {EdgeCalls::value("Uptime", 3, t + 1)});
+    auto newest = [&](const std::string& topic, const char* name) {
+        const std::vector<v1::SparkplugMessage> all = messagesOn(calls, watcher, topic);
+        return all.empty() ? v1::SparkplugMetric() : metricOf(all.back(), name);
+    };
+    ok(calls.put(spec("b", "s")) && fleet.until([&] { return countOn(watcher, dbirth) == 2; }),
+       "PutEdgeNode with the device's metric changed: its DBIRTH");
+    v1::SparkplugMetric speed = newest(dbirth, "speed");
+    ok(!speed.is_null() && speed.value().double_value() == 20 && speed.timestamp() == t,
+       "  with the value sent live before it, at its own time");
+    ok(calls.put(spec("b", "ms")) && fleet.until([&] { return countOn(watcher, dbirth) == 3; }),
+       "PutEdgeNode with the node's own metric changed: a rebirth");
+    ok(newest(nbirth, "Uptime").value().double_value() == 3 && newest(nbirth, "Uptime").timestamp() == t + 1 &&
+           newest(dbirth, "speed").value().double_value() == 20,
+       "  the node's value and the device's in it");
+    {
+        grpc::ClientContext c;
+        authorize(c);
+        v1::SparkplugDeviceSpec device;
+        device.set_edge_node("gwr");
+        device.set_device("d");
+        *device.add_metrics() = EdgeCalls::declared("speed", "", "c");
+        v1::SparkplugDeviceInfo info;
+        ok(calls.sparkplug->PutDevice(&c, device, &info).ok() &&
+               fleet.until([&] { return countOn(watcher, dbirth) == 4; }) &&
+               newest(dbirth, "speed").value().double_value() == 20,
+           "PutDevice, the same");
+    }
+}
+
+// A DEVICE IS BORN BY ITS DBIRTH, not by its metrics: one with none was in
+// neither list of ListNodes, though it was born and could die.
+void devicesWithoutMetrics(Server& server) {
+    section("ListNodes: a device born with no metrics is one of its node's, online until its DDEATH");
+    EdgeCalls calls(server);
+    Fleet fleet(server.broker.port());
+    ok(calls.connection("hostq") && calls.connection("upq") && calls.host("hq", "hostq", "readerq", "plantq", fleet),
+       "a host in the server, following the group");
+    v1::SparkplugEdgeNodeSpec spec;
+    spec.set_id("gwq");
+    spec.set_connection("upq");
+    spec.set_group("plantq");
+    spec.set_node("gw-q");
+    spec.add_devices("Pump");
+    spec.add_devices("Valve");
+    *spec.add_metrics() = EdgeCalls::declared("speed", "Pump");
+    ok(calls.put(spec), "a node of two devices, one with a metric");
+    auto lists = [&](std::set<std::string> devices, std::set<std::string> online) {
+        return fleet.until([&] {
+            const v1::SparkplugNode n = calls.node("hq", "plantq");
+            return n.devices_size() == (int)devices.size() && n.devices_online_size() == (int)online.size() &&
+                   std::set<std::string>(n.devices().begin(), n.devices().end()) == devices &&
+                   std::set<std::string>(n.devices_online().begin(), n.devices_online().end()) == online;
+        });
+    };
+    ok(lists({"Pump", "Valve"}, {"Pump", "Valve"}), "both listed, both online");
+    calls.device("gwq", "Valve", false);
+    ok(lists({"Pump", "Valve"}, {"Pump"}), "its DDEATH: listed, not online");
+    calls.rebirth("gwq");
+    fleet.until([&] { return calls.node("hq", "plantq").online(); });
+    ok(lists({"Pump"}, {"Pump"}), "the node born again without it: an NBIRTH starts the list afresh");
+    calls.device("gwq", "Valve", true);
+    calls.device("gwq", "Pump", false);
+    ok(lists({"Pump", "Valve"}, {"Valve"}), "its DBIRTH again, the other's DDEATH");
+    {
+        grpc::ClientContext c;
+        authorize(c);
+        v1::SparkplugEdgeNodeRef ref;
+        ref.set_id("gwq");
+        v1::Empty none;
+        calls.sparkplug->DeleteEdgeNode(&c, ref, &none);
+    }
+    ok(lists({"Pump", "Valve"}, {}), "the node's NDEATH: both listed, none online");
+}
+
+// TRANSIENT: of interest now, and never to be stored. The flag was dropped -
+// the DDATA said false - and the value kept as history like any other.
+void transientValues(Server& server) {
+    section("is_transient: in the DDATA and the birth while it is the value; never kept, the next value ordinary");
+    EdgeCalls calls(server);
+    Fleet fleet(server.broker.port());
+    Client& watcher = fleet.make("transient-watcher");
+    Client& host = fleet.make("transient-host");
+    watcher.subscribe("spBv1.0/plantx/#", MQ_QOS_1);
+    ok(fleet.connected(watcher) && fleet.connected(host) && fleet.until([&] { return watcher.subscribed >= 1; }),
+       "a watcher on the group");
+    const std::string dbirth = "spBv1.0/plantx/DBIRTH/gw-x/d", ddata = "spBv1.0/plantx/DDATA/gw-x/d";
+    v1::SparkplugEdgeNodeSpec spec;
+    spec.set_id("gwx");
+    spec.set_connection("upx");
+    spec.set_group("plantx");
+    spec.set_node("gw-x");
+    spec.set_primary_host_id("phx");
+    spec.add_devices("d");
+    *spec.add_metrics() = EdgeCalls::declared("speed", "d");
+    v1::SparkplugMetricDeclaration level = EdgeCalls::declared("level", "d");
+    level.set_deadband(5);
+    *spec.add_metrics() = level;
+    ok(calls.connection("upx") && calls.put(spec), "a node waiting for its primary host");
+    const uint64_t t = nowMs() - 60000;
+    v1::SparkplugValuesReply reply = calls.set("gwx", "d", {EdgeCalls::value("speed", 1, t)});
+    ok(reply.kept() == 1, "not born: an ordinary value is kept");
+    reply = calls.set("gwx", "d", {EdgeCalls::value("speed", 2, t + 1, true)});
+    ok(reply.kept() == 0 && reply.sent() == 0 && reply.refused_size() == 0 && calls.info("gwx").history() == 1,
+       "  a transient one is not, nor refused");
+    host.publish("spBv1.0/STATE/phx", "{\"online\":true,\"timestamp\":" + std::to_string(nowMs()) + "}", MQ_QOS_1, true);
+    ok(fleet.until([&] { return countOn(watcher, dbirth) == 1 && calls.info("gwx").history() == 0; }),
+       "its host online: born, what it kept gone");
+    fleet.until([&] { return countOn(watcher, ddata) >= 1; });
+    fleet.until([] { return false; }, 200);
+    std::vector<v1::SparkplugMessage> data = messagesOn(calls, watcher, ddata);
+    v1::SparkplugMessage birth = messagesOn(calls, watcher, dbirth)[0];
+    ok(metricOf(birth, "speed").value().double_value() == 2 && metricOf(birth, "speed").is_transient() &&
+           metricOf(birth, "speed").timestamp() == t + 1 && !metricOf(birth, "level").is_transient(),
+       "  the birth carries it as the current value, transient");
+    ok(data.size() == 1 && data[0].payload().metrics_size() == 1 && data[0].payload().metrics(0).is_historical() &&
+           data[0].payload().metrics(0).value().double_value() == 1 && !data[0].payload().metrics(0).is_transient(),
+       "  the history is the ordinary value alone");
+    if (data.size() != 1) return;
+
+    auto last = [&](size_t n) {
+        fleet.until([&] { return countOn(watcher, ddata) >= n; }, 2000);
+        const std::vector<v1::SparkplugMessage> all = messagesOn(calls, watcher, ddata);
+        return all.size() == n ? all.back().payload() : v1::SparkplugPayload();
+    };
+    reply = calls.set("gwx", "d", {EdgeCalls::value("speed", 42, t + 2, true)});
+    v1::SparkplugPayload p = last(2);
+    ok(reply.sent() == 1 && p.metrics_size() == 1 && p.metrics(0).is_transient() &&
+           p.metrics(0).value().double_value() == 42 && !p.metrics(0).is_historical(),
+       "born: its DDATA says is_transient");
+    reply = calls.set("gwx", "d", {EdgeCalls::value("speed", 42, t + 3, true)});
+    ok(reply.sent() == 0, "  the same again: no news");
+    reply = calls.set("gwx", "d", {EdgeCalls::value("speed", 42, t + 4)});
+    p = last(3);
+    ok(reply.sent() == 1 && p.metrics_size() == 1 && !p.metrics(0).is_transient() && p.metrics(0).timestamp() == t + 4,
+       "  the same value without the flag: news, and ordinary");
+    reply = calls.set("gwx", "d", {EdgeCalls::value("level", 10, t + 5), EdgeCalls::value("level", 11, t + 6, true),
+                                   EdgeCalls::value("level", 12, t + 7, true), EdgeCalls::value("level", 12, t + 8)});
+    p = last(4);
+    ok(reply.sent() == 3 && p.metrics_size() == 3 && !p.metrics(0).is_transient() && p.metrics(1).is_transient() &&
+           p.metrics(1).value().double_value() == 11 && !p.metrics(2).is_transient() &&
+           p.metrics(2).value().double_value() == 12,
+       "  four at once inside a deadband: each change of the flag goes, what it holds back does not");
+    calls.set("gwx", "d", {EdgeCalls::value("speed", 43, t + 9, true)});
+    last(5);
+    calls.device("gwx", "d", false);
+    calls.device("gwx", "d", true);
+    fleet.until([&] { return countOn(watcher, dbirth) == 2; });
+    std::vector<v1::SparkplugMessage> births = messagesOn(calls, watcher, dbirth);
+    ok(births.size() == 2 && metricOf(births[1], "speed").is_transient() && !metricOf(births[1], "level").is_transient(),
+       "  its device born again: transient in the DBIRTH while it is the value");
+    level.set_units("m");
+    *spec.mutable_metrics(1) = level;
+    calls.put(spec);
+    fleet.until([&] { return countOn(watcher, dbirth) == 3; });
+    births = messagesOn(calls, watcher, dbirth);
+    ok(births.size() == 3 && metricOf(births[2], "speed").is_transient() &&
+           metricOf(births[2], "speed").value().double_value() == 43,
+       "  and declared again, the same");
+    calls.set("gwx", "d", {EdgeCalls::value("speed", 44, t + 10)});
+    last(6);
+    calls.rebirth("gwx");
+    fleet.until([&] { return countOn(watcher, dbirth) == 4; });
+    births = messagesOn(calls, watcher, dbirth);
+    ok(births.size() == 4 && !metricOf(births[3], "speed").is_transient() &&
+           metricOf(births[3], "speed").value().double_value() == 44,
+       "  an ordinary value after it: an ordinary birth");
+    host.publish("spBv1.0/STATE/phx", "", MQ_QOS_1, true);
+    fleet.until([] { return false; }, 100);
+}
+
+#if defined(__linux__)
+// A link that dies without a word: what goes in is taken and lost, nothing
+// comes back, and neither end is told - until cut() resets it.
+struct DyingLink {
+    uint16_t port = 0;
+    std::atomic<bool> dead{false}, stopping{false}, cutNow{false};
+    explicit DyingLink(uint16_t server) : _server(server) {
+        std::string error;
+        _listening = mq_socket::openListeningSocket("127.0.0.1", 0, false, 16, port, error);
+        _thread = std::thread([this] { run(); });
+    }
+    ~DyingLink() {
+        stopping = true;
+        _thread.join();
+        if (_listening >= 0) ::close(_listening);
+    }
+    void cut() {
+        cutNow = true;
+        while (cutNow) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        dead = false;
+    }
+
+private:
+    void run() {
+        std::vector<std::pair<int, int>> pairs;
+        char buffer[65536];
+        while (!stopping) {
+            fd_set readable;
+            FD_ZERO(&readable);
+            FD_SET(_listening, &readable);
+            int most = _listening;
+            for (const auto& p : pairs) {
+                FD_SET(p.first, &readable);
+                FD_SET(p.second, &readable);
+                most = std::max(most, std::max(p.first, p.second));
+            }
+            struct timeval wait = {0, 5000};
+            if (::select(most + 1, &readable, nullptr, nullptr, &wait) < 0) FD_ZERO(&readable);
+            if (cutNow) {
+                for (const auto& p : pairs) {
+                    ::close(p.first);
+                    ::close(p.second);
+                }
+                pairs.clear();
+                cutNow = false;
+                continue;
+            }
+            for (size_t i = 0; i < pairs.size();) {
+                bool gone = false;
+                for (const auto& way : {pairs[i], std::make_pair(pairs[i].second, pairs[i].first)}) {
+                    if (!FD_ISSET(way.first, &readable)) continue;
+                    const ssize_t n = ::recv(way.first, buffer, sizeof buffer, 0);
+                    if (n <= 0) gone = true;
+                    else if (!dead && ::send(way.second, buffer, (size_t)n, MSG_NOSIGNAL) != n) gone = true;
+                }
+                if (gone) {
+                    ::close(pairs[i].first);
+                    ::close(pairs[i].second);
+                    pairs.erase(pairs.begin() + (long)i);
+                } else {
+                    i++;
+                }
+            }
+            if (FD_ISSET(_listening, &readable)) {
+                const int in = ::accept(_listening, nullptr, nullptr);
+                const int out = ::socket(AF_INET, SOCK_STREAM, 0);
+                struct sockaddr_in to = {};
+                to.sin_family = AF_INET;
+                to.sin_port = htons(_server);
+                to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                if (in >= 0 && ::connect(out, (struct sockaddr*)&to, sizeof to) == 0) {
+                    pairs.emplace_back(in, out);
+                } else {
+                    if (in >= 0) ::close(in);
+                    ::close(out);
+                }
+            }
+        }
+        for (const auto& p : pairs) {
+            ::close(p.first);
+            ::close(p.second);
+        }
+    }
+    uint16_t _server;
+    int _listening = -1;
+    std::thread _thread;
+};
+
+void transientOnADeadLink(Server& server) {
+    section("is_transient on a link that died unnoticed: the ordinary value goes again as history, the transient never");
+    EdgeCalls calls(server);
+    Fleet fleet(server.broker.port());
+    Client& watcher = fleet.make("dead-link-watcher");
+    watcher.subscribe("spBv1.0/plantl/#", MQ_QOS_1);
+    ok(fleet.connected(watcher) && fleet.until([&] { return watcher.subscribed >= 1; }), "a watcher on the group");
+    const std::string dbirth = "spBv1.0/plantl/DBIRTH/gw-l/d", ddata = "spBv1.0/plantl/DDATA/gw-l/d";
+    DyingLink link(server.broker.port());
+    v1::SparkplugEdgeNodeSpec spec;
+    spec.set_id("gwl");
+    spec.set_connection("upl");
+    spec.set_group("plantl");
+    spec.set_node("gw-l");
+    spec.add_devices("d");
+    for (const char* name : {"speed", "peek"}) *spec.add_metrics() = EdgeCalls::declared(name, "d");
+    ok(calls.connection("upl", link.port) && calls.put(spec) &&
+           fleet.until([&] { return countOn(watcher, dbirth) == 1; }),
+       "a node behind a link of its own, born");
+    link.dead = true;
+    const uint64_t t = nowMs();
+    const v1::SparkplugValuesReply reply =
+        calls.set("gwl", "d", {EdgeCalls::value("speed", 5, t), EdgeCalls::value("peek", 6, t, true)});
+    ok(reply.sent() == 2 && calls.info("gwl").replay_held() == 1,
+       "both sent into the dead link; the window holds the ordinary one (" +
+           std::to_string(calls.info("gwl").replay_held()) + ")");
+    fleet.until([] { return false; }, 200);
+    ok(countOn(watcher, ddata) == 0, "  neither arrived");
+    link.cut();
+    ok(fleet.until([&] { return countOn(watcher, dbirth) == 2 && countOn(watcher, ddata) >= 1; }, 10000),
+       "the link back: born again, the history after it");
+    fleet.until([] { return false; }, 300);
+    const std::vector<v1::SparkplugMessage> births = messagesOn(calls, watcher, dbirth), data = messagesOn(calls, watcher, ddata);
+    ok(births.size() == 2 && metricOf(births[1], "peek").is_transient() &&
+           metricOf(births[1], "peek").value().double_value() == 6 && metricOf(births[1], "peek").timestamp() == t,
+       "  the transient value is in the birth, as the current one");
+    int historical = 0, transient = 0;
+    for (const v1::SparkplugMessage& m : data) {
+        for (const v1::SparkplugMetric& one : m.payload().metrics()) {
+            historical += one.is_historical() && one.value().double_value() == 5 ? 1 : 0;
+            transient += one.is_transient() || one.value().double_value() == 6 ? 1 : 0;
+        }
+    }
+    ok(historical == 1 && transient == 0, "  the ordinary one again as history, the transient not");
+    ok(calls.info("gwl").replay_lost() == 0 && calls.info("gwl").history_lost() == 0, "  and not counted lost");
+}
+#endif
+
+// WHAT A RESTART KEEPS: each value sent live, with its own time; nothing of a
+// transient one; and a host's list of devices from the births that follow.
+void edgeValuesThroughRestart() {
+    section("a server started again: values sent live in its births at their own times, a transient one nowhere");
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() /
+                         ("modbee-api-tests-values-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    const uint64_t t = nowMs() - 60000;
+    for (int life = 0; life < 2; life++) {
+        Server server(0, dir.string());
+        if (!ok(server.started, life == 0 ? "a server with a state directory" : "started again on it")) break;
+        EdgeCalls calls(server);
+        Fleet fleet(server.broker.port());
+        Client& watcher = fleet.make("restart-watcher");
+        watcher.subscribe("spBv1.0/plants/#", MQ_QOS_1);
+        fleet.connected(watcher);
+        fleet.until([&] { return watcher.subscribed >= 1; });
+        const std::string dbirth = "spBv1.0/plants/DBIRTH/gw-s/d";
+        if (life == 0) {
+            ok(calls.connection("hosts") && calls.host("hs", "hosts", "readers", "plants", fleet), "  a host, online");
+            v1::SparkplugEdgeNodeSpec spec;
+            spec.set_id("gws");
+            spec.set_connection("ups");
+            spec.set_group("plants");
+            spec.set_node("gw-s");
+            spec.add_devices("d");
+            spec.add_devices("Valve");
+            for (const char* name : {"speed", "peek"}) *spec.add_metrics() = EdgeCalls::declared(name, "d");
+            ok(calls.connection("ups") && calls.put(spec) &&
+                   fleet.until([&] { return countOn(watcher, dbirth) >= 1; }), "  a node, born");
+            const v1::SparkplugValuesReply reply =
+                calls.set("gws", "d", {EdgeCalls::value("speed", 42, t), EdgeCalls::value("peek", 1234.5, t, true)});
+            ok(reply.sent() == 2, "  a value and a transient one sent live");
+        } else {
+            // Back from the directory; born again for the watcher and the host, which its first birth may have been before.
+            ok(calls.hostOnline("hs", fleet), "  the host online");
+            fleet.until([&] { return calls.info("gws").born(); });
+            calls.rebirth("gws");
+            ok(fleet.until([&] { return countOn(watcher, dbirth) >= 1; }, 10000), "  the node born");
+            const std::vector<v1::SparkplugMessage> births = messagesOn(calls, watcher, dbirth);
+            if (!births.empty()) {
+                const v1::SparkplugMetric speed = metricOf(births.back(), "speed"), peek = metricOf(births.back(), "peek");
+                ok(speed.value().double_value() == 42 && speed.timestamp() == t, "  the value, at its own time");
+                ok(peek.is_null() && !peek.is_transient(), "  the transient one not known: null");
+            }
+        }
+        ok(fleet.until([&] {
+               const v1::SparkplugNode n = calls.node("hs", "plants");
+               return n.devices_size() == 2 && n.devices_online_size() == 2;
+           }, 10000), "  ListNodes: both devices online, the one without metrics too");
+    }
+    const double value = 1234.5;
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof bits);
+    bool found = false;
+    for (const auto& file : fs::recursive_directory_iterator(dir)) {
+        if (!file.is_regular_file()) continue;
+        std::ifstream in(file.path(), std::ios::binary);
+        std::stringstream all;
+        all << in.rdbuf();
+        const std::string text = all.str();
+        found = found || text.find(std::to_string(bits)) != std::string::npos ||
+                text.find(std::string((const char*)&bits, sizeof bits)) != std::string::npos;
+    }
+    ok(!found, "no file of the state directory holds the transient value");
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+} // namespace
+
 int main() {
 #if defined(__linux__)
     // First, while no thread runs yet: each forks the life it kills.
@@ -4471,6 +5131,14 @@ int main() {
     if (server.started) sparkplugEdgeChanges(server);
     if (server.started) sparkplugRebirthForHosts(server);
     if (server.started) sparkplugHistoryAcrossRebirths(server);
+    if (server.started) birthsCarryValueTimes(server);
+    if (server.started) redeclaredValuesCarryOver(server);
+    if (server.started) devicesWithoutMetrics(server);
+    if (server.started) transientValues(server);
+#if defined(__linux__)
+    if (server.started) transientOnADeadLink(server);
+#endif
+    edgeValuesThroughRestart();
     if (server.started) kafkaWithoutKafka(server);
     if (server.started) sessionCounters(server);
     if (server.started) listenersLive(server);
