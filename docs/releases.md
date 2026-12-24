@@ -52,8 +52,8 @@ with `serve` like on any system (`service` is Linux and Windows only - run it
 from launchd, or by hand, for now):
 
 ```sh
-xattr -d com.apple.quarantine modbee-mqtt-0.1.34-macos-arm64
-sudo install modbee-mqtt-0.1.34-macos-arm64 /usr/local/bin/modbee-mqtt
+xattr -d com.apple.quarantine modbee-mqtt-0.1.35-macos-arm64
+sudo install modbee-mqtt-0.1.35-macos-arm64 /usr/local/bin/modbee-mqtt
 modbee-mqtt admin --data ~/modbee-mqtt    # the admin login: asks for its password
 modbee-mqtt serve --data ~/modbee-mqtt
 ```

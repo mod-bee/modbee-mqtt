@@ -11,6 +11,8 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.35]
+
 The Sparkplug edge node's births say when each value was read, and carry every value; `is_transient` is carried.
 
 ### Added
@@ -1946,7 +1948,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.34...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.35...HEAD
+[0.1.35]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.34...v0.1.35
 [0.1.34]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.33...v0.1.34
 [0.1.33]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.32...v0.1.33
 [0.1.32]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.31...v0.1.32
