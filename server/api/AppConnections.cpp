@@ -18,7 +18,6 @@
 #endif
 
 #include <algorithm>
-#include <list>
 #include <set>
 #include <chrono>
 #include <cstdint>
@@ -1179,18 +1178,23 @@ struct AppConnections::Connection {
     std::map<std::string, uint8_t> covered;
     size_t heldSeen = (size_t)-1;   // the client's subscriptions when deOverlap last looked
     bool coverOwed = false;         // a group's filter was answered: look again
-    // Each SUBSCRIBE and UNSUBSCRIBE asked for a group, followed to its answer
-    // (filterAnswered): one the other broker refused - its subscription quota,
-    // a filter it does not allow - is kept here with why, counted, logged and
-    // said in ConnectionInfo, and asked again at the next change or session.
-    // It was sent and forgotten: the 33rd filter on a broker that takes 32
-    // was never subscribed, and nothing anywhere said so.
-    struct Ticket {
-        Connection* connection;
+    // EVERY FILTER ASKED FOR A GROUP that the other broker may hold: from its
+    // first SUBSCRIBE to the answer to its UNSUBSCRIBE, over any number of
+    // sessions - a group gone while the link was down leaves here, and is
+    // unsubscribed as the next session begins. Its entry is what the client
+    // calls back with (subscribed, unsubscribed), at every session's SUBACK:
+    // freed at the first answer, the next one read it.
+    struct GroupFilter {
+        Connection* connection = nullptr;
         std::string filter;
-        bool unsubscribe;
+        bool leaving = false;       // its UNSUBSCRIBE is on the way
     };
-    std::list<Ticket> tickets;
+    std::map<std::string, GroupFilter> groupFilters;
+    // One the other broker refused - its subscription quota, a filter it does
+    // not allow - with why: counted, logged and said in ConnectionInfo, and
+    // asked again at the next change or session. It was sent and forgotten:
+    // the 33rd filter on a broker that takes 32 was never subscribed, and
+    // nothing anywhere said so.
     std::map<std::string, std::string> refusedFilters;      // filter: why
     uint64_t subscriptionsRefused = 0;
     // Messages larger than the other broker takes (its Maximum Packet Size),
@@ -2773,11 +2777,13 @@ void AppConnections::subscribeFilters(Connection& c, bool fresh) {
     for (const auto& filter : want) {
         auto had = c.subscribed.find(filter.first);
         if (had == c.subscribed.end() || had->second != filter.second) {
-            c.tickets.push_back(Connection::Ticket{&c, filter.first, false});
+            Connection::GroupFilter& asked = c.groupFilters[filter.first];
+            asked.connection = &c;
+            asked.filter = filter.first;
+            asked.leaving = false;
             const MqttResult r = c.client.subscribeWithOptions(filter.first.c_str(), filter.second,
-                                                               &AppConnections::filterAnswered, &c.tickets.back());
-            if (r != MqttResult::Ok && r != MqttResult::Queued) {
-                c.tickets.pop_back();
+                                                               &AppConnections::subscribed, &asked);
+            if (!mq_accepted(r)) {
                 failed.push_back(filter.first);
                 refuseFilter(c, filter.first, mq_resultName(r), false);
             }
@@ -2800,53 +2806,62 @@ void AppConnections::subscribeFilters(Connection& c, bool fresh) {
         c.client.subscribeWithOptions(it->first.c_str(), it->second);
         it = c.covered.erase(it);
     }
-    for (const auto& filter : c.subscribed) {
-        if (want.count(filter.first) || sparkplugHolds(c, filter.first)) continue;
-        c.tickets.push_back(Connection::Ticket{&c, filter.first, true});
-        const MqttResult r = c.client.unsubscribe(filter.first.c_str(), &AppConnections::filterAnswered, &c.tickets.back());
-        if (r != MqttResult::Ok && r != MqttResult::Queued) {
-            c.tickets.pop_back();
-            refuseFilter(c, filter.first, mq_resultName(r), true);
-        }
+    // What no group wants any more. As a session begins, those the last one
+    // left too, asked or not: the other broker may have kept them.
+    for (auto& held : c.groupFilters) {
+        Connection::GroupFilter& f = held.second;
+        if ((f.leaving && !fresh) || want.count(f.filter) || sparkplugHolds(c, f.filter)) continue;
+        const MqttResult r = c.client.unsubscribe(f.filter.c_str(), &AppConnections::unsubscribed, &f);
+        f.leaving = mq_accepted(r);
+        if (!f.leaving) refuseFilter(c, f.filter, mq_resultName(r), true);
     }
     c.subscribed = want;
     for (const std::string& f : failed) c.subscribed.erase(f);      // asked again at the next change
     c.coverOwed = true;                       // a group's filter may cover the library's no more
 }
 
-// The other broker's answer to a SUBSCRIBE or UNSUBSCRIBE subscribeFilters()
-// sent, on the manager's thread (inside the client's poll()).
-void AppConnections::filterAnswered(void* context, MqttResult result, uint16_t) {
-    Connection::Ticket* ticket = static_cast<Connection::Ticket*>(context);
-    Connection& c = *ticket->connection;
-    const std::string filter = ticket->filter;
-    const bool unsubscribe = ticket->unsubscribe;
-    for (auto it = c.tickets.begin(); it != c.tickets.end(); ++it) {
-        if (&*it == ticket) {
-            c.tickets.erase(it);
-            break;
-        }
-    }
-    c.coverOwed = true;                       // granted or not: what covers what, again
-    if (result == MqttResult::Ok) {
-        if (!unsubscribe) c.refusedFilters.erase(filter);
-        return;
-    }
-    // Asked again at the next change of filters, or session.
-    if (!unsubscribe) {
-        auto had = c.subscribed.find(filter);
-        if (had != c.subscribed.end()) c.subscribed.erase(had);
-    }
-    // The link went, not the broker's answer: the next session asks again.
+// The link went, not the broker's answer: the next session asks again.
+static bool linkWent(MqttResult result) {
     switch (result) {
         case MqttResult::ConnectionLost: case MqttResult::SessionLost: case MqttResult::NotConnected:
         case MqttResult::Cancelled: case MqttResult::AckTimeout: case MqttResult::KeepAliveTimeout:
         case MqttResult::SessionTakenOver:
-            return;
+            return true;
         default:
-            break;
+            return false;
     }
-    c.owner->refuseFilter(c, filter, mq_resultName(result), unsubscribe);
+}
+
+// The other broker's answers to what subscribeFilters() sent, on the
+// manager's thread (inside the client's poll()). subscribed() comes again for
+// every session the client issues the filter on: the context is the filter's
+// own entry, which stays until unsubscribed() lets it go.
+void AppConnections::subscribed(void* context, MqttResult result, uint16_t) {
+    Connection::GroupFilter& f = *static_cast<Connection::GroupFilter*>(context);
+    Connection& c = *f.connection;
+    c.coverOwed = true;                       // granted or not: what covers what, again
+    if (result == MqttResult::Ok) {
+        c.refusedFilters.erase(f.filter);
+        return;
+    }
+    c.subscribed.erase(f.filter);             // asked again at the next change of filters, or session
+    if (!linkWent(result)) c.owner->refuseFilter(c, f.filter, mq_resultName(result), false);
+}
+
+void AppConnections::unsubscribed(void* context, MqttResult result, uint16_t) {
+    Connection::GroupFilter& f = *static_cast<Connection::GroupFilter*>(context);
+    Connection& c = *f.connection;
+    c.coverOwed = true;
+    if (!f.leaving) return;                   // a group wants it again
+    if (result == MqttResult::Ok) {
+        // Nothing the client still holds may name it.
+        c.client.forgetCompletions(&f);
+        c.refusedFilters.erase(f.filter);
+        c.groupFilters.erase(c.groupFilters.find(f.filter));
+        return;
+    }
+    f.leaving = false;                        // asked again at the next change of filters, or session
+    if (!linkWent(result)) c.owner->refuseFilter(c, f.filter, mq_resultName(result), true);
 }
 
 void AppConnections::refuseFilter(Connection& c, const std::string& filter, const char* why, bool unsubscribe) {

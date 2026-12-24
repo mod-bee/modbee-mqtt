@@ -73,7 +73,12 @@ if(TARGET modbee-api AND TARGET modbee-retained)
         set_tests_properties(api_tests PROPERTIES ENVIRONMENT
             "TSAN_OPTIONS=suppressions='${PROJECT_SOURCE_DIR}/test/tsan-grpc.supp'")
     endif()
-    set_tests_properties(api_tests PROPERTIES TIMEOUT 300)
+    # The sanitizers take it to twice its time.
+    if(MQTT_SANITIZE OR MQTT_SANITIZE_THREAD)
+        set_tests_properties(api_tests PROPERTIES TIMEOUT 900)
+    else()
+        set_tests_properties(api_tests PROPERTIES TIMEOUT 300)
+    endif()
 
     # The command line and the API, one to one (cli/ApiCommands.h, docs/cli.md).
     add_executable(cli_api_tests cli_api_tests.cpp)

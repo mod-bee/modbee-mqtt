@@ -679,7 +679,8 @@ private:
     void service(Connection& connection);
     void subscribeFilters(Connection& connection, bool fresh);
     void deOverlap(Connection& connection);
-    static void filterAnswered(void* context, MqttResult result, uint16_t packetId);
+    static void subscribed(void* context, MqttResult result, uint16_t packetId);
+    static void unsubscribed(void* context, MqttResult result, uint16_t packetId);
     void refuseFilter(Connection& connection, const std::string& filter, const char* why, bool unsubscribe);
     void forward(Connection& connection);     // what store and forward holds, to the other broker
     void store(Connection& connection, const AppPublish& message,

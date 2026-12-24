@@ -4147,8 +4147,13 @@ void offlineDeviceHistoryWaits() {
         const double idle0 = processCpuMs();
         fleet.until([] { return false; }, 2000);
         const double idle = processCpuMs() - idle0;
-        ok(cpu < idle + 50, "  waiting on the device cost " + std::to_string((int)cpu) + " ms of CPU in 2 s, idle " +
-                                std::to_string((int)idle) + " ms (within 50 of it)");
+#if defined(MODBEE_TEST_ASAN)
+        const int allowed = 200;               // the sanitizer's own cost swings more than the 50
+#else
+        const int allowed = 50;
+#endif
+        ok(cpu < idle + allowed, "  waiting on the device cost " + std::to_string((int)cpu) + " ms of CPU in 2 s, idle " +
+                                std::to_string((int)idle) + " ms (within " + std::to_string(allowed) + " of it)");
         connections.stop();
     }
     host.publish("spBv1.0/STATE/scadao", "", MQ_QOS_1, true);
@@ -5250,6 +5255,113 @@ void hostAsksNodesItHasSeen() {
     fs::remove_all(dir, ignored);
 }
 
+// A group's filter on a connection whose other broker answers late, or not at
+// all, before its link goes: the group deleted, its options changed, the
+// connection deleted or put again, each while a SUBSCRIBE is unanswered. The
+// next session asks for what is wanted then, once, and for nothing else.
+void groupFiltersOverSessions() {
+    section("a group's filters on a connection: changed while the other broker has not answered, the link lost");
+    struct Nobody : AppConsumer {
+        void deliver(uint64_t, const AppMessage&, bool, bool) override {}
+    } nobody;
+    enum Change { DeletedWhileDown, DeletedFirst, Refused, Options, PutAgain, ConnectionDeleted };
+    struct Case { Change change; const char* says; };
+    for (const Case one : {Case{DeletedWhileDown, "the link lost, then the group deleted"},
+                           Case{DeletedFirst, "the group deleted, then the link lost"},
+                           Case{Refused, "refused, the group deleted, then the link lost"},
+                           Case{Options, "its options changed, then the link lost"},
+                           Case{PutAgain, "the connection put again, the group deleted"},
+                           Case{ConnectionDeleted, "the connection deleted"}}) {
+        for (const bool present : {false, true}) {
+            check::ScriptedBroker peer;
+            Server server;
+            const std::string says = std::string(one.says) + (present ? " (the session kept)" : "");
+            const auto until = [&](const std::function<bool()>& done, int ms = 8000) {
+                return check::until(done, [&] { peer.poll(); }, ms);
+            };
+            const auto settled = [&] { until([] { return false; }, 150); };
+            const auto count = [&](const std::string& what) {
+                return (int)std::count(peer.asked.begin(), peer.asked.end(), what);
+            };
+            // A group with this filter, its member gone at once.
+            const auto group = [&](const char* name, uint8_t options) {
+                AppConsumeOptions o;
+                o.group = name;
+                o.connection = "far";
+                o.filters = {name};
+                o.subscribeOptions = {options};
+                std::string error;
+                AppHub::Member* member = server.hub.open(o, &nobody, error, nullptr, nullptr);
+                if (member) server.hub.close(member);
+                return member != nullptr;
+            };
+            AppConnectionSpec spec;
+            spec.id = "far";
+            spec.servers.push_back(AppEndpoint{"127.0.0.1", peer.port()});
+            if (present) spec.sessionExpirySeconds = 600;
+            std::string error;
+            peer.answer = false;
+            if (one.change == Refused) peer.code = 0x97;
+            ok(group("stays", 1) && group("goes", 1) && server.connections->put(spec, nullptr, error) &&
+                   until([&] { return peer.wasAsked("+stays") && peer.wasAsked("+goes"); }),
+               says + ": both asked, unanswered");
+            const auto deleted = [&] { return server.hub.deleteGroup("goes", "far", nullptr, nullptr); };
+            // The next session, whose CONNECT is answered once `then` is done.
+            const auto next = [&](const std::function<bool()>& then) {
+                const int before = peer.connects;
+                peer.welcome = false;
+                peer.remembers = present;
+                peer.drop();
+                if (!until([&] { return !peer.in.empty(); }) || !then()) return false;
+                peer.welcome = true;
+                return until([&] { return peer.connects > before; });
+            };
+            const auto nothing = [] { return true; };
+            bool again = false;
+            switch (one.change) {
+            case DeletedWhileDown:
+                again = next(deleted);
+                break;
+            case DeletedFirst:
+                again = deleted() && until([&] { return peer.wasAsked("-goes"); }) && next(nothing);
+                break;
+            case Refused:
+                peer.answer = true;
+                again = until([&] { return peer.owed.empty(); }) && deleted() && until([&] { return peer.wasAsked("-goes"); });
+                peer.answer = false;
+                peer.code = 0;
+                again = again && next(nothing);
+                break;
+            case Options:
+                again = group("goes", 2) && until([&] { return count("+goes") == 2; }) && next(nothing);
+                break;
+            case PutAgain:
+                spec.keepaliveSeconds = 31;
+                peer.welcome = false;
+                again = server.connections->put(spec, nullptr, error) && until([&] { return !peer.greeted && !peer.in.empty(); }) &&
+                        deleted();
+                peer.welcome = true;
+                again = again && until([&] { return peer.greeted; });
+                break;
+            case ConnectionDeleted:
+                ok(server.connections->remove("far") && until([&] { return !peer.greeted; }), "  gone, its link with it");
+                settled();
+                continue;
+            }
+            ok(again && until([&] { return peer.wasAsked("+stays"); }), "  the next session");
+            settled();
+            equal<int>("  the group that stays, asked once", count("+stays"), 1);
+            equal<int>("  the other filter, as often as it is wanted", count("+goes"), one.change == Options ? 1 : 0);
+            peer.answer = true;                         // the answers, to whoever is there
+            settled();
+            ok(next(nothing) && until([&] { return peer.wasAsked("+stays"); }), "  answered, and a session more");
+            settled();
+            equal<int>("  the other filter, as often as it is wanted", count("+goes"), one.change == Options ? 1 : 0);
+            equal<int>("  or taken back", count("-goes"), 0);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -5293,6 +5405,7 @@ int main() {
 #endif
     edgeValuesThroughRestart();
     hostAsksNodesItHasSeen();
+    groupFiltersOverSessions();
     if (server.started) kafkaWithoutKafka(server);
     if (server.started) sessionCounters(server);
     if (server.started) listenersLive(server);

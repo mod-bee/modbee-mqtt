@@ -74,15 +74,20 @@ jobs:
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
 
-  # The same suite under the address and undefined-behaviour sanitizers.
+  # The same suite under the address and undefined-behaviour sanitizers, the
+  # Application API's tests with it (gRPC as Ubuntu packages it).
   tests-sanitized:
     name: the published tests pass under ASan and UBSan
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: gRPC, protobuf
+        run: >
+          sudo apt-get update -qq && sudo apt-get install -y -qq
+          libgrpc++-dev protobuf-compiler-grpc libprotobuf-dev protobuf-compiler
       - name: Build
         run: |
-          cmake -S . -B build -DMQTT_SANITIZE=ON
+          cmake -S . -B build -DMQTT_SANITIZE=ON -DMQTT_BUILD_APP_API=ON
           cmake --build build -j 4
       - name: Test
         run: ctest --test-dir build --output-on-failure
