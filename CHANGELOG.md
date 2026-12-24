@@ -11,6 +11,37 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.37]
+
+A server with consumer groups on a connection no longer stops when a group is deleted as the connection is made again.
+
+### Fixed
+
+- **The server could stop (a memory fault: a segmentation fault, or an abort with `bad_alloc` or `length_error`) when a
+  consumer group on a connection was deleted while the connection's link was down.** Most easily just after a start with
+  a group kept in `groups.db` and nobody attached: `Connections.Put`, `Sparkplug.PutHost` (which makes the connection
+  again) and `Messages.DeleteGroup`, one after the other. The client asked the other broker for the deleted group's
+  filter again in the new session, and its answer reached a record freed at the last session's end. In every
+  version since 0.1.18.
+- **A group deleted while its connection's link was down left its filter subscribed** on the other broker, its messages
+  still coming, for as long as the connection lasted. It is unsubscribed as the next session begins.
+- **In the client library, on every platform, boards included:**
+  - **An unsubscribed filter came back** when the link went before the broker had answered the UNSUBSCRIBE: it was
+    subscribed again on the next session. It is given up as `unsubscribe()` is accepted.
+  - **A filter unsubscribed and at once subscribed again could be lost**: the answer to the UNSUBSCRIBE removed the new
+    subscription, which was then not asked for on a new session; and on a session the broker had kept, the old UNSUBSCRIBE
+    was sent again after the new SUBSCRIBE.
+  - **A SUBSCRIBE unanswered when the link went was sent twice** on a session the broker had kept.
+  - **`forgetCompletions()` did not reach a completion already due**, when more than 64 came due at once: the handler
+    was called with a context its owner had let go.
+  - **On a board, a completion handler could be called twice** when more completions came due inside one handler than the
+    list holds (`MQTT_DEFERRED_COMPLETIONS`).
+
+### Changed
+
+- **`MqttClient::subscribe()` says what its handler is owed**: a call for each session the subscription is asked of, with
+  the same context (docs/api.md). It always was; a context freed at the first call is a fault in the caller.
+
 ## [0.1.36]
 
 A Sparkplug host in the server finds every node again after a restart.
