@@ -10,6 +10,7 @@
 // live.
 
 #include "TestClient.h"
+#include "sparkplug/MqttSparkplugHost.h"
 
 #include <filesystem>
 #include <fstream>
@@ -980,6 +981,29 @@ void passwordHashes() {
     right.login("hmi", "panel-pass");
     ok(clients.connected(right), "the right one connects");
 }
+
+// A HOST'S STATE QUEUED IS NOT YET A HOST THAT HEARS: its SUBSCRIBE is still on
+// its way, and a node's birth taken meanwhile passes it by. The order made
+// certain here: the server reads nothing from when the STATE is queued.
+void sparkplugHostAnnounced() {
+    check::section("a Sparkplug host: announced once the server has taken its subscriptions and its STATE");
+    Bench bench;
+    Clients clients(bench);
+    Client& node = clients.make("node");
+    ok(clients.connected(node), "a client connects");
+    MqttSparkplugHost host;
+    host.hostId("announced");
+    host.watch("plants");
+    host.server("127.0.0.1", bench.port());
+    ok(host.connect() && check::until([&] { return host.isBorn(); }, [&] { bench.poll(); host.poll(); }, 5000),
+       "its STATE queued: born");
+    ok(!host.isAnnounced(), "  not announced: the server has not read it");
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    while (std::chrono::steady_clock::now() < until) host.poll();
+    ok(host.isBorn() && !host.isAnnounced(), "  nor by the time that passes");
+    ok(check::until([&] { return host.isAnnounced(); }, [&] { bench.poll(); host.poll(); }, 5000),
+       "the server answers: announced");
+}
 } // namespace
 
 int main() {
@@ -999,5 +1023,6 @@ int main() {
     keptCopyDamaged();
     keptPaced();
     passwordHashes();
+    sparkplugHostAnnounced();
     return check::report("broker_tests");
 }

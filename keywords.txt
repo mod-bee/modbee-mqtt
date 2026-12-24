@@ -150,6 +150,7 @@ hostId	KEYWORD2
 inUse	KEYWORD2
 indexOf	KEYWORD2
 insecureNoCertificateValidation	KEYWORD2
+isAnnounced	KEYWORD2
 isBorn	KEYWORD2
 isBytes	KEYWORD2
 isConnected	KEYWORD2

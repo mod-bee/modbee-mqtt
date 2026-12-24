@@ -652,6 +652,7 @@ private:
     WakeSignal _signal;                       // a command posted: wakes the manager from its sockets
     std::map<std::string, std::unique_ptr<Connection>> _connections;
     std::map<std::string, AppSparkplugHostSpec> _hosts;      // by id; each runs on its connection
+    std::map<std::string, std::set<std::string>> _hostNodes;  // by host id: the nodes it has seen born (Host::seen)
     std::map<std::string, AppSparkplugEdgeNodeSpec> _edgeNodes;
     std::vector<std::function<void()>> _commands;   // run on the manager's thread
     struct Watcher {

@@ -5142,7 +5142,7 @@ void edgeValuesThroughRestart() {
                 calls.set("gws", "d", {EdgeCalls::value("speed", 42, t), EdgeCalls::value("peek", 1234.5, t, true)});
             ok(reply.sent() == 2, "  a value and a transient one sent live");
         } else {
-            // Back from the directory; born again for the watcher and the host, which its first birth may have been before.
+            // Back from the directory; born again for the watcher, which its first birth may have been before.
             ok(calls.hostOnline("hs", fleet), "  the host online");
             fleet.until([&] { return calls.info("gws").born(); });
             calls.rebirth("gws");
@@ -5173,6 +5173,77 @@ void edgeValuesThroughRestart() {
                 text.find(std::string((const char*)&bits, sizeof bits)) != std::string::npos;
     }
     ok(!found, "no file of the state directory holds the transient value");
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+// A SERVER STARTED AGAIN BESIDE NODES THAT STAYED UP, and have nothing to
+// report: they are not born for it, so its host asks those it has seen. The
+// same as a node born before the host's subscription is in effect, as every
+// start of a server with its devices on it may have it - but certain here: the
+// node is on another broker, born long before.
+void hostAsksNodesItHasSeen() {
+    section("a host started again asks the nodes it has seen: one that stayed up and is silent is listed");
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() /
+                         ("modbee-api-tests-seen-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    {
+        Server plant;
+        EdgeCalls there(plant);
+        Fleet fleet(plant.broker.port());
+        Client& watcher = fleet.make("seen-watcher");
+        watcher.subscribe("spBv1.0/plants/#", MQ_QOS_1);
+        fleet.connected(watcher);
+        fleet.until([&] { return watcher.subscribed >= 1; });
+        const std::string nbirth = "spBv1.0/plants/NBIRTH/gw-q";
+        const auto listed = [&](EdgeCalls& calls) {
+            return fleet.until([&] {
+                const v1::SparkplugNode n = calls.node("hq", "plants");
+                return n.online() && n.devices_size() == 2 && n.devices_online_size() == 2;
+            }, 5000);
+        };
+        for (int life = 0; life < 3; life++) {
+            Server server(0, dir.string());
+            EdgeCalls calls(server);
+            if (life == 0) {
+                ok(calls.connection("plant", plant.broker.port()) && calls.host("hq", "plant", "quiet-readers", "plants", fleet),
+                   "a host on another broker, online");
+                v1::SparkplugEdgeNodeSpec spec;
+                spec.set_id("gwq");
+                spec.set_connection("ups");
+                spec.set_group("plants");
+                spec.set_node("gw-q");
+                spec.add_devices("d");
+                spec.add_devices("Valve");
+                *spec.add_metrics() = EdgeCalls::declared("speed", "d");
+                ok(there.connection("ups") && there.put(spec) && listed(calls), "  a node there, born: listed, its devices online");
+                ok(countOn(watcher, nbirth) == 1, "  asked nothing: one birth");
+                continue;
+            }
+            const std::string again = life == 1 ? "started again" : "and again";
+            ok(calls.hostOnline("hq", fleet), again + ": the host online");
+            ok(listed(calls), "  the node, up and silent all along, listed, both devices online (before: not until it had news)");
+            fleet.until([] { return false; }, 700);
+            ok(countOn(watcher, nbirth) == (size_t)(life + 1), "  asked once: one birth more");
+        }
+        // Deleted, what it had seen goes with it.
+        {
+            Server server(0, dir.string());
+            EdgeCalls calls(server);
+            grpc::ClientContext c;
+            authorize(c);
+            v1::SparkplugHostRef ref;
+            ref.set_id("hq");
+            v1::Empty none;
+            ok(calls.hostOnline("hq", fleet) && listed(calls) && calls.sparkplug->DeleteHost(&c, ref, &none).ok(),
+               "the host deleted");
+            ok(calls.host("hq", "plant", "quiet-readers", "plants", fleet), "  put again under its id: online");
+            const int births = (int)countOn(watcher, nbirth);
+            fleet.until([] { return false; }, 700);
+            ok((int)countOn(watcher, nbirth) == births, "  it knows no node of before, and asks none");
+        }
+    }
     std::error_code ignored;
     fs::remove_all(dir, ignored);
 }
@@ -5219,6 +5290,7 @@ int main() {
     if (server.started) transientOnADeadLink(server);
 #endif
     edgeValuesThroughRestart();
+    hostAsksNodesItHasSeen();
     if (server.started) kafkaWithoutKafka(server);
     if (server.started) sessionCounters(server);
     if (server.started) listenersLive(server);

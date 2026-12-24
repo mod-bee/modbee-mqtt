@@ -763,7 +763,8 @@ message SparkplugHostRef {
 }
 message SparkplugHostInfo {
   SparkplugHostSpec spec = 1;
-  bool online = 2;                 // its STATE is born, on a connection that is up
+  bool online = 2;                 // its STATE is born and acknowledged on a connection that is up: what a node
+                                   // publishes from now on reaches it
   uint64 nodes = 3;
   uint64 decode_failures = 4;
   uint64 rebirths_requested = 5;

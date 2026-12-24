@@ -454,7 +454,22 @@ struct AppConnections::Host {
     std::map<std::string, Clock::time_point> lastAsked;      // node -> its last rebirth request
     std::map<std::string, mq_time_t> reorderAnswered;        // node -> the gap already answered
     uint64_t rebirths = 0;
-    bool wasBorn = false;
+    // THE NODES IT HAS SEEN BORN, by keyOf(), kept in the state directory
+    // (AppConnections::_hostNodes): a node born while this server was down, or
+    // before its subscription was in effect, and with nothing to report since,
+    // would otherwise not be known until its next message.
+    std::set<std::string>* seen = nullptr;
+    bool seenChanged = false;
+    size_t offlineMax = 0;                                   // offline-nodes-max
+    // What it asks of them as its session begins, until each is born or asked:
+    // the interval, or a full queue, may have the request wait.
+    std::set<std::string> owed;
+    Clock::time_point owedNext;
+    bool kafka = false;                                      // on a Kafka link
+    bool wasHeard = false;
+    // Whether what a node publishes now reaches it. A Kafka link has no
+    // subscription to wait for: what came before it is read too.
+    bool heard() const { return kafka ? library->isBorn() : library->isAnnounced(); }
     uint32_t failures = 0;                                   // decode failures already answered
     // Each node's births as they arrived - "" its NBIRTH, else a device's
     // DBIRTH - for what they say of each metric beside its value (ListNodes):
@@ -485,7 +500,50 @@ struct AppConnections::Host {
             else it = map.erase(it);
         }
     }
+    void sawBorn(const std::string& key) {
+        if (seen == nullptr || !seen->insert(key).second) return;
+        seenChanged = true;
+        // Those not heard again since a restart count as offline ones do.
+        if (seen->size() > library->nodeCount() + offlineMax) keepTrackedSeen();
+    }
+    void keepTrackedSeen() {
+        if (seen == nullptr) return;
+        for (auto it = seen->begin(); it != seen->end();) {
+            if (tracked(*it)) {
+                ++it;
+            } else {
+                it = seen->erase(it);
+                seenChanged = true;
+            }
+        }
+    }
+    // Its session has begun: every node it knows and has not seen born in it.
+    void askAll() {
+        owed.clear();
+        owedNext = Clock::time_point();
+        for (size_t i = 0; i < library->nodeCount(); i++) {
+            const MqttSparkplugTrackedNode* node = library->nodeAt(i);
+            if (node != nullptr) owed.insert(keyOf(node->group.c_str(), node->node.c_str()));
+        }
+        if (!kafka && seen != nullptr) owed.insert(seen->begin(), seen->end());
+    }
+    void askOwed(Clock::time_point now) {
+        if (owed.empty() || now < owedNext) return;
+        owedNext = now + std::chrono::milliseconds(250);
+        for (auto it = owed.begin(); it != owed.end();) {
+            const size_t slash = it->find('/');
+            const std::string group = it->substr(0, slash), node = it->substr(slash + 1);
+            const MqttSparkplugTrackedNode* known = library->findNode(group.c_str(), node.c_str());
+            if ((known != nullptr && known->online) || !library->watching(group.c_str()) ||
+                ask(group.c_str(), node.c_str(), false)) {
+                it = owed.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     void letGoForgotten() {
+        keepTrackedSeen();
         keepTracked(gapsSeen);
         keepTracked(lastAsked);
         keepTracked(reorderAnswered);
@@ -533,6 +591,7 @@ struct AppConnections::Host {
         if (h.birth) {
             h.birthOf = keyOf(in.group, in.node);
             h.birthDevice = in.device ? in.device : "";
+            h.sawBorn(h.birthOf);
         }
         const MqttSparkplugTrackedNode* node = h.library->findNode(in.group, in.node);
         const bool data = in.type == MqttSparkplugType::NData || in.type == MqttSparkplugType::DData;
@@ -2399,6 +2458,9 @@ void AppConnections::startHost(Connection& c) {
         if (one.second.connection != c.spec.id) continue;
         std::unique_ptr<Host> h(new Host());
         h->spec = one.second;
+        h->kafka = c.spec.kafka;
+        h->seen = &_hostNodes[one.first];
+        h->offlineMax = _offlineNodesMax;
         h->library.reset(new MqttSparkplugHost(c.client));
         h->library->metricLimit(h->spec.metricLimit);
         h->library->offlineNodeLimit(_offlineNodesMax);
@@ -2436,16 +2498,18 @@ void AppConnections::serviceHost(Connection& c) {
         h.forgottenSeen = h.library->nodesForgotten();
         h.letGoForgotten();
     }
+    if (h.seenChanged) {
+        h.seenChanged = false;
+        saveHostsSoon();
+    }
     // Its own session begun: every node it knows is asked again - what it
     // missed while it was away.
-    const bool born = h.library->isBorn() && c.client.isConnected();
-    if (born && !h.wasBorn && h.spec.rebirthOnGap) {
-        for (size_t i = 0; i < h.library->nodeCount(); i++) {
-            const MqttSparkplugTrackedNode* node = h.library->nodeAt(i);
-            if (node != nullptr) h.ask(node->group.c_str(), node->node.c_str(), false);
-        }
+    const bool heard = h.heard() && c.client.isConnected();
+    if (heard && h.spec.rebirthOnGap) {
+        if (!h.wasHeard) h.askAll();
+        h.askOwed(Clock::now());
     }
-    h.wasBorn = born;
+    h.wasHeard = heard;
 }
 
 // A KAFKA LINK: Connections.Watch sees it go down when Kafka cannot be
@@ -3601,7 +3665,7 @@ AppSparkplugHostInfo hostInfoOf(const AppSparkplugHostSpec& spec, const AppConne
     AppSparkplugHostInfo info;
     info.spec = spec;
     if (host == nullptr) return info;
-    info.online = connected && host->library->isBorn();
+    info.online = connected && host->heard();
     info.nodes = host->library->nodeCount();
     info.decodeFailures = host->library->decodeFailures();
     info.rebirthsRequested = host->rebirths;
@@ -3640,6 +3704,10 @@ void AppConnections::regroupHost(Host& h, const AppSparkplugHostSpec& spec) {
         if (std::find(spec.groups.begin(), spec.groups.end(), g) != spec.groups.end()) continue;
         h.library->unwatch(g.c_str());
         const std::string prefix = g + "/";
+        for (auto it = h.seen->begin(); it != h.seen->end();) {
+            it = it->compare(0, prefix.size(), prefix) == 0 ? h.seen->erase(it) : std::next(it);
+        }
+        h.seenChanged = true;
         for (auto it = h.births.begin(); it != h.births.end();) {
             it = it->first.compare(0, prefix.size(), prefix) == 0 ? h.births.erase(it) : std::next(it);
         }
@@ -3763,6 +3831,7 @@ bool AppConnections::removeHost(const std::string& id) {
             c.host.reset();
         }
         _hosts.erase(spec);
+        _hostNodes.erase(id);
         saveHosts();
         found = true;
     });
@@ -4805,6 +4874,10 @@ void AppConnections::saveHosts() {
         o.add("rebirthOnGap", h.rebirthOnGap).add("reorderTimeoutMs", (long long)h.reorderTimeoutMs);
         o.add("rebirthMinIntervalMs", (long long)h.rebirthMinIntervalMs);
         o.add("metricLimit", (long long)h.metricLimit);
+        const auto seen = _hostNodes.find(h.id);
+        if (seen != _hostNodes.end() && !seen->second.empty()) {
+            o.raw("nodes", json::array(std::vector<std::string>(seen->second.begin(), seen->second.end())));
+        }
         text += (first ? "\n" : ",\n") + o.str();
         first = false;
     }
@@ -4943,7 +5016,13 @@ bool AppConnections::loadHosts(std::string& error) {
         h.reorderTimeoutMs = (uint32_t)v.integer("reorderTimeoutMs", 2000);
         h.rebirthMinIntervalMs = (uint32_t)v.integer("rebirthMinIntervalMs", 60000);
         h.metricLimit = (uint32_t)v.integer("metricLimit", 1048576);
-        if (!h.id.empty()) _hosts[h.id] = h;
+        if (h.id.empty()) continue;
+        std::vector<std::string> seen;
+        v.strings("nodes", seen);
+        for (const std::string& node : seen) {
+            if (node.find('/') != std::string::npos) _hostNodes[h.id].insert(node);
+        }
+        _hosts[h.id] = h;
     }
     return true;
 }

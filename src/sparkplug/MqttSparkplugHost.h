@@ -547,6 +547,10 @@ public:
     // --- Knowing what is going on ---
     bool isConnected() const { return _client.isConnected(); }
     bool isBorn() const { return _born; }
+    // Its online STATE acknowledged by the server: the subscriptions, sent
+    // before it, are in effect, so what a node publishes from now on is heard.
+    // isBorn() is true from when the STATE was queued.
+    bool isAnnounced() const { return _born && _announced && _client.isConnected(); }
 
     size_t nodeCount() const { return _nodeCount; }
     // The tables grow with what arrives; this says one could not - a node, a
@@ -626,6 +630,8 @@ private:
     void forgetOffline();
     void forgetNodeAt(size_t position);
 
+    static void birthTrampoline(void* context, MqttResult result,
+                                uint16_t packetId);
     static void deathTrampoline(void* context, MqttResult result,
                                 uint16_t packetId);
 
@@ -653,6 +659,7 @@ private:
     char _dialHost[MQ_SP_DIAL_HOST] = {0};
     bool _retargetOwed = false;
     bool _born = false;
+    bool _announced = false;    // this session's online STATE was acknowledged
 
     // A clean disconnect waits for the death certificate to CONCLUDE.
     //

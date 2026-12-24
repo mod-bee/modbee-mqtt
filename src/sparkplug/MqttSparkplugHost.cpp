@@ -421,6 +421,7 @@ bool MqttSparkplugHost::message(const MqttMessage& message) {
 
 void MqttSparkplugHost::sessionEstablished(bool sessionPresent) {
     (void)sessionPresent;
+    _announced = false;
     if (!_active) return;   // a shared client's session; this host stood down
     if (_shared && !_willArmed) {
         // Opened before this host was there, so without its offline STATE.
@@ -498,9 +499,17 @@ bool MqttSparkplugHost::publishBirth() {
     // [tck-id-host-topic-phid-birth-retain] retain MUST be TRUE.
     const bool ok = mq_accepted(
         _client.publishSeries(_topic, (const uint8_t*)json, jsonLength,
-                              MQ_QOS_1, true));
+                              MQ_QOS_1, true, &birthTrampoline, this));
     if (ok) _born = true;
     return ok;
+}
+
+// The STATE concluded: refused as well (a node on another server may still be
+// heard), but not with its session gone - Clean Start, so none outlives it.
+void MqttSparkplugHost::birthTrampoline(void* context, MqttResult result, uint16_t packetId) {
+    (void)packetId;
+    if (result == MqttResult::ConnectionLost || result == MqttResult::SessionLost) return;
+    static_cast<MqttSparkplugHost*>(context)->_announced = true;
 }
 
 bool MqttSparkplugHost::publishDeath(bool awaited) {
