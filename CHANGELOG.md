@@ -11,6 +11,27 @@ minor version may change the API or the configuration, and says how here.
 
 ## [Unreleased]
 
+## [0.1.36]
+
+A Sparkplug host in the server finds every node again after a restart.
+
+### Fixed
+
+- **After a restart of the server, a host could leave a node out of `ListNodes` until the node had news**: one born
+  before the host's subscription was in effect, or that stayed up on another broker meanwhile. A host asks the nodes it
+  knows to be born again as its session begins, but knew none after a restart. The ones it has seen born are now kept
+  with it in the state directory (`sparkplug-hosts.json`, written `write-after-ms` after a new one) and asked - each
+  once, and not one heard born since. `DeleteHost` forgets them.
+- **A rebirth a host could not ask for as its session began was not asked for later**: within
+  `rebirth_min_interval_ms` of the last one, or with the connection's queue full. It is, as soon as it may be.
+- **`SparkplugHostInfo.online` was true before the host could hear.** It was so once the STATE was queued, with the
+  subscriptions still on their way: a birth asked for then could pass it by. It is true once the server has
+  acknowledged the STATE, which follows them.
+
+### Added
+
+- **`MqttSparkplugHost::isAnnounced()`**: the online STATE acknowledged, the subscriptions in effect.
+
 ## [0.1.35]
 
 The Sparkplug edge node's births say when each value was read, and carry every value; `is_transient` is carried.
@@ -1957,7 +1978,8 @@ built from it, as downloads for Linux and Windows and as a Docker image.
   shows how to check one.
 - The Docker image: `ghcr.io/mod-bee/modbee-mqtt:0.1.0`, amd64 and arm64.
 
-[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.35...HEAD
+[Unreleased]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.36...HEAD
+[0.1.36]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.35...v0.1.36
 [0.1.35]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.34...v0.1.35
 [0.1.34]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.33...v0.1.34
 [0.1.33]: https://github.com/mod-bee/modbee-mqtt/compare/v0.1.32...v0.1.33
