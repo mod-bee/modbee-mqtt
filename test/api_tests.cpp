@@ -5203,6 +5203,11 @@ void hostAsksNodesItHasSeen() {
                 return n.online() && n.devices_size() == 2 && n.devices_online_size() == 2;
             }, 5000);
         };
+        // The watcher has its own copy, sooner or later than the host.
+        const auto births = [&](size_t n) {
+            return fleet.until([&] { return countOn(watcher, nbirth) >= n; }) &&
+                   !fleet.until([&] { return countOn(watcher, nbirth) > n; }, 700);
+        };
         for (int life = 0; life < 3; life++) {
             Server server(0, dir.string());
             EdgeCalls calls(server);
@@ -5218,14 +5223,13 @@ void hostAsksNodesItHasSeen() {
                 spec.add_devices("Valve");
                 *spec.add_metrics() = EdgeCalls::declared("speed", "d");
                 ok(there.connection("ups") && there.put(spec) && listed(calls), "  a node there, born: listed, its devices online");
-                ok(countOn(watcher, nbirth) == 1, "  asked nothing: one birth");
+                ok(births(1), "  asked nothing: one birth");
                 continue;
             }
             const std::string again = life == 1 ? "started again" : "and again";
             ok(calls.hostOnline("hq", fleet), again + ": the host online");
             ok(listed(calls), "  the node, up and silent all along, listed, both devices online (before: not until it had news)");
-            fleet.until([] { return false; }, 700);
-            ok(countOn(watcher, nbirth) == (size_t)(life + 1), "  asked once: one birth more");
+            ok(births((size_t)life + 1), "  asked once: one birth more");
         }
         // Deleted, what it had seen goes with it.
         {
@@ -5239,9 +5243,7 @@ void hostAsksNodesItHasSeen() {
             ok(calls.hostOnline("hq", fleet) && listed(calls) && calls.sparkplug->DeleteHost(&c, ref, &none).ok(),
                "the host deleted");
             ok(calls.host("hq", "plant", "quiet-readers", "plants", fleet), "  put again under its id: online");
-            const int births = (int)countOn(watcher, nbirth);
-            fleet.until([] { return false; }, 700);
-            ok((int)countOn(watcher, nbirth) == births, "  it knows no node of before, and asks none");
+            ok(births(4), "  it knows no node of before, and asks none");
         }
     }
     std::error_code ignored;
