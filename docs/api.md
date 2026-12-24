@@ -796,6 +796,14 @@ MqttResult unsubscribe(const char* filter,
 subscription is a standing intent the library owns: it is established when
 possible and re-issued on reconnect whenever the broker reports no session.
 
+**`onComplete` is called once for each session the subscription is asked of**,
+with the same `context` every time. So `context` outlives the subscription, not
+its first answer; an object that goes sooner is let go with
+`forgetCompletions(context)`, which the handler itself may call.
+
+**Unsubscribing gives the subscription up at once**: it is not re-issued, even
+when the link goes before the broker has answered.
+
 For the 5.0 options, build the byte rather than remembering the bits:
 
 ```cpp

@@ -12,6 +12,7 @@
 #include "TestClient.h"
 #include "sparkplug/MqttSparkplugHost.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -985,6 +986,177 @@ void passwordHashes() {
 // A HOST'S STATE QUEUED IS NOT YET A HOST THAT HEARS: its SUBSCRIBE is still on
 // its way, and a node's birth taken meanwhile passes it by. The order made
 // certain here: the server reads nothing from when the STATE is queued.
+// What a subscription's handler is owed, over sessions, with the answers
+// late or lost.
+struct Caller {
+    MqttClient* client = nullptr;
+    int calls = 0;
+    bool last = false;                  // let go at its first call, as one that frees itself does
+    std::vector<MqttResult> results;
+    static void answered(void* context, MqttResult result, uint16_t) {
+        Caller& self = *static_cast<Caller*>(context);
+        self.calls++;
+        self.results.push_back(result);
+        if (self.last) {
+            self.client->forgetCompletions(&self);
+            delete &self;
+        }
+    }
+};
+
+void subscriptionsOverSessions() {
+    check::section("a subscription's handler and its filter over sessions: answers late, links lost in between");
+    for (const bool present : {false, true}) {
+        const std::string kind = present ? " (the session kept)" : " (a new session)";
+        check::ScriptedBroker peer;
+        Client c("caller", peer.port());
+        if (present) c.persistent(600);
+        const auto until = [&](const std::function<bool()>& done) {
+            return check::until(done, [&] { peer.poll(); c.mqtt.poll(); }, 5000);
+        };
+        const auto again = [&] {
+            peer.drop();
+            if (!until([&] { return !c.mqtt.isConnected(); })) return false;
+            peer.remembers = present;
+            const int before = peer.connects;
+            c.mqtt.connect();
+            return until([&] { return peer.connects > before && c.mqtt.isConnected(); });
+        };
+        // What was asked settles: nothing more in a while.
+        const auto settled = [&] {
+            const auto stop = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
+            while (std::chrono::steady_clock::now() < stop) { peer.poll(); c.mqtt.poll(); }
+        };
+        const auto count = [&](const std::string& what) {
+            return (int)std::count(peer.asked.begin(), peer.asked.end(), what);
+        };
+        c.start();
+        ok(until([&] { return c.mqtt.isConnected(); }), "connected" + kind);
+
+        // Its handler called at each session the filter is asked of.
+        Caller kept;
+        peer.answer = false;
+        c.mqtt.subscribe("kept", MQ_QOS_1, &Caller::answered, &kept);
+        ok(until([&] { return peer.wasAsked("+kept"); }) && kept.calls == 0, "  asked, not answered yet");
+        ok(again() && until([&] { return peer.wasAsked("+kept"); }), "  the link lost: asked again");
+        settled();
+        equal<int>("  once", count("+kept"), 1);
+        peer.answer = true;
+        ok(until([&] { return !kept.results.empty() && kept.results.back() == MqttResult::Ok; }), "  and answered to the same caller");
+
+        // One that lets go at its first call is not called again.
+        Caller* once = new Caller;
+        once->client = &c.mqtt;
+        once->last = true;
+        peer.answer = false;
+        c.mqtt.subscribe("once", MQ_QOS_1, &Caller::answered, once);
+        ok(until([&] { return peer.wasAsked("+once"); }), "one that frees itself at its first call");
+        peer.answer = true;
+        ok(again(), "  the link lost before the answer");
+        settled();
+        ok(again(), "  and once more: never called with what it freed");
+
+        // Unsubscribed is unsubscribed, answered or not.
+        c.mqtt.subscribe("gone", MQ_QOS_1);
+        until([&] { return peer.wasAsked("+gone"); });
+        settled();
+        peer.answer = false;
+        c.mqtt.unsubscribe("gone");
+        ok(until([&] { return peer.wasAsked("-gone"); }), "unsubscribed, the link lost before the answer");
+        ok(again(), "  connected again");
+        settled();
+        ok(!peer.wasAsked("+gone"), "  not subscribed again");
+        peer.answer = true;
+        settled();
+
+        // Unsubscribed while its SUBSCRIBE is unanswered.
+        peer.answer = false;
+        c.mqtt.subscribe("brief", MQ_QOS_1);
+        until([&] { return peer.wasAsked("+brief"); });
+        c.mqtt.unsubscribe("brief");
+        until([&] { return peer.wasAsked("-brief"); });
+        ok(again(), "unsubscribed before its SUBSCRIBE was answered, the link lost");
+        settled();
+        ok(!peer.wasAsked("+brief"), "  not subscribed again");
+
+        // Unsubscribed and subscribed again before the answers: it stands.
+        c.mqtt.subscribe("back", MQ_QOS_1);
+        c.mqtt.unsubscribe("back");
+        c.mqtt.subscribe("back", MQ_QOS_1);
+        ok(until([&] { return count("+back") == 2; }), "unsubscribed and subscribed again");
+        ok(again(), "  the link lost before any answer");
+        settled();
+        ok(!peer.asked.empty() && count("+back") == 1 && count("-back") == 0, "  subscribed, and not taken back");
+        peer.answer = true;
+        settled();
+        peer.remembers = false;
+        ok(again() && until([&] { return peer.connects > 0; }), "  a link lost again");
+        settled();
+        ok(present || count("+back") == 1, "  still subscribed");
+        c.mqtt.end();
+    }
+}
+
+// More conclusions at once than one pass gives: the rest wait for the next,
+// where forgetCompletions() finds them as well.
+void forgottenWhileOwed() {
+    check::section("a caller let go while it is still owed answers is not called with them");
+    check::ScriptedBroker peer;
+    peer.answer = false;
+    Client c("owed", peer.port());
+    struct Owner {
+        MqttClient* client;
+        int calls = 0;
+        int* all;
+        std::vector<Owner*>* rest;
+        static void told(void* context, MqttResult, uint16_t) {
+            Owner& self = *static_cast<Owner*>(context);
+            (*self.all)++;
+            std::vector<Owner*>& rest = *self.rest;
+            if (&self != rest.front()) return;
+            // The first one told, from inside: every publish concludes now, and is owed.
+            if (self.calls++ == 0) self.client->end();
+        }
+        static void letGo(void* context, MqttResult, uint16_t) {
+            Owner& self = *static_cast<Owner*>(context);
+            std::vector<Owner*>& rest = *self.rest;
+            for (size_t i = 1; i < rest.size(); i++) {
+                self.client->forgetCompletions(rest[i]);
+                delete rest[i];
+            }
+            rest.resize(1);
+            (*self.all)++;
+        }
+    };
+    int all = 0;
+    std::vector<Owner*> owners;
+    c.start();
+    ok(check::until([&] { return c.mqtt.isConnected(); }, [&] { peer.poll(); c.mqtt.poll(); }), "connected");
+    // The first told ends the client; 64 more are told in that pass; the 66th,
+    // at the next, lets go of all those after it.
+    Owner first{&c.mqtt, 0, &all, &owners}, chief{&c.mqtt, 0, &all, &owners};
+    std::vector<Owner*> filler;
+    owners.push_back(&first);
+    const auto ask = [&](Owner* who, MqttCompletionFn fn, int n) {
+        c.mqtt.subscribe(("owed/" + std::to_string(n)).c_str(), MQ_QOS_1, fn, who);
+    };
+    int n = 0;
+    ask(&first, &Owner::told, n++);
+    for (int i = 0; i < 64; i++) {
+        filler.push_back(new Owner{&c.mqtt, 0, &all, &owners});
+        ask(filler.back(), &Owner::told, n++);
+    }
+    ask(&chief, &Owner::letGo, n++);
+    for (int i = 0; i < 20; i++) {
+        owners.push_back(new Owner{&c.mqtt, 0, &all, &owners});
+        ask(owners.back(), &Owner::told, n++);
+    }
+    c.mqtt.end();
+    equal<int>("told: the 65 before it and itself, none it let go", all, 66);
+    equal<size_t>("  let go", owners.size(), 1);
+    for (Owner* one : filler) delete one;
+}
+
 void sparkplugHostAnnounced() {
     check::section("a Sparkplug host: announced once the server has taken its subscriptions and its STATE");
     Bench bench;
@@ -1024,5 +1196,7 @@ int main() {
     keptPaced();
     passwordHashes();
     sparkplugHostAnnounced();
+    subscriptionsOverSessions();
+    forgottenWhileOwed();
     return check::report("broker_tests");
 }

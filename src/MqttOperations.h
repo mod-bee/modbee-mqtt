@@ -287,6 +287,13 @@ public:
 
     MqttOperation* findByPacketId(uint16_t packetId);
 
+    // The operations live now, told apart from any queued later - by a handler,
+    // while a walk retires others; see the .cpp.
+    uint32_t mark() const { return _nextOpId; }
+    bool queuedBefore(const MqttOperation& operation, uint32_t mark) const {
+        return operation.inUse() && (int32_t)(operation.opId - mark) < 0;
+    }
+
     // Direct access to a slot, for the few callers that need to walk. Returns
     // null past the end; the slot may be unused, which inUse() answers.
     MqttOperation* at(size_t index) {
@@ -347,11 +354,6 @@ private:
     MQ_LIST(Deferred, MQTT_DEFERRED_COMPLETIONS) _deferred;
     int _dispatchDepth = 0;
 
-    // The live operations at the moment a conclude* walk starts; see the .cpp.
-    uint32_t mark() const { return _nextOpId; }
-    bool queuedBefore(const MqttOperation& operation, uint32_t mark) const {
-        return operation.inUse() && (int32_t)(operation.opId - mark) < 0;
-    }
     size_t slots() const { return _ops.capacity(); }
 
     // Bounded, because "a handler may defer another" has no natural end. Every
@@ -369,6 +371,7 @@ private:
 
     void dispatch(MqttCompletionFn handler, void* context,
                   MqttResult result, uint16_t packetId);
+    void drain(size_t most);
 
 public:
     // Runs conclusions carried over from a previous pass. Called at the top of

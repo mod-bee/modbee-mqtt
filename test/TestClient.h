@@ -112,6 +112,101 @@ struct Client {
 };
 
 
+// A BROKER THAT ANSWERS WHEN IT IS TOLD TO, one connection at a time, MQTT 5:
+// for an answer that comes late or never, and a link lost in between. What
+// each session was asked for is kept, in order: "+filter" a SUBSCRIBE,
+// "-filter" an UNSUBSCRIBE.
+struct ScriptedBroker {
+    MqttTcpListener listener;
+    MqttTransport* link = nullptr;
+    std::vector<uint8_t> in;
+    bool welcome = true, answer = true;     // a CONNACK, a SUBACK or UNSUBACK
+    bool remembers = false;                 // the CONNACK says the session is present
+    uint8_t code = 0;                       // what a SUBACK says
+    bool greeted = false;                   // the CONNECT of this connection was answered
+    int connects = 0;
+    std::vector<std::string> asked;         // of this session
+    std::vector<std::vector<uint8_t>> owed; // answers not given
+
+    ScriptedBroker() {
+        listener.configure("127.0.0.1", 0, 4);
+        listener.begin();
+    }
+    ~ScriptedBroker() {
+        drop();
+        listener.end();
+    }
+    uint16_t port() const { return listener.boundPort(); }
+    bool wasAsked(const std::string& what) const {
+        for (const std::string& a : asked) if (a == what) return true;
+        return false;
+    }
+    void drop() {
+        if (link) link->end();
+        link = nullptr;
+        in.clear();
+        owed.clear();
+        greeted = false;
+    }
+    void poll() {
+        if (MqttTransport* came = listener.accept()) {
+            drop();
+            link = came;
+            asked.clear();
+        }
+        if (link == nullptr) return;
+        uint8_t some[4096];
+        while (size_t n = link->read(some, sizeof some)) in.insert(in.end(), some, some + n);
+        while (take()) {}
+        if (link == nullptr) return;
+        if (answer) {
+            for (const auto& one : owed) link->write(one.data(), one.size());
+            owed.clear();
+        }
+    }
+
+private:
+    // The first packet of what came, once all of it is here.
+    bool take() {
+        size_t length = 0, at = 1;
+        for (unsigned shift = 0;; shift += 7) {
+            if (at >= in.size()) return false;
+            const uint8_t b = in[at++];
+            length |= (size_t)(b & 0x7F) << shift;
+            if ((b & 0x80) == 0) break;
+        }
+        if (in.size() < at + length) return false;
+        const uint8_t type = in[0] >> 4;
+        if (type == 1 && !welcome) return false;            // the CONNECT waits
+        const std::vector<uint8_t> body(in.begin() + (long)at, in.begin() + (long)(at + length));
+        in.erase(in.begin(), in.begin() + (long)(at + length));
+        if (type == 1) {
+            const uint8_t connack[] = {0x20, 3, (uint8_t)(remembers ? 1 : 0), 0, 0};
+            link->write(connack, sizeof connack);
+            connects++;
+            greeted = true;
+        } else if (type == 8 || type == 10) {
+            size_t next = 3 + body[2];                      // the identifier, no property over 127 bytes
+            std::vector<uint8_t> ack = {(uint8_t)(type == 8 ? 0x90 : 0xB0), 4, body[0], body[1], 0,
+                                        type == 8 ? code : (uint8_t)0};
+            while (next + 2 <= body.size()) {
+                const size_t size = (size_t)body[next] << 8 | body[next + 1];
+                asked.push_back((type == 8 ? "+" : "-") + std::string(body.begin() + (long)next + 2,
+                                                                     body.begin() + (long)(next + 2 + size)));
+                next += 2 + size + (type == 8 ? 1 : 0);
+            }
+            owed.push_back(ack);
+        } else if (type == 12) {
+            const uint8_t pong[] = {0xD0, 0};
+            link->write(pong, sizeof pong);
+        } else if (type == 14) {
+            drop();
+            return false;
+        }
+        return true;
+    }
+};
+
 // Clients made here are polled together, with `serve` - a broker's poll(),
 // or nothing for a server on threads of its own.
 struct Fleet {

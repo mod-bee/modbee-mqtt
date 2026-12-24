@@ -137,7 +137,8 @@ struct MqttStoredSubscription {
     // ordinary case there is: subscribing in setup().
     //
     // Kept across reconnects too, so a subscription re-issued onto a fresh
-    // session concludes to the same caller as the first time.
+    // session concludes to the same caller as the first time - called again
+    // for each session it is re-issued on (MqttClient::subscribe).
     MqttCompletionFn onComplete = nullptr;
     void* context = nullptr;
 
@@ -239,6 +240,8 @@ public:
     void markSubscriptionEstablished(const uint8_t* filter, uint16_t length);
     size_t subscriptionCount() const;
     const MqttStoredSubscription* subscriptionAt(size_t index) const;
+    // The one for exactly this filter, or null.
+    const MqttStoredSubscription* subscriptionFor(const uint8_t* filter, uint16_t length) const;
     // No subscription keeps `context` as its completion's context: a
     // reissue after a reconnect would otherwise hand it back to the client
     // (MqttClient::forgetCompletions).

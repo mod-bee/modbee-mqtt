@@ -425,6 +425,12 @@ public:
     // caller that has to watch for the connection itself is a caller that has
     // to know the protocol's own rules, and only one that polls every scan
     // gets the behaviour at all.
+    //
+    // ITS HANDLER IS CALLED ONCE FOR EACH SESSION THE SUBSCRIPTION IS ASKED OF,
+    // not once: a subscription is issued again on every session that does not
+    // have it, and concludes to the same handler and context each time. So
+    // `context` outlives the subscription, not its first answer - or is let go
+    // with forgetCompletions(), which the handler itself may call.
     MqttResult subscribe(const char* filter, uint8_t qos = MQ_QOS_0,
                          MqttCompletionFn onComplete = nullptr, void* context = nullptr);
 
@@ -434,6 +440,9 @@ public:
                                     MqttCompletionFn onComplete = nullptr,
                                     void* context = nullptr);
 
+    // The subscription is given up as this is accepted: it is not issued again,
+    // whether the peer has answered or not. Subscribed again meanwhile, it
+    // stands. Its handler is called once.
     MqttResult unsubscribe(const char* filter,
                            MqttCompletionFn onComplete = nullptr, void* context = nullptr);
 
@@ -730,6 +739,8 @@ private:
     void sendConnect();
     void establishSession(bool sessionPresent);
     void reissueSubscriptions();
+    void dropOldSubscribes();
+    void dropOldUnsubscribes(uint32_t before);
 
     // Tears the connection down. MQTT has no resynchronisation: one stray
     // octet desynchronises for good, so a malformed packet ends the

@@ -366,6 +366,11 @@ void MqttSession::forgetContext(const void* context) {
     }
 }
 
+const MqttStoredSubscription* MqttSession::subscriptionFor(const uint8_t* filter, uint16_t length) const {
+    const int index = indexOfSubscription(filter, length);
+    return index >= 0 ? &_subscriptions[index] : nullptr;
+}
+
 const MqttStoredSubscription* MqttSession::subscriptionAt(size_t index) const {
     size_t seen = 0;
     for (int i = 0; i < MQ_SUBSCRIPTION_SLOTS; i++) {

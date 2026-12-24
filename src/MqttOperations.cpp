@@ -392,7 +392,8 @@ void MqttOperations::dispatch(MqttCompletionFn handler, void* context,
                               MqttResult result, uint16_t packetId) {
     if (!handler) return;
 
-    if (_dispatchDepth > 0) {
+    const bool nested = _dispatchDepth > 0;
+    if (nested) {
         // A conclusion reached while a handler is already running is queued
         // rather than nested. Without this the depth is unbounded: a handler
         // told its publish was superseded that publishes again supersedes the
@@ -433,32 +434,42 @@ void MqttOperations::dispatch(MqttCompletionFn handler, void* context,
 
     handler(context, result, packetId);
 
-    // Drained with an index rather than an iterator: a deferred handler may
-    // defer another, which pushes onto this very vector. And bounded, because
-    // "may defer another" has no natural end - every entry is a real
-    // conclusion owed to somebody, so none is discarded, the drain just stops
-    // and the rest are carried to the next call.
-    size_t drained = 0;
-    while (drained < _deferred.size() && drained < kMaxDrainPerDispatch) {
-        const Deferred owed = _deferred[drained];
-        drained++;
-        if (owed.handler) owed.handler(owed.context, owed.result, owed.packetId);
-    }
+    // ONLY THE OUTERMOST CALL DRAINS. One run a level deeper, because the list
+    // was full, is inside the drain already going on: draining from the front
+    // again ran what that one had run, a second time.
+    if (nested) return;
 
-    if (drained < _deferred.size()) {
-        _deferred.erase(_deferred.begin(), _deferred.begin() + (long)drained);
-    } else {
-        _deferred.clear();
+    // Bounded, because "may defer another" has no natural end - every entry is
+    // a real conclusion owed to somebody, so none is discarded, the drain just
+    // stops and the rest are carried to the next call.
+    drain(kMaxDrainPerDispatch);
+}
+
+// Runs the first `most` conclusions owed, in order, those owed meanwhile
+// included. THEY STAY IN THE LIST UNTIL THEY ARE PAID, where forgetContext()
+// finds them: a handler that lets go of an object may be followed by another
+// conclusion for that same object. By index, not iterator: a handler may
+// defer another, which pushes onto this very list.
+void MqttOperations::drain(size_t most) {
+    // What was run leaves the list whatever the last handler did.
+    struct Paid {
+        MQ_LIST(Deferred, MQTT_DEFERRED_COMPLETIONS)& owed;
+        size_t count = 0;
+        explicit Paid(MQ_LIST(Deferred, MQTT_DEFERRED_COMPLETIONS)& list) : owed(list) {}
+        ~Paid() {
+            if (count < owed.size()) owed.erase(owed.begin(), owed.begin() + (long)count);
+            else owed.clear();
+        }
+    } paid(_deferred);
+    while (paid.count < _deferred.size() && paid.count < most) {
+        const Deferred owed = _deferred[paid.count];
+        paid.count++;
+        if (owed.handler) owed.handler(owed.context, owed.result, owed.packetId);
     }
 }
 
 void MqttOperations::drainDeferred() {
     if (_dispatchDepth > 0 || _deferred.empty()) return;
-
-    // Swapped out before any handler runs, for the same reason as everywhere
-    // else here: a handler may queue work, which pushes onto this vector.
-    MQ_LIST(Deferred, MQTT_DEFERRED_COMPLETIONS) owed;
-    owed.swap(_deferred);
 
     // Guarded for the same reason as dispatch(): a handler that throws must
     // not leave this counter raised for the life of the process.
@@ -468,11 +479,7 @@ void MqttOperations::drainDeferred() {
         ~DepthGuard() { depth--; }
     } guard(_dispatchDepth);
 
-    for (size_t i = 0; i < owed.size(); i++) {
-        if (owed[i].handler) {
-            owed[i].handler(owed[i].context, owed[i].result, owed[i].packetId);
-        }
-    }
+    drain(_deferred.size());
 }
 
 #if MQTT_LEAN

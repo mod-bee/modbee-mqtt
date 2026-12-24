@@ -1035,6 +1035,9 @@ void MqttClient::establishSession(bool sessionPresent) {
         }
     }
 
+    dropOldSubscribes();
+    const uint32_t before = _operations.mark();
+
     // R7: THE HOOK RUNS BEFORE ANYTHING QUEUED IS SENT, AND WHAT IT QUEUES
     // GOES FIRST.
     //
@@ -1058,6 +1061,40 @@ void MqttClient::establishSession(bool sessionPresent) {
         _operations.setPriorityMode(false);
     }
     reissueSubscriptions();
+    dropOldUnsubscribes(before);
+}
+
+// A SUBSCRIBE LEFT FROM THE LAST CONNECTION DOES NOT GO AGAIN. What stands is
+// in the session, and reissueSubscriptions() sends it; the old one went as
+// well - a second time, and behind an UNSUBSCRIBE the hook queues, which left
+// the peer with a subscription nobody holds. Its handler is not called when
+// the one sent in its place answers to the same caller.
+void MqttClient::dropOldSubscribes() {
+    const uint32_t before = _operations.mark();
+    for (size_t index = 0;; index++) {
+        MqttOperation* op = _operations.at(index);
+        if (op == nullptr) return;
+        if (op->kind != MqttOpKind::Subscribe || !_operations.queuedBefore(*op, before)) continue;
+        const MqttStoredSubscription* held =
+            _session.subscriptionFor(op->topic.data(), (uint16_t)op->topic.size());
+        if (held && !held->established && held->onComplete == op->onComplete && held->context == op->context) {
+            op->onComplete = nullptr;
+        }
+        _operations.concludeByOpId(op->opId, MqttResult::ConnectionLost);
+    }
+}
+
+// An UNSUBSCRIBE left from the last connection goes again, unless its filter
+// was subscribed again since: that SUBSCRIBE goes first, and this one would
+// take it back.
+void MqttClient::dropOldUnsubscribes(uint32_t before) {
+    for (size_t index = 0;; index++) {
+        MqttOperation* op = _operations.at(index);
+        if (op == nullptr) return;
+        if (op->kind != MqttOpKind::Unsubscribe || !_operations.queuedBefore(*op, before)) continue;
+        if (_session.subscriptionFor(op->topic.data(), (uint16_t)op->topic.size()) == nullptr) continue;
+        _operations.concludeByOpId(op->opId, MqttResult::ConnectionLost);
+    }
 }
 
 void MqttClient::reissueSubscriptions() {
@@ -1319,9 +1356,6 @@ void MqttClient::handleSubAck(const MqttFixedHeader& header, const MqttPacket& p
         if (_activeVersion == MqttVersion::V5 && ack.count > 0) {
             result = mq_reasonToResult(ack.reasons[0], MQ_PKT_UNSUBACK);
             _status.lastReasonCode = ack.reasons[0];
-        }
-        if (op) {
-            _session.removeSubscription(op->topic.data(), (uint16_t)op->topic.size());
         }
     }
 
@@ -2185,7 +2219,12 @@ MqttResult MqttClient::unsubscribe(const char* filter,
     op.supersedable = false;
     op.onComplete = onComplete;
     op.context = context;
-    return _operations.add(op);
+    const MqttResult queued = _operations.add(op);
+    // The standing intent goes with the call, not with the peer's answer. Kept
+    // until then, it was issued again on the next session when the link went
+    // first - and the answer took with it a subscription made again meanwhile.
+    if (mq_accepted(queued)) _session.removeSubscription(span.data, span.length);
+    return queued;
 }
 
 // Handles first, then the callback. A caller that polls and a caller that
