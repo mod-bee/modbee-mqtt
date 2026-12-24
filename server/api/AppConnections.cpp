@@ -731,8 +731,14 @@ struct AppConnections::EdgeNode {
     // used, so a node started again moves on from it rather than from zero,
     // and every metric's current value with when it was set, so the birth
     // after a restart carries what the application last gave - not nulls,
-    // which a host would put over the values it had.
-    std::vector<uint64_t> setAtMs;
+    // which a host would put over the values it had. A transient one is not
+    // written: it is not to be stored anywhere.
+    //
+    // By index: whether the application gave it a value. Not given, the
+    // library has a null since it was declared (declareMetric).
+    std::vector<char> given;
+    // When its current value was set, as the application said; 0: none given.
+    uint64_t givenAt(size_t index) const { return given[index] ? library->valueTimeAt(index) : 0; }
     int savedBdSeq = -1;
     bool valuesChanged = false, saveFailed = false;
     Clock::time_point savedAt;
@@ -793,10 +799,14 @@ struct AppConnections::EdgeNode {
     std::string firstKey() const { return "sparkplug-node-first:" + spec.id; }
     const char* device(const std::string& d) const { return d.empty() ? nullptr : d.c_str(); }
     // A metric's current value - what the next NDATA, or the next birth,
-    // carries - its text in `values`. Whether it changed.
-    bool setCurrent(size_t index, MqttSparkplugValue value, const std::string& text, uint64_t at) {
-        // The text it replaces lives until setAt() has compared the two: the
-        // library's current value still points into it.
+    // carries, with its own time and quality - its text in `values`. Given,
+    // whether or not it changed: one published live is the library's current
+    // value already, and was taken for never given - null in the next birth
+    // of a declaration changed, and after a restart. Refused, it is not.
+    void setCurrent(size_t index, MqttSparkplugValue value, const std::string& text, uint64_t at, int32_t quality,
+                    bool transient) {
+        // The text it replaces lives until setTimedAt() has compared the two:
+        // the library's current value still points into it.
         std::string previous;
         if (value.isSpan() && !value.isNull) {
             if (!values[index]) values[index].reset(new std::string());
@@ -805,16 +815,15 @@ struct AppConnections::EdgeNode {
             value.as.bytes.data = (const uint8_t*)values[index]->data();
             value.as.bytes.length = (uint32_t)values[index]->size();
         }
-        if (!library->setAt(index, value)) return false;
-        setAtMs[index] = at;
+        if (!library->setTimedAt(index, value, at, quality, transient)) return;
+        given[index] = 1;
         valuesChanged = true;
-        return true;
     }
     // The tables by index, as long as the library's.
     void sized() {
         const size_t n = library->pointCount();
         values.resize(n);
-        setAtMs.resize(n, 0);
+        given.resize(n, 0);
         first.resize(n, 0);
     }
 };
@@ -869,8 +878,11 @@ bool valueOfKept(const AppMessage& m, AppSparkplugSet& set) {
     return true;
 }
 
-// Declared on the node with what its births say; its index, or -1.
-int declareMetric(MqttSparkplugNode& node, const AppSparkplugMetricDeclaration& m) {
+// Declared on the node with what its births say; its index, or -1. Its value
+// a null since `since`: that is when it was not known, not the moment of each
+// birth that says so - which, later than a value read before the birth and
+// given after it, had a host keep the null.
+int declareMetric(MqttSparkplugNode& node, const AppSparkplugMetricDeclaration& m, uint64_t since) {
     const MqttSparkplugDataType type = (MqttSparkplugDataType)m.datatype;
     const char* device = m.device.empty() ? nullptr : m.device.c_str();
     if (device) {
@@ -882,6 +894,10 @@ int declareMetric(MqttSparkplugNode& node, const AppSparkplugMetricDeclaration& 
     }
     const int at = node.indexOf(device, m.name.c_str());
     if (at < 0) return -1;
+    MqttSparkplugValue none;
+    none.type = type;
+    none.isNull = true;
+    node.setTimedAt((size_t)at, none, since);
     const bool range = m.hasRange && m.low < m.high;
     if (m.properties.empty()) {
         if (!m.units.empty()) node.unitsAt((size_t)at, m.units.c_str());
@@ -1776,7 +1792,8 @@ void AppConnections::startEdgeNode(Connection& c) {
         for (const AppSparkplugTemplateDefinition& t : e->spec.templates) {
             node.declareTemplate(t.name.c_str(), (const uint8_t*)t.encoded.data(), t.encoded.size());
         }
-        for (const AppSparkplugMetricDeclaration& m : e->spec.metrics) declareMetric(node, m);
+        const uint64_t since = (uint64_t)utcNowMs();
+        for (const AppSparkplugMetricDeclaration& m : e->spec.metrics) declareMetric(node, m, since);
         e->sized();
         for (const AppSparkplugMetricDeclaration& m : e->spec.metrics) {
             const int at = node.indexOf(e->device(m.device), m.name.c_str());
@@ -1867,9 +1884,8 @@ void AppConnections::restoreSome(Connection& c) {
             if (!valueOfKept(k.message, set)) continue;
             const int at = node.indexOf(e.device(k.message.clientId), set.name.c_str());
             if (at < 0 || node.pointAt((size_t)at)->type != set.value.type) continue;
-            if (set.timestamp >= e.setAtMs[(size_t)at]) {
-                e.setCurrent((size_t)at, set.value, set.text, set.timestamp);
-                node.qualityAt((size_t)at, set.quality);
+            if (set.timestamp >= e.givenAt((size_t)at)) {
+                e.setCurrent((size_t)at, set.value, set.text, set.timestamp, set.quality, false);
             }
         }
     }
@@ -2007,8 +2023,8 @@ void AppConnections::restoreReplay(EdgeNode& e) {
             continue;
         }
         restored++;
-        if (r.timestamp >= e.setAtMs[(size_t)at] && e.setCurrent((size_t)at, value, std::string(), r.timestamp)) {
-            node.qualityAt((size_t)at, r.quality);
+        if (r.timestamp >= e.givenAt((size_t)at)) {
+            e.setCurrent((size_t)at, value, std::string(), r.timestamp, r.quality, false);
         }
     }
     writeJournal(e);
@@ -2319,7 +2335,8 @@ void AppConnections::saveEdgeState(EdgeNode& e, bool now) {
     for (const AppSparkplugMetricDeclaration& m : e.spec.metrics) {
         if (!m.device.empty() && e.spec.liveOnlyDevices.count(m.device)) continue;   // not declared after a restart
         const int index = node.indexOf(e.device(m.device), m.name.c_str());
-        if (index < 0 || e.setAtMs[(size_t)index] == 0) continue;     // never set
+        if (index < 0 || !e.given[(size_t)index]) continue;            // never set
+        if (node.isTransientAt((size_t)index)) continue;               // not to be stored
         const MqttSparkplugValue v = node.valueAt((size_t)index);
         json::Object o;
         o.add("device", m.device).add("name", m.name).add("type", (long long)v.type).add("null", v.isNull);
@@ -2328,7 +2345,7 @@ void AppConnections::saveEdgeState(EdgeNode& e, bool now) {
         } else {
             o.add("bits", std::to_string(v.as.unsignedValue));
         }
-        o.add("at", (long long)e.setAtMs[(size_t)index]);
+        o.add("at", (long long)e.givenAt((size_t)index));
         if (node.qualityOf((size_t)index) != MQ_SP_QUALITY_GOOD) o.add("quality", (long long)node.qualityOf((size_t)index));
         values += (first ? "\n" : ",\n") + o.str();
         first = false;
@@ -2369,8 +2386,8 @@ void AppConnections::loadEdgeState(EdgeNode& e) {
         } else {
             value.as.unsignedValue = std::strtoull(m.str("bits").c_str(), nullptr, 10);
         }
-        e.setCurrent((size_t)index, value, bytes, (uint64_t)m.integer("at"));
-        node.qualityAt((size_t)index, (int32_t)m.integer("quality", MQ_SP_QUALITY_GOOD));
+        e.setCurrent((size_t)index, value, bytes, (uint64_t)m.integer("at"),
+                     (int32_t)m.integer("quality", MQ_SP_QUALITY_GOOD), false);
     }
     e.valuesChanged = false;
 }
@@ -4048,12 +4065,14 @@ bool sameSession(const AppSparkplugEdgeNodeSpec& a, const AppSparkplugEdgeNodeSp
 }
 
 // The current values of one device's metrics (-1: the node's own), by name,
-// to be given back once it is declared again.
+// to be given back once it is declared again. Of one never given, since when.
 struct Held {
     MqttSparkplugValue value;
     std::string text;
     uint64_t at = 0;
     int32_t quality = MQ_SP_QUALITY_GOOD;
+    bool given = false;
+    bool transient = false;
 };
 
 std::map<std::string, Held> holdValues(const AppConnections::EdgeNode& e, int device) {
@@ -4061,12 +4080,14 @@ std::map<std::string, Held> holdValues(const AppConnections::EdgeNode& e, int de
     const MqttSparkplugNode& node = *e.library;
     for (size_t i = 0; i < node.pointCount(); i++) {
         const MqttSparkplugPoint* p = node.pointAt(i);
-        if (p->device != device || e.setAtMs[i] == 0) continue;
+        if (p->device != device) continue;
         Held h;
         h.value = node.valueAt(i);
         if (h.value.isSpan() && !h.value.isNull) h.text.assign((const char*)h.value.as.bytes.data, h.value.as.bytes.length);
-        h.at = e.setAtMs[i];
+        h.at = node.valueTimeAt(i);
         h.quality = node.qualityOf(i);
+        h.given = e.given[i] != 0;
+        h.transient = node.isTransientAt(i);
         held[p->name] = h;
     }
     return held;
@@ -4081,13 +4102,13 @@ void dropIndices(AppConnections::EdgeNode& e, int device) {
         if (node.pointAt(i)->device == device) continue;
         if (kept != i) {
             e.values[kept] = std::move(e.values[i]);
-            e.setAtMs[kept] = e.setAtMs[i];
+            e.given[kept] = e.given[i];
             e.first[kept] = e.first[i];
         }
         kept++;
     }
     e.values.resize(kept);
-    e.setAtMs.resize(kept);
+    e.given.resize(kept);
     e.first.resize(kept);
 }
 
@@ -4107,15 +4128,20 @@ void AppConnections::redeclare(Connection& c, const AppSparkplugEdgeNodeSpec& ne
     MqttSparkplugNode& node = *e.library;
     const AppSparkplugEdgeNodeSpec was = e.spec;
     const bool rebirth = !sameDeclarations(was, next, "") || !sameTemplates(was, next);
+    const uint64_t since = (uint64_t)utcNowMs();
     auto declare = [&](const std::string& device, const std::map<std::string, Held>& held) {
-        for (const AppSparkplugMetricDeclaration& m : declarationsOf(next, device)) declareMetric(node, m);
+        for (const AppSparkplugMetricDeclaration& m : declarationsOf(next, device)) declareMetric(node, m, since);
         e.sized();
         for (const AppSparkplugMetricDeclaration& m : declarationsOf(next, device)) {
             const int at = node.indexOf(e.device(device), m.name.c_str());
             auto h = held.find(m.name);
             if (at < 0 || h == held.end() || node.pointAt((size_t)at)->type != h->second.value.type) continue;
-            e.setCurrent((size_t)at, h->second.value, h->second.text, h->second.at);
-            node.qualityAt((size_t)at, h->second.quality);
+            if (h->second.given) {
+                e.setCurrent((size_t)at, h->second.value, h->second.text, h->second.at, h->second.quality,
+                             h->second.transient);
+            } else {
+                node.setTimedAt((size_t)at, h->second.value, h->second.at);
+            }
         }
     };
     // Devices gone: their DDEATH, and their metrics with them.
@@ -4473,10 +4499,11 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
         // and one that could not go live now (the replay window first, the link's
         // queue full) while it is.
         // A live-only device's are not: neither sent nor kept, never on the
-        // disk, never counted lost - promised to no one.
+        // disk, never counted lost - promised to no one. Nor is a transient
+        // value, which is not to be stored.
         const bool liveOnly = !device.empty() && e->spec.liveOnlyDevices.count(device) != 0;
         auto keep = [&](const AppSparkplugSet& set, size_t index, int32_t quality) {
-            if (e->spec.historyMax == 0 || liveOnly) return;
+            if (e->spec.historyMax == 0 || liveOnly || set.transient) return;
             const AppMessage message = keptValue(device, set, quality);
             makeRoom(*e, message.topic.size() + message.payload.size());
             uint64_t ignored = 0;
@@ -4541,6 +4568,7 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
                 record.index = at;
                 record.value = set.value;           // a text's span is set.text, alive for the call
                 record.timestamp = set.timestamp;
+                record.isTransient = set.transient;
                 Given& given = last.emplace(at, Given{&set, SIZE_MAX}).first->second;
                 given.last = &set;
                 const MqttSparkplugRecord* previous = given.live != SIZE_MAX ? &live[given.live] : nullptr;
@@ -4548,7 +4576,7 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
                 record.quality = set.hasQuality ? set.quality
                                                 : previous ? previous->quality : node.qualityOf(at);
                 // Not news: neither sent nor kept as history (it used to be kept).
-                if (!node.isNewsAfter(at, record.value, record.quality, previous)) continue;
+                if (!node.isNewsAfter(at, record.value, record.quality, previous, record.isTransient)) continue;
                 given.live = live.size();
                 live.push_back(record);
                 liveSets.push_back(&set);
@@ -4558,11 +4586,8 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
             // newest, as current, where it carried the one from before the outage
             // and the newer ones only as history (which a host files and does not
             // show) - and kept, every one, to go as history once it is born.
-            e->setCurrent(at, set.value, set.text, set.timestamp);
-            if (set.hasQuality && set.quality != node.qualityOf(at)) {
-                node.qualityAt(at, set.quality);
-                e->valuesChanged = true;
-            }
+            e->setCurrent(at, set.value, set.text, set.timestamp, set.hasQuality ? set.quality : node.qualityOf(at),
+                          set.transient);
             keep(set, at, node.qualityOf(at));
         }
         if (!born) return;
@@ -4584,11 +4609,8 @@ bool AppConnections::setValues(const std::string& id, const std::string& device,
         // last one given, whether it went or a deadband held it.
         for (const auto& given : last) {
             const AppSparkplugSet& set = *given.second.last;
-            e->setCurrent(given.first, set.value, set.text, set.timestamp);   // false: unchanged
-            if (set.hasQuality && set.quality != node.qualityOf(given.first)) {
-                node.qualityAt(given.first, set.quality);
-                e->valuesChanged = true;
-            }
+            e->setCurrent(given.first, set.value, set.text, set.timestamp,
+                          set.hasQuality ? set.quality : node.qualityOf(given.first), set.transient);
         }
         if (!last.empty()) node.publishChanged();
         // What went live and is not proven within write-after-ms goes to the

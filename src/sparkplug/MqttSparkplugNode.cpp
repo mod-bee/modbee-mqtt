@@ -739,12 +739,20 @@ bool MqttSparkplugNode::storeValue(size_t index,
     } else {
         state.value = value.isNull ? 0 : mq_spBitsOf(value);
     }
-    if (value.isNull) {
-        state.flags |= kValueNull;
-    } else {
-        state.flags &= (uint16_t)~kValueNull;
-    }
+    state.flags &= (uint16_t)~(kValueNull | kTimed | kTransient);
+    if (value.isNull) state.flags |= kValueNull;
     return true;
+}
+
+void MqttSparkplugNode::stampValue(size_t index, uint64_t timestamp,
+                                   bool isTransient) {
+    uint16_t& flags = _state[index].flags;
+    flags &= (uint16_t)~(kTimed | kTransient);
+    if (timestamp != 0) {
+        _points[index].valueTime = timestamp;
+        flags |= kTimed;
+    }
+    if (isTransient) flags |= kTransient;
 }
 
 void MqttSparkplugNode::storeCommand(size_t index,
@@ -771,11 +779,9 @@ void MqttSparkplugNode::markPublished(size_t index) {
     } else {
         state.published = state.value;
     }
-    if (isNull) {
-        state.flags |= kPublishedNull;
-    } else {
-        state.flags &= (uint16_t)~kPublishedNull;
-    }
+    state.flags &= (uint16_t)~(kPublishedNull | kPublishedTransient);
+    if (isNull) state.flags |= kPublishedNull;
+    if (state.flags & kTransient) state.flags |= kPublishedTransient;
     state.flags |= kEverPublished;
     state.flags &= (uint16_t)~(kReportNext | kQualityOwed);
 }
@@ -784,7 +790,7 @@ bool MqttSparkplugNode::putValue(size_t index, const MqttSparkplugValue& value,
                                  bool& changed) {
     changed = false;
     if (index >= _pointCount) return false;
-    const PointState& state = _state[index];
+    PointState& state = _state[index];
     // The declared type wins. A caller handing an Int32 metric a float has
     // made a mistake, and coercing it would put a number on the wire that the
     // NBIRTH said was something else.
@@ -809,8 +815,15 @@ bool MqttSparkplugNode::putValue(size_t index, const MqttSparkplugValue& value,
     } else {
         differs = value.differsFrom(stateValue(index));
     }
-    // The same value again is already held: no copy.
-    if (!differs) return true;
+    // The same value again is already held: no copy. But given now, with no
+    // time of its own - and no longer transient, which is news by itself.
+    if (!differs) {
+        if (state.flags & (kTimed | kTransient)) {
+            stampValue(index, 0, false);
+            if (transientOwed(state.flags)) markChanged(index);
+        }
+        return true;
+    }
     if (!storeValue(index, value)) return false;
     changed = true;
     markChanged(index);
@@ -1197,6 +1210,8 @@ bool MqttSparkplugNode::qualityAt(size_t index, int32_t quality) {
     MqttSparkplugPoint& point = _points[index];
     if (point.quality == quality) return false;
     point.quality = quality;
+    // The quality is the value's now, not at the moment it was given with.
+    _state[index].flags &= (uint16_t)~kTimed;
     _state[index].flags |= kQualityOwed;
     markChanged(index);
     return true;
@@ -1204,6 +1219,26 @@ bool MqttSparkplugNode::qualityAt(size_t index, int32_t quality) {
 
 int32_t MqttSparkplugNode::qualityOf(size_t index) const {
     return index < _pointCount ? _points[index].quality : MQ_SP_QUALITY_BAD;
+}
+
+bool MqttSparkplugNode::setTimedAt(size_t index, const MqttSparkplugValue& value,
+                                   uint64_t timestamp, int32_t quality,
+                                   bool isTransient) {
+    bool changed = false;
+    if (!putValue(index, value, changed)) return false;
+    qualityAt(index, quality);
+    stampValue(index, timestamp, isTransient);
+    if (transientOwed(_state[index].flags)) markChanged(index);
+    return true;
+}
+
+uint64_t MqttSparkplugNode::valueTimeAt(size_t index) const {
+    return index < _pointCount && (_state[index].flags & kTimed)
+               ? _points[index].valueTime : 0;
+}
+
+bool MqttSparkplugNode::isTransientAt(size_t index) const {
+    return index < _pointCount && (_state[index].flags & kTransient);
 }
 
 bool MqttSparkplugNode::pointChanged(size_t index) const {
@@ -1215,6 +1250,8 @@ bool MqttSparkplugNode::pointChanged(size_t index) const {
     if (state.flags & kHeld) return false;
     // Its quality moved: news, whatever the deadband says of its value.
     if (state.flags & kQualityOwed) return true;
+    // So is a value become transient, or an ordinary one after it.
+    if (transientOwed(state.flags)) return true;
     if (!(state.flags & kText)) {
         if (!mq_spBitsDiffer((state.flags & kValueNull) != 0, state.value,
                              (state.flags & kPublishedNull) != 0,
@@ -1230,7 +1267,8 @@ bool MqttSparkplugNode::pointChanged(size_t index) const {
 
 bool MqttSparkplugNode::isNewsAfter(size_t index, const MqttSparkplugValue& value,
                                     int32_t quality,
-                                    const MqttSparkplugRecord* previous) const {
+                                    const MqttSparkplugRecord* previous,
+                                    bool isTransient) const {
     if (index >= _pointCount) return false;
     const PointState& state = _state[index];
     if (previous == nullptr) {
@@ -1240,6 +1278,10 @@ bool MqttSparkplugNode::isNewsAfter(size_t index, const MqttSparkplugValue& valu
     if (state.flags & kHeld) return false;
     const int32_t wasQuality = previous ? previous->quality : _points[index].quality;
     if (quality != wasQuality) return true;
+    if (isTransient != (previous ? previous->isTransient
+                                 : (state.flags & kPublishedTransient) != 0)) {
+        return true;
+    }
     const MqttSparkplugValue reference = previous ? previous->value : publishedValue(index);
     if (!value.differsFrom(reference)) return false;
     return pastDeadband(index, value, reference);
@@ -1272,6 +1314,7 @@ bool MqttSparkplugNode::pointOwed(size_t index) const {
     const PointState& state = _state[index];
     if (!(state.flags & kEverPublished)) return true;
     if (state.flags & (kReportNext | kQualityOwed)) return true;
+    if (transientOwed(state.flags)) return true;
     if (!(state.flags & kText)) {
         return mq_spBitsDiffer((state.flags & kValueNull) != 0, state.value,
                                (state.flags & kPublishedNull) != 0,
@@ -2495,10 +2538,17 @@ bool MqttSparkplugNode::addPointMetric(MqttSparkplugPayload& payload,
     // included with every metric in all NBIRTH, DBIRTH, NDATA, and DDATA
     // messages." Only the payload's was, until the Eclipse TCK said so: about
     // seven bytes a metric, and a host that files values by their metric time
-    // (a historian) has one. It is the payload's own - the
-    // moment these values were read for this message.
-    metric.timestamp = payload.timestamp;
+    // (a historian) has one.
+    //
+    // THE VALUE'S, NOT THE MESSAGE'S: "the time at which the value of a metric
+    // was captured" [tck-id-payloads-metric-timestamp-in-UTC, its comment].
+    // A value given with the moment it was read carries that one, in a birth
+    // too, however long after; one given without is read again every scan, so
+    // the payload's own - now - is when it was read for this message.
+    metric.timestamp = (_state[index].flags & kTimed) ? point.valueTime
+                                                      : payload.timestamp;
     metric.hasTimestamp = true;
+    metric.isTransient = (_state[index].flags & kTransient) != 0;
 
     // [tck-id-operational-behavior-data-publish-nbirth-values] For each
     // metric in the NBIRTH, the value MUST be included. A metric never
@@ -2912,6 +2962,7 @@ bool MqttSparkplugNode::publishRecords(const MqttSparkplugRecord* records,
         metric.timestamp = records[i].timestamp;
         metric.hasTimestamp = true;
         metric.isHistorical = historical;
+        metric.isTransient = records[i].isTransient;
         // Not Good, or live and not what the metric's quality was: said.
         if (records[i].quality != MQ_SP_QUALITY_GOOD ||
             (!historical && records[i].quality != point.quality)) {
@@ -2943,6 +2994,7 @@ bool MqttSparkplugNode::publishRecords(const MqttSparkplugRecord* records,
         // list it stays there until the next look, which finds it settled.)
         for (size_t i = 0; i < count; i++) {
             storeValue(records[i].index, records[i].value);
+            stampValue(records[i].index, records[i].timestamp, records[i].isTransient);
             _points[records[i].index].quality = records[i].quality;
             markPublished(records[i].index);
         }
@@ -3150,6 +3202,8 @@ void MqttSparkplugNode::replayRecord(const MqttSparkplugPayload& payload,
     if (_replay == nullptr) return;
     for (size_t index = 0; index < payload.metricCount; index++) {
         const MqttSparkplugMetric& metric = payload.metrics[index];
+        // Transient: never to be stored, so never sent again as history.
+        if (metric.isTransient) continue;
         int point = metric.hasAlias ? findPointByAlias(metric.alias) : -1;
         if (point < 0 && metric.name != nullptr) {
             point = findPointIndex(metric.name, device);

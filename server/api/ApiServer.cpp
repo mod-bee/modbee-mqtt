@@ -2358,11 +2358,12 @@ public:
         if (_connections) reply->add_features("sparkplug.edge");
         // Its edge node takes Template definitions, arrays and DataSets; ListNodes reports every value.
         if (_connections) reply->add_features("sparkplug.structures");
-        // The edge node: a Quality per value; properties in its births; devices changed in the session (PutDevice,
+        // The edge node: a Quality per value; is_transient with it; properties in its births; devices changed in the session (PutDevice,
         // DeleteDevice, PutEdgeNode without a new session); what it keeps limited by bytes and age; history sent
         // at a set rate; history_first; WatchEdgeNodes. The host: ListNodes gives each birth's properties and Quality.
         if (_connections) {
-            for (const char* f : {"sparkplug.edge.quality", "sparkplug.edge.properties", "sparkplug.edge.devices",
+            for (const char* f : {"sparkplug.edge.quality", "sparkplug.edge.transient",
+                                  "sparkplug.edge.properties", "sparkplug.edge.devices",
                                   "sparkplug.edge.history-limits", "sparkplug.edge.history-rate",
                                   "sparkplug.edge.history-first", "sparkplug.edge.watch", "sparkplug.host.properties"}) {
                 reply->add_features(f);
@@ -3344,6 +3345,7 @@ public:
             AppSparkplugSet set;
             set.name = m.name();
             set.timestamp = m.has_timestamp() ? m.timestamp() : 0;
+            set.transient = m.is_transient();
             // Beside the value, its Quality - and nothing else: what it cannot
             // carry is refused, never dropped.
             std::string why;

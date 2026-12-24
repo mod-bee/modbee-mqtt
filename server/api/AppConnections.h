@@ -450,6 +450,7 @@ struct AppSparkplugSet {
     uint64_t timestamp = 0;                // 0: now
     bool hasQuality = false;               // its Quality changed with it: 192, 0 or 500
     int32_t quality = MQ_SP_QUALITY_GOOD;
+    bool transient = false;                // is_transient: published, never kept
 };
 
 // Where a connection's client connects when it is not to another broker:

@@ -237,6 +237,8 @@ struct MqttSparkplugRecord {
     uint64_t timestamp = 0;   // UTC milliseconds
     // Its Quality property when it is not Good (MQ_SP_QUALITY_*).
     int32_t quality = MQ_SP_QUALITY_GOOD;
+    // is_transient: of interest now, never to be stored (setTimedAt()).
+    bool isTransient = false;
 };
 
 // WHAT A METRIC IS - its name, its alias, what its birth says about it - and
@@ -301,6 +303,10 @@ struct MqttSparkplugPoint {
     // taking it (peekAt) compares this to know another caller took the one it
     // looked at, and that what it sees now is the next write.
     uint32_t writesTaken = 0;
+
+    // The moment its value belongs to, where it was given with one - read by
+    // valueTimeAt() (publishRecords(), setTimedAt()).
+    uint64_t valueTime = 0;
 
     int32_t quality = MQ_SP_QUALITY_GOOD;
     MQ_STRING(MQ_SP_POINT_UNITS) units;
@@ -657,6 +663,29 @@ public:
     bool qualityAt(size_t index, int32_t quality);
     int32_t qualityOf(size_t index) const;
 
+    // A VALUE WITH THE MOMENT IT WAS READ (UTC milliseconds; 0: none), its
+    // quality with it. Every message that carries it - a birth above all,
+    // which may come hours later - gives the metric that timestamp: the
+    // specification's "time at which the value of a metric was captured".
+    // Stamped with the birth's own time, a value read before the last one
+    // looked newer than it, and a host that keeps the newest kept the old one.
+    // A value given without a time (set(), setAt()) is what the program reads
+    // now, scan after scan, and carries the time of the message it goes in.
+    //
+    // `isTransient` is Sparkplug's is_transient: of interest to a host, never
+    // to be stored. It goes with the value in every message, a birth too,
+    // until the next value; a change of it alone is news, whatever the
+    // deadband says; and the replay window does not hold one, so it is never
+    // sent again as history.
+    //
+    // Whether the value was TAKEN - changed or not. False when refused, as
+    // setAt(), and nothing of it is.
+    bool setTimedAt(size_t index, const MqttSparkplugValue& value, uint64_t timestamp,
+                    int32_t quality = MQ_SP_QUALITY_GOOD, bool isTransient = false);
+    // The timestamp its value was given with; 0 for none.
+    uint64_t valueTimeAt(size_t index) const;
+    bool isTransientAt(size_t index) const;
+
     // --- Devices ---
 
     bool addDevice(const char* deviceId);
@@ -797,12 +826,12 @@ public:
     // through publishRecords() - several of the same metric, each with its own
     // timestamp - by the rules report by exception keeps: a value the same as
     // the one before it, or within the metric's deadband of it, is not; a
-    // change of quality is, whatever the value. "The one before it" is
-    // `previous` - the last of this metric the caller is already sending - or,
-    // when null, the value last published. A metric never published, or one a
-    // host wrote, is news.
+    // change of quality or of is_transient is, whatever the value. "The one
+    // before it" is `previous` - the last of this metric the caller is already
+    // sending - or, when null, the value last published. A metric never
+    // published, or one a host wrote, is news.
     bool isNewsAfter(size_t index, const MqttSparkplugValue& value, int32_t quality,
-                     const MqttSparkplugRecord* previous) const;
+                     const MqttSparkplugRecord* previous, bool isTransient = false) const;
 
     // The timestamp this node stamps a message with now: UTC milliseconds, or
     // uptime while no clock is set (see clockIsSet()).
@@ -1113,6 +1142,15 @@ private:
     static constexpr uint16_t kText = 1u << 8;
     // Its quality changed since it was last published (qualityAt()).
     static constexpr uint16_t kQualityOwed = 1u << 9;
+    // Its value was given with the moment it belongs to: the metric's
+    // valueTime, read only when a message carries it.
+    static constexpr uint16_t kTimed = 1u << 10;
+    // Its value is transient, and what was last published was (setTimedAt()).
+    static constexpr uint16_t kTransient = 1u << 11;
+    static constexpr uint16_t kPublishedTransient = 1u << 12;
+    static bool transientOwed(uint16_t flags) {
+        return ((flags & kTransient) != 0) != ((flags & kPublishedTransient) != 0);
+    }
 
     // THE METRICS THAT MAY HAVE TO GO, one list a slot - the node's own, and
     // each device's - threaded through PointState::nextChanged. A metric is
@@ -1207,8 +1245,10 @@ private:
     // --- The two tables (see TWO TABLES) ---
     MqttSparkplugValue stateValue(size_t index) const;
     MqttSparkplugValue publishedValue(size_t index) const;
-    // A value into the state table as it is: a text value's span kept.
+    // A value into the state table as it is: a text value's span kept. With
+    // no time of its own and not transient, until stampValue() says.
     bool storeValue(size_t index, const MqttSparkplugValue& value);
+    void stampValue(size_t index, uint64_t timestamp, bool isTransient);
     // A host's value: its text copied into the metric's own storage first.
     void storeCommand(size_t index, const MqttSparkplugValue& value);
     // The value becomes what was last published; the report owed is paid.

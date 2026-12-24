@@ -686,11 +686,24 @@ message SparkplugValuesRequest {
   // Sparkplug allows) when it changes: published with the value (a change of quality alone is news too), sent in every
   // data message while it is not Good, kept with it as history, and in the next birth. Any other property, metadata,
   // or another Quality is refused, never dropped. The datatype and alias are the declaration's.
+  //
+  // THE TIMESTAMP IS THE VALUE'S OWN, in every message that carries it: a birth - an NBIRTH, a DBIRTH, however much
+  // later - gives each metric the timestamp of the last value given (a value the same as before too, though it is not
+  // sent), a null given and one of a bad quality like any other; only the payload has the birth's. A metric never
+  // given a value is born null, stamped when it was declared, so it is older than any value read of it since.
+  //
+  // is_transient: of interest now, never to be stored (Sparkplug's flag). It is in the value's NDATA or DDATA, and in
+  // a birth while that value is the metric's current one. The value is never kept: not while the node or its device is
+  // not born (neither sent nor kept in the reply, not counted in history_lost), not sent again as history after a
+  // link that died, not written to outbox.db or with the current values at a stop - after a restart the metric is
+  // born null until it is given a value. The next value without the flag is an ordinary one. A change of the flag
+  // alone is news, whatever the value and its deadband.
   repeated SparkplugMetric metrics = 3;
 }
 message SparkplugValuesReply {
   uint32 sent = 1;                 // published: each value given, in order, that was news (deadbands, or no change, hold some back)
-  uint32 kept = 2;                 // not born: kept, sent as history once it is (a live-only device's never are)
+  uint32 kept = 2;                 // not born: kept, sent as history once it is (never a live-only device's, nor one
+                                   // that is transient)
   repeated string unknown = 3;     // names it never declared
   repeated string refused = 4;     // "name: why" - a value its metric cannot take (a template_ref it does not declare)
 }
@@ -781,7 +794,7 @@ message SparkplugNode {
   uint32 messages = 6;
   uint32 gaps = 7;
   uint32 rebirths_requested = 8;
-  repeated string devices = 9;
+  repeated string devices = 9;     // every one with a DBIRTH since the node's NBIRTH, with metrics or without
   repeated SparkplugNodeMetric metrics = 10;
   uint64 offline_at = 11;          // the host's UTC time (ms) of the NDEATH that took it offline; 0: never
   repeated string devices_online = 12; // born, and no DDEATH or NDEATH since
